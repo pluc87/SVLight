@@ -98,6 +98,9 @@ pub fn open_url(url: &str) -> Result<()> {
     } else {
         "/usr/bin/xdg-open"
     };
-    Command::new(opener).arg(url).spawn().map_err(detail)?;
+    let mut child = Command::new(opener).arg(url).spawn().map_err(detail)?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
