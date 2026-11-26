@@ -292,7 +292,31 @@ $("close-agent").onclick = () => {
 };
 $("new-window").onclick = () => api("window/new", {}).catch(report);
 const dirtyFiles = () => Array.from(tabs.values()).some((tab) => tab.dirty || files.notebookHasDraft(tab.name));
+function showWorkspaceMenu(open) {
+  $("workspace-menu").hidden = !open;
+  $("open-workspace").setAttribute("aria-expanded", String(open));
+}
 $("open-workspace").onclick = async () => {
+  if (!$("workspace-menu").hidden) return showWorkspaceMenu(false);
+  const recent = await api("workspace/recent", {}).catch((error) => { report(error); return []; });
+  if (!recent.length) return openWorkspace();
+  $("recent-workspaces").replaceChildren(...recent.map(({ path, name }) => {
+    const item = button("", () => openWorkspace(path), "recent-workspace");
+    item.title = path;
+    item.append(element("span", name), element("small", path));
+    return item;
+  }));
+  showWorkspaceMenu(true);
+  $("recent-workspaces").firstElementChild.focus();
+};
+$("browse-workspace").onclick = () => openWorkspace();
+$("workspace-menu").onkeydown = (event) => {
+  if (event.key !== "Escape") return;
+  showWorkspaceMenu(false);
+  $("open-workspace").focus();
+};
+async function openWorkspace(path) {
+  showWorkspaceMenu(false);
   const consequences = [
     dirtyFiles() ? "fermer les fichiers non enregistrés" : "",
     codex.enabled || [...acpPanels.values()].some((agent) => agent.running) || terminals.size || quickActions.running || files.notebookRunning() || lsp.running()
@@ -302,7 +326,7 @@ $("open-workspace").onclick = async () => {
   $("open-workspace").disabled = true;
   try {
     savedLayout.save();
-    if (await api("workspace/open", {})) {
+    if (await api("workspace/open", path ? { path } : {})) {
       switchingWorkspace = true;
       location.reload();
     }
@@ -311,7 +335,7 @@ $("open-workspace").onclick = async () => {
   } finally {
     $("open-workspace").disabled = false;
   }
-};
+}
 document.querySelectorAll("[data-resize]").forEach(resizePanel);
 document.addEventListener("keydown", (event) => {
   if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === "KeyZ" &&
@@ -355,6 +379,7 @@ document.addEventListener("pointerdown", (event) => {
   for (const panel of document.querySelectorAll("details.agent-settings[open], #editor-action-settings[open], #profiles-menu[open]")) {
     if (!panel.contains(event.target)) panel.open = false;
   }
+  if (!$("workspace-menu").hidden && !event.target.closest(".rail-menu")) showWorkspaceMenu(false);
 });
 window.addEventListener("beforeunload", (event) => {
   savedLayout.save();
@@ -483,7 +508,7 @@ const savedLayout = workspaceLayout({
     if (["files", "search", "git"].includes(saved.sidebar)) selectSidebar(saved.sidebar);
     if (saved.sidebarHidden) {
       layout.classList.add("sidebar-collapsed");
-      for (const item of $("sidebar-tabs").querySelectorAll("button")) {
+      for (const item of $("sidebar-tabs").querySelectorAll("[data-panel]")) {
         item.classList.remove("selected");
         item.setAttribute("aria-pressed", "false");
       }

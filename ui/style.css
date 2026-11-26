@@ -32,9 +32,20 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 #layout.agents-collapsed :is(.agents, [data-resize="agents"]) { visibility: hidden; }
 .activity-rail { grid-area: 1 / 1 / 4; background: #13191c; border-right: 1px solid var(--edge); display: flex; flex-direction: column; align-items: center; gap: 2px; padding-block: 3px; }
 .activity-rail .rail-bottom { margin-top: auto; }
-.activity-rail button { position: relative; width: 30px; height: 31px; display: grid; place-items: center; padding: 4px; color: var(--muted); }
-.activity-rail button svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; }
-.activity-rail button:is(.selected, [aria-expanded="true"]) { color: var(--accent); background: #243735; }
+.activity-rail > button, .rail-menu > button, #profiles-menu > summary { position: relative; width: 30px; height: 31px; display: grid; place-items: center; padding: 4px; color: var(--muted); cursor: pointer; list-style: none; }
+:is(.activity-rail > button, .rail-menu > button, #profiles-menu > summary) svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; }
+:is(.activity-rail > button, .rail-menu > button):is(.selected, [aria-expanded="true"]), #profiles-menu[open] > summary { color: var(--accent); background: #243735; }
+.rail-menu, #profiles-menu { position: relative; }
+.rail-card, #profiles-menu .settings-card { position: absolute; left: calc(100% + 6px); bottom: 0; top: auto; right: auto; z-index: 20; }
+.rail-card { width: min(320px, 70vw); display: grid; gap: 2px; padding: 6px; border: 1px solid #466265; border-radius: 8px; background: #1d292c; box-shadow: 0 8px 23px #0c1416bd; }
+.rail-card[hidden] { display: none; }
+.rail-card-title { padding: 2px 6px 4px; color: var(--muted); font-size: 11px; }
+#recent-workspaces { display: grid; gap: 1px; }
+.recent-workspace { display: grid; min-width: 0; padding: 4px 6px; border-radius: 5px; text-align: left; }
+.recent-workspace:is(:hover, :focus-visible) { background: #253735; }
+.recent-workspace > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-workspace > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
+#browse-workspace { margin-top: 4px; }
 #git-count:not(:empty) { position: absolute; right: -1px; bottom: 0; min-width: 13px; padding: 0 2px; border-radius: 6px; background: var(--accent); color: #132b27; font-size: 9px; line-height: 12px; }
 .sidebar { grid-area: 1 / 2 / 4; background: var(--panel); }
 #sidebar-heading { flex: 1; padding-inline: 5px; font-weight: 600; }
@@ -216,9 +227,10 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 .confirmation { width: min(385px, 88vw); }
 .confirmation p { margin: 0 0 12px; }
 .confirmation form { display: flex; justify-content: flex-end; gap: 6px; }
-#editor-action-settings, #profiles-menu { position: relative; flex: none; }
-:is(#editor-action-settings, #profiles-menu) summary { cursor: pointer; list-style: none; padding: 2px 7px; color: var(--muted); }
-:is(#editor-action-settings, #profiles-menu) .settings-card { top: calc(100% + 4px); bottom: auto; right: 0; width: min(260px, 58vw); z-index: 20; }
+#editor-action-settings { position: relative; flex: none; }
+#editor-action-settings summary { cursor: pointer; list-style: none; padding: 2px 7px; color: var(--muted); }
+#editor-action-settings .settings-card { top: calc(100% + 4px); bottom: auto; right: 0; width: min(260px, 58vw); z-index: 20; }
+#profiles-menu .settings-card { width: min(260px, 70vw); }
 #profiles-create input { flex: 1; width: 125px; }
 :is(#profile-identity, #profile-version) { margin: 0; overflow-wrap: anywhere; color: var(--muted); }
 #agent-tabs > button { position: relative; min-width: 33px; display: grid; place-items: center; padding: 0 7px; }
@@ -235,8 +247,6 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 #agent-threads { display: grid; place-items: center; flex: 0 0 28px; height: 29px; padding: 0; color: var(--muted); }
 #agent-threads[aria-expanded="true"] { color: var(--accent); }
 #agent-threads svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.7; fill: none; }
-#profiles-menu summary { display: grid; place-items: center; width: 32px; height: 29px; padding: 0; }
-#profiles-menu svg { width: 23px; height: 23px; stroke: currentColor; stroke-width: 1.5; fill: none; }
 .agents { position: relative; }
 .agent-overlay { position: absolute; inset: 33px 0 0; z-index: 6; overflow: auto; background: var(--panel); padding: 8px; }
 .overlay-heading { display: flex; align-items: center; justify-content: space-between; }

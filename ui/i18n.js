@@ -23,7 +23,7 @@ const liveChrome = [
 ];
 
 const opaqueContent = [
-  "script", "style", "#status", "#files", "#project-search-results", "#breadcrumb",
+  "script", "style", "#status", "#files", "#recent-workspaces", "#project-search-results", "#breadcrumb",
   "#markdown-preview", "#diff", ".tree-row", ".change-main", ".tab", ".terminal-host",
   ".cm-content", ".cm-gutters", ".cm-announced", "#symbol-locations",
   ".message", ".history-row", ".session-tab > :first-child", "#editor-action-tabs",

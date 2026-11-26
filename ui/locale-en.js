@@ -112,6 +112,8 @@ export default {
   "Ouvre un fichier": "Open a file",
   "Ouvrir à droite": "Open to the right",
   "Ouvrir un dossier": "Open a folder",
+  "Dossiers récents": "Recent folders",
+  "Parcourir…": "Browse…",
   "Ouvrir un terminal": "Open a terminal",
   "Place le curseur sur une ligne ou sélectionne un passage, puis clique sur + Note.": "Place the cursor on a line or select text, then click + Note.",
   "Plus de sessions": "More sessions",

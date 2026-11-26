@@ -234,22 +234,46 @@ impl Desktop {
                 self.create_window(window.app_handle(), workspace)?;
                 return Ok(Value::Null);
             }
+            "workspace/recent" => {
+                let current = window_state.lock().unwrap().workspace.clone();
+                let recent: Vec<_> = recent_workspaces(&self.data)
+                    .into_iter()
+                    .filter(|path| {
+                        current
+                            .as_ref()
+                            .is_none_or(|workspace| workspace.root != *path)
+                    })
+                    .map(|path| {
+                        let name = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned();
+                        serde_json::json!({ "path": path, "name": name })
+                    })
+                    .collect();
+                return Ok(Value::from(recent));
+            }
             "workspace/open" => {
-                let selected = window.dialog().file().blocking_pick_folder();
-                let Some(selected) = selected else {
-                    return Ok(Value::Null);
+                let path = if let Some(requested) = body["path"].as_str() {
+                    // Only reopen a folder the user already chose, never an arbitrary path from the page.
+                    recent_workspaces(&self.data)
+                        .into_iter()
+                        .find(|path| path.as_os_str() == requested)
+                        .ok_or("Ce dossier ne fait plus partie des dossiers récents.")?
+                } else {
+                    let selected = window.dialog().file().blocking_pick_folder();
+                    let Some(selected) = selected else {
+                        return Ok(Value::Null);
+                    };
+                    selected.into_path().map_err(detail)?
                 };
-                let path = selected.into_path().map_err(detail)?;
                 let workspace = Workspace::open(&path, &self.data)?.for_window(window.label());
                 let mut state = window_state.lock().unwrap();
                 if state.closed {
                     return Err("Fenêtre fermée.".into());
                 }
-                fs::write(
-                    self.data.join("last-workspace"),
-                    workspace.root.to_string_lossy().as_bytes(),
-                )
-                .map_err(detail)?;
+                remember_workspace(&self.data, &workspace.root).map_err(detail)?;
                 state.stop();
                 let info = self.workspace_info(&workspace);
                 state.file_watch = None;
@@ -570,6 +594,57 @@ fn window_title(workspace: Option<&Workspace>, label: &str) -> String {
     title
 }
 
+const RECENT_WORKSPACES: usize = 8;
+
+fn recent_workspaces(data: &Path) -> Vec<PathBuf> {
+    fs::read(data.join("recent-workspaces.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<PathBuf>>(&bytes).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .take(RECENT_WORKSPACES)
+        .collect()
+}
+
+fn remember_workspace(data: &Path, root: &Path) -> std::io::Result<()> {
+    fs::write(
+        data.join("last-workspace"),
+        root.to_string_lossy().as_bytes(),
+    )?;
+    let mut recent = recent_workspaces(data);
+    recent.retain(|path| path != root);
+    recent.insert(0, root.to_path_buf());
+    recent.truncate(RECENT_WORKSPACES);
+    fs::write(
+        data.join("recent-workspaces.json"),
+        serde_json::to_vec(&recent).map_err(std::io::Error::other)?,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn recent_workspaces_are_unique_newest_first_and_bounded() {
+    let fixture = tempfile::tempdir().unwrap();
+    let folders: Vec<_> = (0..10)
+        .map(|index| {
+            let path = dunce::canonicalize(fixture.path())
+                .unwrap()
+                .join(index.to_string());
+            fs::create_dir(&path).unwrap();
+            path
+        })
+        .collect();
+    for path in folders.iter().chain([&folders[3]]) {
+        remember_workspace(fixture.path(), path).unwrap();
+    }
+    let recent = recent_workspaces(fixture.path());
+    assert_eq!(recent.len(), RECENT_WORKSPACES);
+    assert_eq!(recent[0], folders[3]);
+    assert_eq!(recent[1], folders[9]);
+    assert_eq!(recent.iter().filter(|path| **path == folders[3]).count(), 1);
+}
+
 fn emit(window: &WebviewWindow, event: Value) {
     let _ = window.emit_to(
         EventTarget::webview_window(window.label()),
@@ -609,10 +684,7 @@ fn main() {
                 .as_deref()
                 .and_then(|path: &Path| Workspace::open(path, &data).ok());
             if let Some(workspace) = &initial {
-                let _ = fs::write(
-                    data.join("last-workspace"),
-                    workspace.root.to_string_lossy().as_bytes(),
-                );
+                let _ = remember_workspace(&data, &workspace.root);
             }
             let desktop = Arc::new(Desktop {
                 data,

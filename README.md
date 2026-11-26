@@ -10,7 +10,7 @@ Ouvre [svlight.exe](src-tauri/target/release/svlight.exe), puis choisis **Ouvrir
 & .\src-tauri\target\release\svlight.exe 'D:\chemin\vers\ton\projet'
 ```
 
-- **Nouvelle fenêtre** ouvre une autre fenêtre sur le même projet, avec les agents arrêtés. **Ouvrir un dossier** permet de choisir un autre projet pour cette fenêtre.
+- **Nouvelle fenêtre** ouvre une autre fenêtre sur le même projet, avec les agents arrêtés. **Ouvrir un dossier** propose les huit derniers dossiers ouverts, puis **Parcourir…** pour en choisir un autre.
 - La rangée des onglets porte les commandes de fenêtre. Ses zones libres permettent de déplacer la fenêtre. La barre d’activité donne accès aux fichiers, à la recherche, à Git, aux agents et au terminal. Le terminal démarre replié.
 - **Fichiers** ouvre l’éditeur. `Ctrl+S` enregistre. **Git** affiche la branche et les diffs locaux et indexés. `+` indexe, `−` retire de l’index. Le commit utilise l’identité Git du projet.
 - **Recherche** (`Ctrl+Maj+F`) cherche dans les fichiers du dossier et ouvre chaque résultat à sa ligne. Elle respecte les exclusions Git.
@@ -23,7 +23,7 @@ Ouvre [svlight.exe](src-tauri/target/release/svlight.exe), puis choisis **Ouvrir
 - Le panneau Codex masque les appels d’outils et les résumés de réflexion. **Détails** les affiche à la demande. Les autorisations et erreurs restent visibles.
 - **Démarrer Vibe** ouvre la conversation graphique via `vibe-acp`. Elle affiche les réponses en direct et les autorisations, propose le modèle et son intensité et reprend les sessions du dossier. **Terminal Vibe** donne accès à la CLI interactive.
 - **▶** démarre l’agent sélectionné. Claude Code et OpenCode ont une conversation graphique avec leurs réglages natifs. Les modes d’autorisation de Codex et Claude sont visibles dans la barre de saisie. `Entrée` envoie et `Maj+Entrée` insère une nouvelle ligne.
-- **Compte et profil** choisit le profil de la fenêtre et permet de sélectionner l’outil dont on veut voir ou configurer la connexion. Chaque profil isole les données de Codex, Claude Code, Vibe et OpenCode. Les historiques mettent en cache les derniers titres et identifiants par profil et dossier.
+- **Compte et profil**, en bas de la barre d’activité, choisit le profil de la fenêtre et permet de sélectionner l’outil dont on veut voir ou configurer la connexion. Chaque profil isole les données de Codex, Claude Code, Vibe et OpenCode. Les historiques mettent en cache les derniers titres et identifiants par profil et dossier.
 - Une ampoule sur la ligne active donne accès aux actions IA (`Ctrl+.`). Le moteur et le modèle se règlent dans la barre de l’éditeur. Les modifications proposées sont appliquées au buffer après validation. `Ctrl+Maj+V` ouvre l’aperçu d’un fichier Markdown.
 - Chaque agent a son bouton d’arrêt. Fermer la fenêtre libère ses processus. OpenCode 2 démarre avec son serveur privé.
 - L’aperçu Markdown et les réponses des agents affichent les tableaux GFM et les diagrammes Mermaid. Le bouton ↵ ou `Alt+Z` replie visuellement les longues lignes.

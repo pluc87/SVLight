@@ -22,8 +22,40 @@
       <button id="rail-agents" type="button" title="Masquer le panneau agents (Ctrl+Alt+B)" aria-label="Agents" aria-controls="agent-panel" aria-expanded="true" aria-keyshortcuts="Control+Alt+B"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4zM8 10h8m-8 3h5"/></svg></button>
       <button id="toggle-terminal" type="button" title="Terminal" aria-label="Terminal" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></button>
       <button id="rail-subagents" type="button" title="Sous-agents" aria-label="Sous-agents" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5m-6 3v-3h12v3"/><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/></svg></button>
-      <button id="open-workspace" class="rail-bottom" type="button" title="Ouvrir un dossier" aria-label="Ouvrir un dossier"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V6h7l2 2h9v3M3 18l4-7h15l-4 7z"/></svg></button>
+      <div class="rail-menu rail-bottom">
+        <button id="open-workspace" type="button" title="Ouvrir un dossier" aria-label="Ouvrir un dossier" aria-controls="workspace-menu" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V6h7l2 2h9v3M3 18l4-7h15l-4 7z"/></svg></button>
+        <div id="workspace-menu" class="rail-card" hidden>
+          <strong class="rail-card-title">Dossiers récents</strong>
+          <div id="recent-workspaces"></div>
+          <button id="browse-workspace" class="outline" type="button">Parcourir…</button>
+        </div>
+      </div>
       <button id="new-window" type="button" title="Nouvelle fenêtre" aria-label="Nouvelle fenêtre"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 8h18m-9 3v6m-3-3h6"/></svg></button>
+      <details id="profiles-menu">
+        <summary title="Compte et profil de cette fenêtre" aria-label="Compte et profil"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9" r="3"/><path d="M5.5 18.2a7 7 0 0 1 13 0"/></svg></summary>
+        <div class="settings-card">
+          <label class="settings-wide">Profil de cette fenêtre
+            <select id="profiles-select" aria-label="Profil de cette fenêtre"></select>
+          </label>
+          <form id="profiles-create" class="settings-actions">
+            <input id="profiles-name" aria-label="Nom du profil" placeholder="Nouveau profil" maxlength="32" pattern="[A-Za-z0-9_\-]+" required>
+            <button type="submit">Créer</button>
+          </form>
+          <label class="settings-wide">Outil
+            <select id="profiles-agent" aria-label="Outil du profil">
+              <option value="codex">Codex</option>
+              <option value="claude">Claude Code</option>
+              <option value="vibe">Mistral Vibe</option>
+              <option value="opencode">OpenCode</option>
+              <option value="zcode">ZCode</option>
+            </select>
+          </label>
+          <p id="profile-identity" class="settings-wide" aria-live="polite"></p>
+          <p id="profile-version" class="settings-wide" aria-live="polite"></p>
+          <button id="profile-login" class="outline settings-wide" type="button">Se connecter…</button>
+          <button id="agent-install" class="outline settings-wide" type="button">Installation officielle…</button>
+        </div>
+      </details>
     </nav>
     <aside class="sidebar" aria-label="Projet">
       <div class="bar" data-tauri-drag-region>
@@ -217,31 +249,6 @@
         </div>
         <button id="agents-hide" class="icon" type="button" title="Masquer le panneau agents" aria-label="Masquer le panneau agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14m2-11 3 4-3 4"/></svg></button>
         <button id="agent-threads" type="button" title="Fils liés" aria-label="Fils liés" aria-controls="linked-threads" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 15 6-6m-8 4-2 2a3 3 0 0 0 4 4l4-4m-2-6 4-4a3 3 0 0 1 4 4l-2 2"/></svg></button>
-        <details id="profiles-menu">
-          <summary title="Compte et profil de cette fenêtre" aria-label="Compte et profil"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9" r="3"/><path d="M5.5 18.2a7 7 0 0 1 13 0"/></svg></summary>
-          <div class="settings-card">
-            <label class="settings-wide">Profil de cette fenêtre
-              <select id="profiles-select" aria-label="Profil de cette fenêtre"></select>
-            </label>
-            <form id="profiles-create" class="settings-actions">
-              <input id="profiles-name" aria-label="Nom du profil" placeholder="Nouveau profil" maxlength="32" pattern="[A-Za-z0-9_\-]+" required>
-              <button type="submit">Créer</button>
-            </form>
-            <label class="settings-wide">Outil
-              <select id="profiles-agent" aria-label="Outil du profil">
-                <option value="codex">Codex</option>
-                <option value="claude">Claude Code</option>
-                <option value="vibe">Mistral Vibe</option>
-                <option value="opencode">OpenCode</option>
-                <option value="zcode">ZCode</option>
-              </select>
-            </label>
-            <p id="profile-identity" class="settings-wide" aria-live="polite"></p>
-            <p id="profile-version" class="settings-wide" aria-live="polite"></p>
-            <button id="profile-login" class="outline settings-wide" type="button">Se connecter…</button>
-            <button id="agent-install" class="outline settings-wide" type="button">Installation officielle…</button>
-          </div>
-        </details>
       </div>
       <div id="codex" class="agent-body">
         <div class="session-bar">
