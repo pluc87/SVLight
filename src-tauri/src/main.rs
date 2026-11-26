@@ -6,6 +6,8 @@ mod editor_action;
 mod file_watch;
 mod git_workflow;
 mod ipc;
+mod lsp;
+mod notebook;
 mod platform;
 mod process_job;
 mod profile;
@@ -44,6 +46,8 @@ struct WindowState {
     turn_reviews: Arc<Mutex<turn_review::TurnReviews>>,
     git_jobs: Arc<process_job::CommandJobs>,
     terminals: HashMap<String, (String, Arc<Terminal>)>,
+    notebooks: HashMap<String, Arc<notebook::Notebook>>,
+    language_servers: HashMap<String, Arc<lsp::LanguageServer>>,
     codex: Option<Arc<Codex>>,
     editor_actions: HashMap<String, Arc<EditorAction>>,
     profile: Profile,
@@ -54,6 +58,13 @@ struct WindowState {
 impl WindowState {
     fn stop(&mut self) {
         std::mem::take(&mut self.git_jobs).stop();
+        self.turn_reviews = Default::default();
+        for (_, notebook) in self.notebooks.drain() {
+            notebook.close();
+        }
+        for (_, server) in self.language_servers.drain() {
+            server.close();
+        }
         for (_, action) in self.editor_actions.drain() {
             action.stop();
         }
@@ -75,6 +86,7 @@ struct Desktop {
     windows: Mutex<HashMap<String, Arc<Mutex<WindowState>>>>,
     active_threads: Arc<Mutex<HashSet<String>>>,
     active_acp_sessions: Arc<Mutex<HashSet<String>>>,
+    turn_activity: turn_review::TurnActivity,
 }
 
 impl Desktop {
@@ -241,7 +253,6 @@ impl Desktop {
                 state.stop();
                 let info = self.workspace_info(&workspace);
                 state.file_watch = None;
-                state.turn_reviews = Default::default();
                 let _ = window.set_title(&window_title(Some(&workspace), window.label()));
                 state.workspace = Some(workspace);
                 return Ok(info);
@@ -299,7 +310,100 @@ impl Desktop {
             drop(state);
             let mut reviews = reviews.lock().unwrap();
             ipc::authorize(route, workspace.trusted(&self.data))?;
-            return reviews.request(&workspace, route, body, &jobs);
+            return reviews.request(&workspace, route, body, &jobs, &self.turn_activity);
+        }
+        if route.starts_with("notebook/") {
+            if route == "notebook/diff" {
+                drop(state);
+                return notebook::diff(&workspace, body);
+            }
+            let name = required(body, "name")?;
+            if !name.to_ascii_lowercase().ends_with(".ipynb") {
+                return Err("Chemin de notebook invalide.".into());
+            }
+            if route == "notebook/environment" {
+                let path = workspace.local_path(name)?;
+                let cwd = path.parent().ok_or("Dossier du notebook indisponible.")?;
+                return Ok(
+                    serde_json::json!({ "available": notebook::project_python(cwd, &workspace.root).is_some() }),
+                );
+            }
+            if route == "notebook/stop" {
+                if let Some(kernel) = state.notebooks.remove(name) {
+                    kernel.close();
+                }
+                return Ok(Value::Null);
+            }
+            state
+                .notebooks
+                .retain(|_, client| client.alive.load(Ordering::Acquire));
+            if route == "notebook/run" && !state.notebooks.contains_key(name) {
+                if state.notebooks.len() >= 3 {
+                    return Err(
+                        "Arrête un noyau avant d’en lancer un autre dans cette fenêtre.".into(),
+                    );
+                }
+                let path = workspace.local_path(name)?;
+                let cwd = path.parent().ok_or("Dossier du notebook indisponible.")?;
+                let client = notebook::Notebook::start(
+                    window,
+                    cwd,
+                    &workspace.root,
+                    name.to_owned(),
+                    required(body, "kernel")?,
+                    body["project"] == true,
+                )?;
+                state.notebooks.insert(name.to_owned(), client);
+            }
+            let client = state
+                .notebooks
+                .get(name)
+                .cloned()
+                .ok_or("Le noyau est arrêté.")?;
+            drop(state);
+            if route == "notebook/interrupt" {
+                return client.interrupt();
+            }
+            if client.kernel != required(body, "kernel")?
+                || client.project != (body["project"] == true)
+            {
+                return Err("Le noyau du document a changé. Arrête le noyau actif avant de relancer une cellule.".into());
+            }
+            return client.run(body);
+        }
+        if route.starts_with("lsp/") {
+            let language = required(body, "language")?;
+            state
+                .language_servers
+                .retain(|_, server| server.alive.load(Ordering::Acquire));
+            if route == "lsp/stop" {
+                if let Some(server) = state.language_servers.remove(language) {
+                    server.close();
+                }
+                return Ok(Value::Null);
+            }
+            if route == "lsp/start" {
+                if state.language_servers.contains_key(language) {
+                    return Ok(Value::Null);
+                }
+                let server = lsp::LanguageServer::spawn(window, &workspace.root, language)?;
+                state
+                    .language_servers
+                    .insert(language.to_owned(), server.clone());
+                drop(state);
+                let result = server.initialize();
+                if result.is_err() {
+                    server.close();
+                }
+                return result;
+            }
+            let server = state
+                .language_servers
+                .get(language)
+                .cloned()
+                .ok_or("Active d’abord le serveur LSP.")?;
+            drop(state);
+            return server.request(&workspace, route, body);
         }
         if route == "files/watch" {
             if state.file_watch.is_none() {
@@ -315,7 +419,11 @@ impl Desktop {
         }
         if ipc::workspace_operation(route) {
             if route == "save" {
-                return workspace.request(route, params, body);
+                let result = workspace.request(route, params, body);
+                if result.is_ok() {
+                    self.turn_activity.editor_saved(&workspace.root);
+                }
+                return result;
             }
             drop(state);
             return workspace.request(route, params, body);
@@ -411,34 +519,6 @@ fn scoped_command(program: impl AsRef<OsStr>, workspace: &Path) -> Command {
     process.env("PATH", scoped_path(workspace));
     platform::apply_execution_policy(&mut process);
     process
-}
-
-#[cfg(test)]
-mod executable_tests {
-    use super::*;
-
-    #[test]
-    fn only_executables_outside_the_workspace_can_be_selected() {
-        let fixture = tempfile::tempdir().unwrap();
-        let inside = fixture.path().join("repo");
-        let sibling = fixture.path().join("repo-shell");
-        fs::create_dir(&inside).unwrap();
-        fs::create_dir(&sibling).unwrap();
-        let untrusted = inside.join(platform::tool_name("agent"));
-        let installed = sibling.join(platform::tool_name("agent"));
-        fs::write(&untrusted, "fixture, never executed").unwrap();
-        fs::write(&installed, "fixture, never executed").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for path in [&installed, &untrusted] {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-            }
-        }
-        let root = dunce::canonicalize(inside).unwrap();
-        assert!(checked_executable(untrusted, Some(&root)).is_none());
-        assert!(checked_executable(installed, Some(&root)).is_some());
-    }
 }
 
 fn claude_extension_binary() -> Option<PathBuf> {
@@ -540,6 +620,7 @@ fn main() {
                 windows: Mutex::default(),
                 active_threads: Arc::default(),
                 active_acp_sessions: Arc::default(),
+                turn_activity: Default::default(),
             });
             app.manage(desktop.clone());
             desktop
@@ -573,4 +654,32 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod executable_tests {
+    use super::*;
+
+    #[test]
+    fn only_executables_outside_the_workspace_can_be_selected() {
+        let fixture = tempfile::tempdir().unwrap();
+        let inside = fixture.path().join("repo");
+        let sibling = fixture.path().join("repo-shell");
+        fs::create_dir(&inside).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let untrusted = inside.join(platform::tool_name("agent"));
+        let installed = sibling.join(platform::tool_name("agent"));
+        fs::write(&untrusted, "fixture, never executed").unwrap();
+        fs::write(&installed, "fixture, never executed").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&installed, &untrusted] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let root = dunce::canonicalize(inside).unwrap();
+        assert!(checked_executable(untrusted, Some(&root)).is_none());
+        assert!(checked_executable(installed, Some(&root)).is_some());
+    }
 }

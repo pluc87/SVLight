@@ -54,7 +54,9 @@
           </div>
         </form>
         <section id="turn-review" aria-label="Revue du tour" hidden>
+          <span class="group-label">Modifications observées pendant le tour</span>
           <select id="turn-reviews" aria-label="Tour à examiner"></select>
+          <div id="turn-review-warning" role="status"></div>
           <div id="turn-review-skipped" role="status"></div>
           <div id="turn-review-files"></div>
         </section>
@@ -69,6 +71,9 @@
         <button id="markdown-open" class="icon" type="button" title="Aperçu Markdown (Ctrl+Maj+V)" aria-label="Aperçu Markdown" hidden>◫</button>
         <button id="review-toggle" class="icon" type="button" title="Notes de revue" aria-label="Notes de revue" aria-controls="review-notes" aria-expanded="false" disabled>✎<span id="review-count" aria-hidden="true"></span></button>
         <button id="split-toggle" class="icon" type="button" title="Scinder l’affichage" aria-label="Scinder l’affichage" aria-controls="split-reader" aria-expanded="false" disabled>◧</button>
+        <button id="line-wrap" class="icon" type="button" title="Retour à la ligne (Alt+Z)" aria-label="Retour à la ligne" aria-pressed="false" hidden>↵</button>
+        <button id="notebook-toggle" class="icon" type="button" title="Afficher le JSON du notebook" aria-label="Afficher le JSON du notebook" hidden>{ }</button>
+        <button id="agents-show" class="outline" type="button" title="Afficher les agents (Ctrl+Alt+B)" aria-controls="agent-panel" hidden>Afficher les agents</button>
         <details id="editor-action-settings">
           <summary title="Réglages des actions IA" aria-label="Réglages des actions IA">⚙</summary>
           <div class="settings-card">
@@ -106,6 +111,14 @@
           </div>
           <div id="code" hidden></div>
           <pre id="diff" hidden></pre>
+          <section id="notebook-pane" aria-label="Notebook Jupyter" hidden>
+            <header><strong id="notebook-title"></strong><span id="notebook-state" role="status"></span>
+              <select id="notebook-environment" aria-label="Environnement du noyau" hidden></select>
+              <button id="notebook-interrupt" class="outline" type="button">Interrompre</button>
+              <button id="notebook-stop" class="outline" type="button">Arrêter le noyau</button>
+            </header>
+            <div id="notebook-cells"></div>
+          </section>
           <article id="markdown-preview" aria-label="Aperçu Markdown" hidden></article>
         </div>
         <div id="split-divider" class="resize vertical" role="separator" aria-label="Largeur des deux fichiers" aria-orientation="vertical" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50" tabindex="0" hidden></div>
@@ -351,6 +364,7 @@
     <button id="workspace-trust" type="button" title="Gérer la confiance du dossier" hidden></button>
     <button id="branch" title="Afficher Git" type="button">Git</button>
     <output id="status" aria-live="polite"></output>
+    <button id="lsp-toggle" type="button" aria-pressed="false" hidden>LSP</button>
     <span id="encoding" hidden>UTF-8</span>
   </footer>
   <dialog class="result-dialog" id="symbol-results" aria-labelledby="symbol-title">

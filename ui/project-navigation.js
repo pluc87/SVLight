@@ -1,6 +1,6 @@
 import { $, button, element, query, status, report } from "./dom.js";
 
-export function projectNavigation({ api, files, openReference, showSearch, workspace }) {
+export function projectNavigation({ api, files, openReference, showSearch, workspace, lsp }) {
   let semanticWorker;
   let semanticIdle;
   let semanticBusy = false;
@@ -37,19 +37,28 @@ export function projectNavigation({ api, files, openReference, showSearch, works
     clearTimeout(semanticIdle);
     status("Recherche du symbole…");
     try {
-      const snapshot = await api("semantic-project", { name });
-      const projectFiles = new Map(snapshot.files.map((file) => [file.name, file]));
-      for (const [id, tab] of files().tabs) {
-        if (tab.state && /\.[cm]?[jt]sx?$/i.test(id)) projectFiles.set(id, { name: id, text: tab.state.doc.toString() });
+      let locations = await lsp.navigate(name, action, offset);
+      let truncated = false;
+      if (!locations) {
+        if (!/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(name)) {
+          status("Démarre le serveur LSP dans la barre d’état.");
+          return;
+        }
+        const snapshot = await api("semantic-project", { name });
+        truncated = snapshot.truncated;
+        const projectFiles = new Map(snapshot.files.map((file) => [file.name, file]));
+        for (const [id, tab] of files().tabs) {
+          if (tab.state && /\.[cm]?[jt]sx?$/i.test(id)) projectFiles.set(id, { name: id, text: tab.state.doc.toString() });
+        }
+        projectFiles.set(name, { name, text });
+        locations = await analyzeSymbol({ name, action, offset, files: Array.from(projectFiles.values()) });
       }
-      projectFiles.set(name, { name, text });
-      const locations = await analyzeSymbol({ name, action, offset, files: Array.from(projectFiles.values()) });
       if (files().activeFile !== name) { status(""); return; }
       if (!locations.length) {
-        status(snapshot.truncated ? "Aucun résultat dans les fichiers analysés. Le dossier dépasse la limite d’analyse." : "Aucun résultat pour ce symbole dans le dossier.");
+        status(truncated ? "Aucun résultat dans les fichiers analysés. Le dossier dépasse la limite d’analyse." : "Aucun résultat pour ce symbole dans le dossier.");
         return;
       }
-      status(snapshot.truncated ? "Résultats partiels. Le dossier dépasse la limite d’analyse." : "");
+      status(truncated ? "Résultats partiels. Le dossier dépasse la limite d’analyse." : "");
       if (locations.length === 1 && action !== "references") {
         await openReference(locations[0]);
         return;

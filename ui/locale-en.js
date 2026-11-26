@@ -1,4 +1,12 @@
 export default {
+  "Afficher le JSON du notebook": "Show notebook JSON",
+  "Arrêter le noyau": "Stop kernel",
+  "Notebook Jupyter": "Jupyter notebook",
+  "Retour à la ligne": "Word wrap",
+  "Retour à la ligne (Alt+Z)": "Word wrap (Alt+Z)",
+  "Afficher les agents": "Show agents",
+  "Afficher les agents (Ctrl+Alt+B)": "Show agents (Ctrl+Alt+B)",
+  "Modifications observées pendant le tour": "Changes observed during the turn",
   "Branche Git": "Git branch",
   "Comparer": "Compare",
   "Fermer l’ouverture rapide": "Close Quick Open",

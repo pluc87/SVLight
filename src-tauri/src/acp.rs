@@ -156,7 +156,7 @@ impl Acp {
         let handshake = owned.rpc("initialize", json!({
             "protocolVersion": 1, "clientCapabilities": if agent == Agent::Claude && interactive { json!({"subagents": {}}) } else { json!({}) },
             "clientInfo": { "name": "svlight", "title": "SVLight", "version": env!("CARGO_PKG_VERSION") }
-        }), 25);
+        }), Some(25));
         match handshake {
             Ok(value) if value["protocolVersion"] == 1 => Ok(owned),
             Ok(_) => {
@@ -181,7 +181,11 @@ impl Acp {
     }
 
     pub fn models(&self, root: &std::path::Path) -> Result<Value> {
-        let session = self.rpc("session/new", json!({ "cwd": root, "mcpServers": [] }), 35)?;
+        let session = self.rpc(
+            "session/new",
+            json!({ "cwd": root, "mcpServers": [] }),
+            Some(35),
+        )?;
         let list = session["configOptions"]
             .as_array()
             .into_iter()
@@ -206,15 +210,31 @@ impl Acp {
             .map_err(detail)
     }
 
-    fn rpc(&self, method: &str, params: Value, seconds: u64) -> Result<Value> {
+    fn rpc(&self, method: &str, params: Value, seconds: Option<u64>) -> Result<Value> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::sync_channel(1);
-        self.pending.lock().unwrap().insert(id, tx);
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if !self.alive.load(Ordering::Acquire) {
+                return Err("Le processus de l’agent s’est arrêté.".into());
+            }
+            pending.insert(id, tx);
+        }
         let result = self
             .send(&json!({ "jsonrpc":"2.0", "id":id, "method":method, "params":params }))
             .and_then(|_| {
-                rx.recv_timeout(Duration::from_secs(seconds))
-                    .map_err(|_| format!("Délai dépassé ({method})."))?
+                if let Some(seconds) = seconds {
+                    rx.recv_timeout(Duration::from_secs(seconds))
+                        .map_err(|error| match error {
+                            mpsc::RecvTimeoutError::Timeout => format!("Délai dépassé ({method})."),
+                            mpsc::RecvTimeoutError::Disconnected => {
+                                "Le processus de l’agent s’est arrêté.".to_owned()
+                            }
+                        })?
+                } else {
+                    rx.recv()
+                        .map_err(|_| "Le processus de l’agent s’est arrêté.")?
+                }
             });
         self.pending.lock().unwrap().remove(&id);
         result
@@ -422,7 +442,9 @@ impl Acp {
             .transpose()?;
         let current = self.session.lock().unwrap().take();
         if let Some(previous) = current {
-            if let Err(error) = self.rpc("session/close", json!({"sessionId":previous.id}), 10) {
+            if let Err(error) =
+                self.rpc("session/close", json!({"sessionId":previous.id}), Some(10))
+            {
                 *self.session.lock().unwrap() = Some(previous);
                 return Err(error);
             }
@@ -438,7 +460,7 @@ impl Acp {
         } else {
             "session/new"
         };
-        let mut response = self.rpc(method, params, 40)?;
+        let mut response = self.rpc(method, params, Some(40))?;
         let id = id
             .or_else(|| response["sessionId"].as_str())
             .ok_or("Identifiant de session ACP manquant.")?
@@ -484,11 +506,11 @@ impl Acp {
                 if body["cursor"].is_string() {
                     params["cursor"] = body["cursor"].clone();
                 }
-                self.rpc("session/list", params, 20)
+                self.rpc("session/list", params, Some(20))
             }
             "config" => self.exclusive(|| self.rpc("session/set_config_option", json!({
                 "sessionId":self.current()?, "configId":required(body,"id")?, "value":required(body,"value")?
-            }), 20)),
+            }), Some(20))),
             "prompt" => self.exclusive(|| {
                 let text = required(body,"text")?;
                 if text.trim().is_empty() || text.len() > 100_000 { return Err("Message invalide.".into()); }
@@ -498,7 +520,7 @@ impl Acp {
                 }
                 self.rpc("session/prompt", json!({
                     "sessionId":id, "prompt":[{"type":"text","text":text}]
-                }), 900)
+                }), None)
             }),
             "cancel" => {
                 self.send(&json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.current()?}}))?;

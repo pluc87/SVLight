@@ -3,8 +3,8 @@ import { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment } f
 import { bracketMatching, ensureSyntaxTree, foldGutter, foldKeymap, HighlightStyle, indentOnInput, language as activeLanguage, LanguageDescription, syntaxHighlighting } from "@codemirror/language";
 import { linter, lintGutter, lintKeymap } from "@codemirror/lint";
 import { gotoLine, highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
-import { EditorState, RangeSet, StateEffect, StateField, Text } from "@codemirror/state";
-import { EditorView, GutterMarker, crosshairCursor, drawSelection, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumberMarkers, lineNumbers, rectangularSelection } from "@codemirror/view";
+import { Compartment, EditorState, RangeSet, StateEffect, StateField, Text } from "@codemirror/state";
+import { EditorView, GutterMarker, crosshairCursor, drawSelection, highlightActiveLine, highlightActiveLineGutter, hoverTooltip, keymap, lineNumberMarkers, lineNumbers, rectangularSelection } from "@codemirror/view";
 import { languages } from "@codemirror/language-data";
 import { tags } from "@lezer/highlight";
 import { codeActionHandlers, editorMenu, focusReplace, navigateSymbol, projectSearchHandlers, reviewHandlers, semanticNavigationHandlers } from "./editor-menu.js";
@@ -38,6 +38,84 @@ const reviewMarkers = StateField.define({
   },
   provide: (field) => lineNumberMarkers.from(field),
 });
+
+const lspConfig = new Compartment();
+const lineWrap = new Compartment();
+const setLspDiagnostics = StateEffect.define();
+const lspDiagnostics = StateField.define({
+  create: () => [],
+  update(values, transaction) {
+    const effect = transaction.effects.find((entry) => entry.is(setLspDiagnostics));
+    return effect ? effect.value : transaction.docChanged ? [] : values;
+  },
+});
+
+function lspOffset(doc, position) {
+  if (!Number.isSafeInteger(position?.line) || position.line < 0 || position.line >= doc.lines ||
+      !Number.isSafeInteger(position.character) || position.character < 0) return null;
+  const line = doc.line(position.line + 1);
+  return Math.min(line.to, line.from + position.character);
+}
+
+export function applyLspDiagnostics(view, values) {
+  const doc = view.state.doc;
+  const results = [];
+  for (const entry of values) {
+    const from = lspOffset(doc, entry.range?.start);
+    const to = lspOffset(doc, entry.range?.end);
+    if (from == null || to == null || from > to || !entry.message) continue;
+    results.push({ from, to, message: entry.message, source: "LSP",
+      severity: ({ 1: "error", 2: "warning", 3: "info", 4: "hint" })[entry.severity] || "error" });
+  }
+  view.dispatch({ effects: setLspDiagnostics.of(results) });
+}
+
+function lspFeatures(query) {
+  const source = async (context) => {
+    const word = context.matchBefore(/[\p{L}\p{N}_$]+/u);
+    if (!context.explicit && !word || !context.view) return null;
+    const response = await query("completion", context.pos, context.view).catch(() => null);
+    if (context.aborted || !response) return null;
+    const items = Array.isArray(response) ? response : response.items;
+    if (!items?.length) return null;
+    const options = items.slice(0, 100).filter((item) => typeof item.label === "string" && item.insertTextFormat !== 2)
+      .map((item) => {
+        const text = item.textEdit?.newText ?? item.insertText ?? item.label;
+        const range = item.textEdit?.range ?? item.textEdit?.insert;
+        return { label: item.label, detail: item.detail?.slice?.(0, 100),
+          apply(view, _, from, to) {
+            const start = lspOffset(view.state.doc, range?.start) ?? from;
+            const end = lspOffset(view.state.doc, range?.end) ?? to;
+            if (start <= end && typeof text === "string") {
+              const insert = view.state.toText(text.replaceAll("\r\n", "\n").replaceAll("\n", view.state.lineBreak));
+              view.dispatch({ changes: { from: start, to: end, insert }, selection: { anchor: start + insert.length },
+                userEvent: "input.complete" });
+            }
+          } };
+      });
+    return options.length ? { from: word?.from ?? context.pos, options } : null;
+  };
+  source.lsp = true;
+  return [
+    EditorState.languageData.of(() => [{ autocomplete: source }]),
+    hoverTooltip(async (view, offset) => {
+      const result = await query("hover", offset, view).catch(() => null);
+      const items = Array.isArray(result?.contents) ? result.contents : [result?.contents];
+      const text = items.map((item) => typeof item === "string" ? item : item?.value || "").filter(Boolean).join("\n\n").slice(0, 12_000);
+      if (!text) return null;
+      return { pos: offset, above: true, create() {
+        const dom = document.createElement("pre");
+        dom.className = "lsp-hover";
+        dom.textContent = text;
+        return { dom };
+      } };
+    }),
+  ];
+}
+
+export function setLineWrap(view, enabled) {
+  view.dispatch({ effects: lineWrap.reconfigure(enabled ? EditorView.lineWrapping : []) });
+}
 
 const theme = EditorView.theme({
   "&": { color: "#dbe6e5", backgroundColor: "#14191b", fontSize: "13px" },
@@ -83,14 +161,15 @@ const labels = EditorState.phrases.of({
 const diagnosticLanguages = new Set(["javascript", "typescript", "python", "rust", "go", "json"]);
 function fallbackCompletion(context) {
   const sources = context.state.languageDataAt("autocomplete", context.pos);
-  return sources.some((source) => source !== fallbackCompletion) ? null : completeAnyWord(context);
+  return sources.some((source) => source !== fallbackCompletion && !source.lsp) ? null : completeAnyWord(context);
 }
 
 const syntaxDiagnostics = [
   linter(({ state }) => {
-    if (state.doc.length > 128 * 1024) return [];
+    const external = state.field(lspDiagnostics);
+    if (state.doc.length > 128 * 1024) return external;
     const tree = ensureSyntaxTree(state, state.doc.length, 8);
-    if (!tree) return [];
+    if (!tree) return external;
     const diagnostics = [];
     tree.iterate({
       enter({ from, to, type }) {
@@ -103,8 +182,9 @@ const syntaxDiagnostics = [
         }
       },
     });
-    return diagnostics;
-  }, { delay: 800 }),
+    return [...diagnostics, ...external];
+  }, { delay: 800, needsRefresh: (update) => update.transactions.some((transaction) =>
+    transaction.effects.some((effect) => effect.is(setLspDiagnostics))) }),
   lintGutter(),
 ];
 
@@ -128,7 +208,8 @@ export async function createState(title, text, onUpdate) {
     extensions: [
       EditorState.lineSeparator.of(lineSeparator),
       EditorState.allowMultipleSelections.of(true),
-      lineNumbers(), reviewMarkers, gitMarkers, drawSelection(), highlightActiveLine(), highlightActiveLineGutter(),
+      lineNumbers(), reviewMarkers, gitMarkers, lspConfig.of([]), lspDiagnostics, lineWrap.of([]),
+      drawSelection(), highlightActiveLine(), highlightActiveLineGutter(),
       rectangularSelection(), crosshairCursor(), history({ minDepth: 40 }),
       indentOnInput(), bracketMatching(), closeBrackets(), foldGutter(),
       search({ top: true }), highlightSelectionMatches(),
@@ -140,21 +221,22 @@ export async function createState(title, text, onUpdate) {
       ]),
       theme, labels, syntaxHighlighting(colors), syntax || [],
       outline?.extension || [], editorMenu(outline?.open),
-      diagnosticLanguages.has(languageName) ? syntaxDiagnostics : [],
+      diagnosticLanguages.has(languageName) || /\.pyi$/i.test(title) ? syntaxDiagnostics : [],
       EditorView.updateListener.of(onUpdate),
     ],
   });
 }
 
-export function mount(state, parent, { searchProject, semanticNavigation, codeAction, annotate } = {}) {
+export function mount(state, parent, { searchProject, semanticNavigation, codeAction, annotate, lsp, wrap } = {}) {
   const editor = new EditorView({ state, parent });
   if (codeAction) codeActionHandlers.set(editor, codeAction);
   if (annotate) reviewHandlers.set(editor, annotate);
   if (searchProject) projectSearchHandlers.set(editor, searchProject);
-  const languageName = state.facet(activeLanguage)?.name;
-  if (typeof semanticNavigation === "function" && (languageName === "javascript" || languageName === "typescript")) {
+  if (typeof semanticNavigation === "function") {
     semanticNavigationHandlers.set(editor, semanticNavigation);
   }
+  if (lsp || wrap) editor.dispatch({ effects: [lspConfig.reconfigure(lsp ? lspFeatures(lsp) : []),
+    lineWrap.reconfigure(wrap ? EditorView.lineWrapping : [])] });
   return editor;
 }
 
@@ -168,7 +250,7 @@ export function mountReader(source, parent, annotate, text) {
         EditorState.readOnly.of(true), EditorView.editable.of(false),
         EditorView.contentAttributes.of({ tabindex: "0", "aria-label": "Fichier à droite, lecture seule" }),
         theme, labels, syntaxHighlighting(colors), syntax?.extension || [],
-        lineNumbers(), reviewMarkers, drawSelection(), highlightActiveLineGutter(),
+        lineNumbers(), reviewMarkers, lineWrap.of([]), drawSelection(), highlightActiveLineGutter(),
         search({ top: true }), keymap.of(searchKeymap), editorMenu(undefined, false),
       ],
     }),

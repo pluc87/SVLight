@@ -196,3 +196,74 @@ pub fn request(
         _ => Err("Action Git inconnue.".into()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn splits_two_hunks_and_keeps_the_git_header() {
+        let header = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n";
+        let first = "@@ -1 +1 @@\n-old\n+new\n";
+        let second = "@@ -30 +31,2 @@\n-old again\n+new line\n+other line\n";
+        let diff = format!("{header}{first}{second}");
+        assert_eq!(hunks(&diff), (header, vec![first, second]));
+        assert!(hunks(&format!("{diff}{diff}")).1.is_empty());
+    }
+
+    #[test]
+    fn stages_only_the_second_hunk_in_a_real_index() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        git(dir, &["init", "-b", "main"]).unwrap();
+        git(dir, &["config", "core.autocrlf", "false"]).unwrap();
+        git(dir, &["config", "user.name", "Fixture"]).unwrap();
+        git(dir, &["config", "user.email", "fixture@example.invalid"]).unwrap();
+        let name = "two hunks.txt";
+        let baseline = (1..=42)
+            .map(|line| format!("line {line:02}\n"))
+            .collect::<String>();
+        fs::write(dir.join(name), &baseline).unwrap();
+        git(dir, &["add", "--", name]).unwrap();
+        git(dir, &["commit", "-m", "Fixture initiale"]).unwrap();
+        let edited = baseline
+            .replace("line 03", "changed first")
+            .replace("line 36", "changed second");
+        fs::write(dir.join(name), &edited).unwrap();
+        let workspace = Workspace::open(dir, dir).unwrap();
+        let jobs = CommandJobs::default();
+        let diff = workspace
+            .diff(&json!({"name":name,"layer":"work"}))
+            .unwrap();
+        let diff = diff.as_str().unwrap();
+        assert_eq!(hunks(diff).1.len(), 2);
+        request(
+            &workspace,
+            "git/hunk",
+            &json!({"name":name,"layer":"work","index":1,"digest":version(diff.as_bytes())}),
+            &jobs,
+        )
+        .unwrap();
+        let staged = git(dir, &["diff", "--cached", "--", name]).unwrap();
+        assert!(staged.contains("+changed second"));
+        assert!(!staged.contains("+changed first"));
+        let index_diff = workspace
+            .diff(&json!({"name":name,"layer":"index"}))
+            .unwrap();
+        request(
+            &workspace,
+            "git/hunk",
+            &json!({"name":name,"layer":"index","index":0,
+            "digest":version(index_diff.as_str().unwrap().as_bytes())}),
+            &jobs,
+        )
+        .unwrap();
+        assert!(
+            git(dir, &["diff", "--cached", "--", name])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), edited);
+    }
+}

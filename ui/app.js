@@ -9,6 +9,7 @@ import { initI18n } from "./i18n.js";
 import { quickFiles } from "./quick-files.js";
 import { turnReview } from "./turn-review.js";
 import { workspaceLayout } from "./workspace-layout.js";
+import { languageServices } from "./language-services.js";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -46,6 +47,8 @@ function updateTrust(trusted) {
     for (const record of [...terminals.values()]) removeTerminal(record);
     showTerminal(false);
   }
+  files.notebookStateChanged();
+  lsp.stateChanged();
   refreshGit().catch(report);
 }
 
@@ -176,6 +179,8 @@ async function start() {
   });
   await getCurrentWebviewWindow().listen("vslight-event", ({ payload: event }) => {
     if (event.type === "open-file-change") { files.diskChanged(event.names); return; }
+    if (event.type.startsWith("notebook-")) { files.notebookEvent(event); return; }
+    if (event.type.startsWith("lsp-")) { lsp.event(event); return; }
     if (event.type === "workspace-trust") {
       updateTrust(event.trusted);
       return;
@@ -248,11 +253,13 @@ $("sidebar-tabs").onclick = (event) => {
 };
 function setAgentsVisible(visible) {
   $("layout").classList.toggle("agents-collapsed", !visible);
+  $("agents-show").hidden = visible;
   $("rail-agents").setAttribute("aria-expanded", String(visible));
   $("rail-agents").title = (visible ? "Masquer" : "Afficher") + " le panneau agents (Ctrl+Alt+B)";
 }
 $("rail-agents").onclick = () => setAgentsVisible($("layout").classList.contains("agents-collapsed"));
-$("agents-hide").onclick = () => { setAgentsVisible(false); $("rail-agents").focus(); };
+$("agents-hide").onclick = () => { setAgentsVisible(false); $("agents-show").focus(); };
+$("agents-show").onclick = () => { setAgentsVisible(true); $("agents-hide").focus(); };
 $("window-minimize").onclick = () => getCurrentWindow().minimize().catch(report);
 $("window-maximize").onclick = () => getCurrentWindow().toggleMaximize().catch(report);
 $("window-close").onclick = () => getCurrentWindow().close().catch(report);
@@ -284,11 +291,11 @@ $("close-agent").onclick = () => {
   if (terminal) closeTerminal(terminal);
 };
 $("new-window").onclick = () => api("window/new", {}).catch(report);
-const dirtyFiles = () => Array.from(tabs.values()).some((tab) => tab.dirty);
+const dirtyFiles = () => Array.from(tabs.values()).some((tab) => tab.dirty || files.notebookHasDraft(tab.name));
 $("open-workspace").onclick = async () => {
   const consequences = [
     dirtyFiles() ? "fermer les fichiers non enregistrés" : "",
-    codex.enabled || [...acpPanels.values()].some((agent) => agent.running) || terminals.size || quickActions.running
+    codex.enabled || [...acpPanels.values()].some((agent) => agent.running) || terminals.size || quickActions.running || files.notebookRunning() || lsp.running()
       ? "arrêter les sessions de cette fenêtre" : "",
   ].filter(Boolean);
   if (consequences.length && !(await confirmAction("Changer de dossier et " + consequences.join(" et ") + " ?"))) return;
@@ -307,6 +314,13 @@ $("open-workspace").onclick = async () => {
 };
 document.querySelectorAll("[data-resize]").forEach(resizePanel);
 document.addEventListener("keydown", (event) => {
+  if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === "KeyZ" &&
+      !$("line-wrap").hidden && !event.target.closest(".xterm")) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) $("line-wrap").click();
+    return;
+  }
   if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.code === "KeyP" &&
       workspace && !event.target.closest(".xterm")) {
     event.preventDefault();
@@ -399,10 +413,11 @@ function addEditorContext(agent, text) {
   codex.addContext(text);
 }
 
-const { searchProject, semanticNavigation } = projectNavigation({ api, files: () => files, workspace: () => workspace,
+const lsp = languageServices({ api, trusted: () => Boolean(workspace?.trusted) });
+const { searchProject, semanticNavigation } = projectNavigation({ api, files: () => files, workspace: () => workspace, lsp,
   openReference: (...args) => files.openReference(...args), showSearch: () => selectSidebar("search"),
 });
-const files = workspaceFiles({ api, workspace: () => workspace, searchProject, semanticNavigation,
+const files = workspaceFiles({ api, workspace: () => workspace, searchProject, semanticNavigation, lsp,
   layoutChanged: () => savedLayout.schedule(),
   quickAction: (...args) => quickActions.open(...args), refreshGit,
   async sendReview(member, text) {
@@ -431,7 +446,8 @@ const quickActions = editorActions({
 });
 const profiles = profileControls({ api, workspace: () => workspace, agentNames, selectedAgent: () => activeAgent,
   agentRunning: (key) => key === "codex" ? codex.enabled : acpPanels.get(key)?.running, dirtyFiles,
-  hasProcesses: () => codex.enabled || [...acpPanels.values()].some((agent) => agent.running) || quickActions.running || terminals.size,
+  hasProcesses: () => codex.enabled || [...acpPanels.values()].some((agent) => agent.running) ||
+    quickActions.running || terminals.size || files.notebookRunning() || lsp.running(),
   beforeChange: () => savedLayout.save(), reload() { switchingWorkspace = true; location.reload(); },
 });
 const lastThreads = {};

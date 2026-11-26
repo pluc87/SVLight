@@ -1,0 +1,484 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Stdio};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    mpsc,
+};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tauri::{Url, WebviewWindow};
+
+use crate::{
+    Result, checked_executable, cli_for_workspace, detail, emit,
+    process_job::ProcessJob,
+    required, scoped_command,
+    workspace::{Workspace, version},
+};
+
+const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+type Reply = mpsc::SyncSender<Result<Value>>;
+
+pub fn executable(language: &str, root: &Path) -> Result<(PathBuf, &'static [&'static str])> {
+    let (binary, variable, arguments): (_, _, &[_]) = match language {
+        "python" => ("pyright-langserver", "SVLIGHT_LSP_PYTHON", &["--stdio"]),
+        "rust" => ("rust-analyzer", "SVLIGHT_LSP_RUST", &[]),
+        "typescript" => (
+            "typescript-language-server",
+            "SVLIGHT_LSP_TYPESCRIPT",
+            &["--stdio"],
+        ),
+        _ => return Err("Langage LSP inconnu.".into()),
+    };
+    let path = if let Some(explicit) = std::env::var_os(variable) {
+        checked_executable(explicit, Some(root))
+    } else {
+        cli_for_workspace(binary, Some(root))
+    };
+    Ok((
+        path.ok_or_else(|| {
+            format!("Serveur introuvable : installe {binary} ou renseigne {variable}.")
+        })?,
+        arguments,
+    ))
+}
+
+pub fn language_for(name: &str) -> Option<(&'static str, &'static str)> {
+    match Path::new(name)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "py" | "pyi" => Some(("python", "python")),
+        "rs" => Some(("rust", "rust")),
+        "js" | "mjs" | "cjs" => Some(("typescript", "javascript")),
+        "jsx" => Some(("typescript", "javascriptreact")),
+        "ts" | "mts" | "cts" => Some(("typescript", "typescript")),
+        "tsx" => Some(("typescript", "typescriptreact")),
+        _ => None,
+    }
+}
+
+fn packet(reader: &mut impl BufRead) -> Result<Option<Value>> {
+    let mut headers = 0;
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        let count = (&mut *reader)
+            .take(4097)
+            .read_line(&mut line)
+            .map_err(detail)?;
+        if count == 0 {
+            return if headers == 0 {
+                Ok(None)
+            } else {
+                Err("En-tête LSP incomplet.".into())
+            };
+        }
+        headers += count;
+        if headers > 4096 || !line.ends_with('\n') {
+            return Err("En-tête LSP trop volumineux.".into());
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("Content-Length")
+        {
+            if length.is_some() {
+                return Err("Taille LSP en double.".into());
+            }
+            length = value.trim().parse::<usize>().ok();
+        }
+    }
+    let length = length
+        .filter(|size| *size > 0 && *size <= MAX_MESSAGE)
+        .ok_or("Taille LSP invalide.")?;
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).map_err(detail)?;
+    serde_json::from_slice(&bytes).map(Some).map_err(detail)
+}
+
+struct Document {
+    version: u32,
+    digest: String,
+    end: Value,
+}
+
+pub struct LanguageServer {
+    pub alive: AtomicBool,
+    ready: AtomicBool,
+    incremental: AtomicU8,
+    root: PathBuf,
+    language: String,
+    input: Mutex<ChildStdin>,
+    pending: Mutex<HashMap<u64, Reply>>,
+    sequence: AtomicU64,
+    documents: Mutex<HashMap<String, Document>>,
+    job: ProcessJob,
+}
+
+impl LanguageServer {
+    pub fn spawn(window: WebviewWindow, root: &Path, language: &str) -> Result<Arc<Self>> {
+        let (binary, arguments) = executable(language, root)?;
+        let mut child = scoped_command(binary, root)
+            .args(arguments)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(detail)?;
+        let job = ProcessJob::for_child(&mut child).map_err(detail)?;
+        let output = child.stdout.take().ok_or("Sortie LSP indisponible.")?;
+        let input = child.stdin.take().ok_or("Entrée LSP indisponible.")?;
+        let server = Arc::new(Self {
+            alive: AtomicBool::new(true),
+            ready: AtomicBool::new(false),
+            incremental: AtomicU8::new(1),
+            root: root.into(),
+            language: language.into(),
+            input: Mutex::new(input),
+            job,
+            pending: Mutex::default(),
+            sequence: AtomicU64::new(0),
+            documents: Mutex::default(),
+        });
+        let client = server.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(output);
+            while let Ok(Some(message)) = packet(&mut reader) {
+                client.receive(&window, message);
+            }
+            client.alive.store(false, Ordering::Release);
+            client.job.stop();
+            let _ = child.wait();
+            for (_, reply) in client.pending.lock().unwrap().drain() {
+                let _ = reply.send(Err("Le serveur LSP s’est arrêté.".into()));
+            }
+            emit(
+                &window,
+                json!({"type":"lsp-stopped","language":client.language}),
+            );
+        });
+        Ok(server)
+    }
+
+    pub fn initialize(&self) -> Result<Value> {
+        let uri = Url::from_directory_path(&self.root).map_err(|_| "URI de dossier invalide.")?;
+        let name = self
+            .root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("workspace");
+        let response = self.rpc(
+            "initialize",
+            json!({
+                "processId":std::process::id(), "rootUri":uri.as_str(),
+                "workspaceFolders":[{"uri":uri.as_str(),"name":name}],
+                "clientInfo":{"name":"SVLight","version":env!("CARGO_PKG_VERSION")},
+                "capabilities":{
+                    "general":{"positionEncodings":["utf-16"]},
+                    "workspace":{"workspaceFolders":true,"configuration":true},
+                    "textDocument":{
+                        "synchronization":{"dynamicRegistration":false},
+                        "completion":{"completionItem":{"snippetSupport":false}},
+                        "hover":{"contentFormat":["plaintext","markdown"]},
+                        "publishDiagnostics":{"versionSupport":true}
+                    }
+                }
+            }),
+            20,
+        )?;
+        let sync = &response["capabilities"]["textDocumentSync"];
+        let kind = sync
+            .as_u64()
+            .or_else(|| sync["change"].as_u64())
+            .unwrap_or(1);
+        self.incremental.store(kind.min(2) as u8, Ordering::Release);
+        self.notify("initialized", json!({}))?;
+        self.ready.store(true, Ordering::Release);
+        Ok(response)
+    }
+
+    fn send(&self, message: Value) -> Result<()> {
+        let data = serde_json::to_vec(&message).map_err(detail)?;
+        let mut input = self.input.lock().unwrap();
+        write!(input, "Content-Length: {}\r\n\r\n", data.len())
+            .and_then(|_| input.write_all(&data))
+            .and_then(|_| input.flush())
+            .map_err(detail)
+    }
+
+    fn notify(&self, method: &str, params: Value) -> Result<()> {
+        self.send(json!({"jsonrpc":"2.0","method":method,"params":params}))
+    }
+
+    fn rpc(&self, method: &str, params: Value, seconds: u64) -> Result<Value> {
+        let id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if !self.alive.load(Ordering::Acquire) {
+                return Err("Le serveur LSP est arrêté.".into());
+            }
+            pending.insert(id, tx);
+        }
+        let result = self
+            .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .and_then(|_| match rx.recv_timeout(Duration::from_secs(seconds)) {
+                Ok(response) => response,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = self.notify("$/cancelRequest", json!({"id":id}));
+                    Err("Le serveur LSP n’a pas répondu à temps.".into())
+                }
+                Err(_) => Err("Le serveur LSP s’est arrêté.".into()),
+            });
+        self.pending.lock().unwrap().remove(&id);
+        result
+    }
+
+    fn receive(&self, window: &WebviewWindow, mut message: Value) {
+        if let Some(method) = message["method"].as_str() {
+            if !message["id"].is_null() {
+                let id = message["id"].clone();
+                let reply = match method {
+                    "workspace/configuration" => {
+                        let items = message["params"]["items"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                            .min(256);
+                        json!({"id":id,"result":vec![Value::Null;items]})
+                    }
+                    "workspace/workspaceFolders" => {
+                        let name = self
+                            .root
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("workspace");
+                        let result = Url::from_directory_path(&self.root)
+                            .map(|uri| vec![json!({"uri":uri.as_str(),"name":name})])
+                            .unwrap_or_default();
+                        json!({"id":id,"result":result})
+                    }
+                    "client/registerCapability"
+                    | "client/unregisterCapability"
+                    | "window/workDoneProgress/create" => json!({"id":id,"result":null}),
+                    _ => {
+                        json!({"id":id,"error":{"code":-32601,"message":"Unsupported client request"}})
+                    }
+                };
+                let mut reply = reply;
+                reply["jsonrpc"] = json!("2.0");
+                let _ = self.send(reply);
+            } else if method == "textDocument/publishDiagnostics" {
+                let params = &message["params"];
+                if let Some(name) = params["uri"].as_str().and_then(|uri| self.path_name(uri)) {
+                    let diagnostics: Vec<_> = params["diagnostics"].as_array().into_iter().flatten().take(150)
+                        .map(|entry| json!({"range":entry["range"],"severity":entry["severity"],
+                            "message":entry["message"].as_str().unwrap_or("").chars().take(1800).collect::<String>()})).collect();
+                    emit(
+                        window,
+                        json!({"type":"lsp-diagnostics","language":self.language,"name":name,
+                        "version":params["version"],"diagnostics":diagnostics}),
+                    );
+                }
+            }
+            return;
+        }
+        if let Some(id) = message["id"].as_u64()
+            && let Some(reply) = self.pending.lock().unwrap().remove(&id)
+        {
+            let result = if let Some(error) = message["error"]["message"].as_str() {
+                Err(error.to_owned())
+            } else {
+                Ok(message["result"].take())
+            };
+            let _ = reply.send(result);
+        }
+    }
+
+    fn path_name(&self, uri: &str) -> Option<String> {
+        let path = dunce::canonicalize(Url::parse(uri).ok()?.to_file_path().ok()?).ok()?;
+        let name = path
+            .strip_prefix(&self.root)
+            .ok()?
+            .to_str()?
+            .replace('\\', "/");
+        if name.is_empty()
+            || name
+                .split('/')
+                .any(|part| part.starts_with(".git") || part == ".vslight-state")
+        {
+            return None;
+        }
+        Some(name)
+    }
+
+    fn document(&self, workspace: &Workspace, body: &Value) -> Result<(String, &'static str)> {
+        if !self.ready.load(Ordering::Acquire) {
+            return Err("Le serveur LSP s’initialise.".into());
+        }
+        let name = required(body, "name")?;
+        let (language, id) = language_for(name).ok_or("Format de document LSP inconnu.")?;
+        if language != self.language {
+            return Err("Le document utilise un autre serveur LSP.".into());
+        }
+        let uri = Url::from_file_path(workspace.local_path(name)?)
+            .map_err(|_| "URI du document invalide.")?;
+        Ok((uri.to_string(), id))
+    }
+
+    fn sync(&self, uri: &str, language_id: &str, text: &str) -> Result<u32> {
+        if text.len() > 1024 * 1024 {
+            return Err("Document trop volumineux pour le LSP.".into());
+        }
+        let digest = version(text.as_bytes());
+        let mut documents = self.documents.lock().unwrap();
+        let change = self.incremental.load(Ordering::Acquire);
+        let revision = if let Some(old) = documents.get(uri) {
+            if old.digest == digest || change == 0 {
+                return Ok(old.version);
+            }
+            let version = old.version + 1;
+            let content = if change == 2 {
+                json!({"range":{"start":{"line":0,"character":0},"end":old.end},"text":text})
+            } else {
+                json!({"text":text})
+            };
+            self.notify(
+                "textDocument/didChange",
+                json!({"textDocument":{"uri":uri,"version":version},"contentChanges":[content]}),
+            )?;
+            version
+        } else {
+            if documents.len() >= 64 {
+                return Err("Trop de documents sont ouverts sur ce serveur LSP.".into());
+            }
+            self.notify(
+                "textDocument/didOpen",
+                json!({"textDocument":{
+                    "uri":uri,"languageId":language_id,"version":1,"text":text
+                }}),
+            )?;
+            1
+        };
+        let last = text.rsplit('\n').next().unwrap_or_default();
+        let end = json!({"line":text.bytes().filter(|byte| *byte == b'\n').count(), "character":last.encode_utf16().count()});
+        documents.insert(
+            uri.into(),
+            Document {
+                version: revision,
+                digest,
+                end,
+            },
+        );
+        Ok(revision)
+    }
+
+    pub fn request(&self, workspace: &Workspace, route: &str, body: &Value) -> Result<Value> {
+        let (uri, language_id) = self.document(workspace, body)?;
+        if route == "lsp/close-file" {
+            if self.documents.lock().unwrap().remove(&uri).is_some() {
+                self.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))?;
+            }
+            return Ok(Value::Null);
+        }
+        if route == "lsp/sync" {
+            let revision = self.sync(&uri, language_id, required(body, "text")?)?;
+            return Ok(json!({"version":revision}));
+        }
+        let revision = self
+            .documents
+            .lock()
+            .unwrap()
+            .get(&uri)
+            .map(|document| document.version)
+            .ok_or("Document LSP non synchronisé.")?;
+        if body["version"].as_u64() != Some(u64::from(revision)) {
+            return Err("Le document a changé depuis la requête LSP.".into());
+        }
+        let action = required(body, "action")?;
+        let method = match action {
+            "definition" => "textDocument/definition",
+            "typeDefinition" => "textDocument/typeDefinition",
+            "implementation" => "textDocument/implementation",
+            "references" => "textDocument/references",
+            "hover" => "textDocument/hover",
+            "completion" => "textDocument/completion",
+            _ => return Err("Requête LSP inconnue.".into()),
+        };
+        let line = body["line"]
+            .as_u64()
+            .filter(|line| *line <= 1_000_000)
+            .ok_or("Position LSP invalide.")?;
+        let character = body["character"]
+            .as_u64()
+            .filter(|character| *character <= 1_000_000)
+            .ok_or("Position LSP invalide.")?;
+        let mut params =
+            json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}});
+        if action == "references" {
+            params["context"] = json!({"includeDeclaration":true});
+        }
+        let result = self.rpc(method, params, 12)?;
+        if matches!(action, "hover" | "completion") {
+            return Ok(result);
+        }
+        let entries = if let Some(list) = result.as_array() {
+            list.iter().take(100).collect()
+        } else {
+            vec![&result]
+        };
+        let locations = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let name = self.path_name(
+                    entry["uri"]
+                        .as_str()
+                        .or_else(|| entry["targetUri"].as_str())?,
+                )?;
+                let start = if entry.get("range").is_some() {
+                    &entry["range"]["start"]
+                } else {
+                    &entry["targetSelectionRange"]["start"]
+                };
+                Some(
+                    json!({"name":name,"line":start["line"].as_u64()?.checked_add(1)?,
+                "column":start["character"].as_u64()?.checked_add(1)?,"preview":"LSP"}),
+                )
+            })
+            .collect::<Vec<_>>();
+        Ok(json!(locations))
+    }
+
+    pub fn close(&self) {
+        if self.alive.swap(false, Ordering::AcqRel) {
+            self.job.stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_consecutive_messages_with_utf8_byte_lengths() {
+        let json = "{\"text\":\"é\"}";
+        let framed = format!(
+            "Content-Length: {}\r\n\r\n{json}Content-Length: 2\r\n\r\n{{}}",
+            json.len()
+        );
+        let mut bytes = framed.as_bytes();
+        assert_eq!(packet(&mut bytes).unwrap().unwrap()["text"], "é");
+        assert_eq!(packet(&mut bytes).unwrap(), Some(serde_json::json!({})));
+        assert_eq!(packet(&mut bytes).unwrap(), None);
+        assert!(packet(&mut "Content-Length: 99999999\r\n\r\n".as_bytes()).is_err());
+    }
+}

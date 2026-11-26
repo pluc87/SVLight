@@ -39,6 +39,10 @@ pub fn npm_launcher(name: &str) -> OsString {
     format!("{name}.cmd").into()
 }
 
+pub fn venv_python(venv: &Path) -> PathBuf {
+    venv.join("Scripts/python.exe")
+}
+
 pub fn vscode_target() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "windows-aarch64"

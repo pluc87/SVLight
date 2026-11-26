@@ -1,7 +1,12 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicU8, Ordering},
+};
+use std::time::SystemTime;
 
 use crate::{
     Result, detail,
@@ -16,10 +21,67 @@ const MAX_BYTES: usize = 512 * 1024;
 const MAX_FILES: usize = 80;
 const MAX_CAPTURE: usize = 8 * 1024 * 1024;
 type Contents = Option<Vec<u8>>;
+const OVERLAP: u8 = 1;
+const EDITOR_WRITE: u8 = 2;
+
+#[derive(Default)]
+pub struct TurnActivity(Mutex<HashMap<PathBuf, Vec<Weak<AtomicU8>>>>);
+
+impl TurnActivity {
+    fn begin(&self, root: &Path) -> Arc<AtomicU8> {
+        let mut map = self.0.lock().unwrap();
+        map.retain(|_, active| {
+            active.retain(|flag| flag.strong_count() != 0);
+            !active.is_empty()
+        });
+        let active = map.entry(root.to_path_buf()).or_default();
+        let flags = Arc::new(AtomicU8::new(0));
+        for other in active.iter().filter_map(Weak::upgrade) {
+            other.fetch_or(OVERLAP, Ordering::Relaxed);
+            flags.fetch_or(OVERLAP, Ordering::Relaxed);
+        }
+        active.push(Arc::downgrade(&flags));
+        flags
+    }
+
+    fn finish(&self, root: &Path, flags: &Arc<AtomicU8>) -> u8 {
+        let mut map = self.0.lock().unwrap();
+        if let Some(active) = map.get_mut(root) {
+            let weak = Arc::downgrade(flags);
+            active.retain(|other| other.strong_count() != 0 && !Weak::ptr_eq(other, &weak));
+            if active.is_empty() {
+                map.remove(root);
+            }
+        }
+        flags.load(Ordering::Relaxed)
+    }
+
+    pub fn editor_saved(&self, root: &Path) {
+        if let Some(active) = self.0.lock().unwrap().get(root) {
+            for flag in active.iter().filter_map(Weak::upgrade) {
+                flag.fetch_or(EDITOR_WRITE, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+type DiskStamp = std::result::Result<Option<Stamp>, ()>;
+
+enum BaselineFile {
+    Content(Contents),
+    Metadata(DiskStamp),
+}
 
 struct Baseline {
     head: String,
-    dirty: HashMap<String, Result<Contents>>,
+    dirty: HashMap<String, BaselineFile>,
+    flags: Arc<AtomicU8>,
 }
 
 #[derive(Default)]
@@ -31,6 +93,7 @@ pub struct TurnReviews {
 struct Review {
     files: HashMap<String, Change>,
     skipped: usize,
+    flags: u8,
 }
 
 struct Change {
@@ -63,6 +126,18 @@ fn paths(workspace: &Workspace) -> Result<BTreeSet<String>> {
         .flatten()
         .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
         .collect())
+}
+
+fn stamp(workspace: &Workspace, name: &str) -> DiskStamp {
+    let (_, path) = workspace.watch_path(name).map_err(|_| ())?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(Stamp {
+            bytes: meta.len(),
+            modified: meta.modified().ok(),
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 fn disk(workspace: &Workspace, name: &str) -> Result<Contents> {
@@ -258,9 +333,249 @@ fn restore(
     }
 }
 
+impl TurnReviews {
+    pub fn request(
+        &mut self,
+        workspace: &Workspace,
+        route: &str,
+        body: &Value,
+        jobs: &CommandJobs,
+        activity: &TurnActivity,
+    ) -> Result<Value> {
+        let id = required(body, "id")?;
+        if id.len() > 64 || id.is_empty() {
+            return Err("Tour invalide.".into());
+        }
+        if !workspace.git_enabled {
+            return Ok(Value::Null);
+        }
+        match route {
+            "review-turn/start" => {
+                if self.pending.len() >= 8 || self.pending.contains_key(id) {
+                    return Err("Trop de tours ouverts.".into());
+                }
+                let mut dirty = HashMap::new();
+                let mut bytes = 0;
+                let flags = activity.begin(&workspace.root);
+                let names = paths(workspace)?;
+                for (index, name) in names.into_iter().enumerate() {
+                    let saved = if index < MAX_FILES
+                        && bytes < MAX_CAPTURE
+                        && let Ok(content) = disk(workspace, &name)
+                    {
+                        bytes += content.as_ref().map_or(0, Vec::len);
+                        BaselineFile::Content(content)
+                    } else {
+                        BaselineFile::Metadata(stamp(workspace, &name))
+                    };
+                    dirty.insert(name, saved);
+                }
+                self.pending.insert(
+                    id.into(),
+                    Baseline {
+                        head: head(workspace),
+                        dirty,
+                        flags,
+                    },
+                );
+                Ok(Value::Null)
+            }
+            "review-turn/finish" => {
+                let Some(mut baseline) = self.pending.remove(id) else {
+                    return Ok(Value::Null);
+                };
+                let flags = activity.finish(&workspace.root, &baseline.flags);
+                let mut names = paths(workspace)?;
+                names.extend(baseline.dirty.keys().cloned());
+                let current_head = head(workspace);
+                if !baseline.head.is_empty()
+                    && !current_head.is_empty()
+                    && baseline.head != current_head
+                {
+                    let changed = git(
+                        &workspace.root,
+                        &[
+                            "diff",
+                            "--name-only",
+                            "--no-renames",
+                            "-z",
+                            &baseline.head,
+                            &current_head,
+                        ],
+                    )?;
+                    names.extend(changed.split_terminator('\0').map(str::to_owned));
+                }
+                if baseline.head.is_empty() && !current_head.is_empty() {
+                    let changed = git(
+                        &workspace.root,
+                        &["ls-tree", "-r", "--name-only", "-z", &current_head],
+                    )?;
+                    names.extend(changed.split_terminator('\0').map(str::to_owned));
+                }
+                let mut review = Review {
+                    files: HashMap::new(),
+                    skipped: 0,
+                    flags,
+                };
+                let mut bytes = 0;
+                for name in names {
+                    let before = match baseline.dirty.remove(&name) {
+                        Some(BaselineFile::Content(content)) => Ok(content),
+                        Some(BaselineFile::Metadata(before)) => {
+                            if before != stamp(workspace, &name) {
+                                review.skipped += 1;
+                            }
+                            continue;
+                        }
+                        None => base(workspace, &baseline.head, &name, jobs),
+                    };
+                    let (Ok(before), Ok(after)) = (before, disk(workspace, &name)) else {
+                        review.skipped += 1;
+                        continue;
+                    };
+                    if before == after {
+                        continue;
+                    }
+                    if review.files.len() >= MAX_FILES || bytes >= MAX_CAPTURE {
+                        review.skipped += 1;
+                        continue;
+                    }
+                    let Ok((patch, blocks)) = patch(&workspace.root, &name, &before, &after, jobs)
+                    else {
+                        review.skipped += 1;
+                        continue;
+                    };
+                    bytes += patch.len()
+                        + before.as_ref().map_or(0, Vec::len)
+                        + after.as_ref().map_or(0, Vec::len) * 2;
+                    review.files.insert(
+                        name,
+                        Change {
+                            before,
+                            expected: after.clone(),
+                            after,
+                            patch,
+                            blocks,
+                            whole: None,
+                        },
+                    );
+                }
+                self.completed.push_back((id.into(), review));
+                if self.completed.len() > 4 {
+                    self.completed.pop_front();
+                }
+                self.request(workspace, "review-turn/list", body, jobs, activity)
+            }
+            "review-turn/list" | "review-turn/diff" | "review-turn/decide" => {
+                let (_, review) = self
+                    .completed
+                    .iter_mut()
+                    .find(|(key, _)| key == id)
+                    .ok_or("Cette revue a expiré.")?;
+                if route == "review-turn/list" {
+                    let mut names: Vec<_> = review.files.keys().collect();
+                    names.sort_unstable();
+                    return Ok(
+                        json!({"files":names.into_iter().map(|name| review.files[name].info(name, false)).collect::<Vec<_>>(),
+                            "skipped":review.skipped, "overlap": review.flags & OVERLAP != 0, "editorWrite": review.flags & EDITOR_WRITE != 0}),
+                    );
+                }
+                let name = required(body, "name")?;
+                let change = review
+                    .files
+                    .get_mut(name)
+                    .ok_or("Fichier absent de cette revue.")?;
+                if route == "review-turn/diff" {
+                    return Ok(change.info(name, true));
+                }
+                let accept = body["accept"].as_bool().ok_or("Décision invalide.")?;
+                if !accept && review.flags != 0 && body["allowMixed"] != true {
+                    return Err("Confirme l’annulation d’un changement qui peut provenir d’une autre source.".into());
+                }
+                if let Some(index) = body["block"].as_u64() {
+                    let index = index as usize;
+                    if change.whole.is_some()
+                        || change
+                            .blocks
+                            .get(index)
+                            .is_none_or(|block| block.decision.is_some())
+                    {
+                        return Err("Ce bloc est déjà traité ou indisponible.".into());
+                    }
+                    if !accept {
+                        let restored = change.restore_blocks(index)?;
+                        restore(workspace, name, &change.expected, &restored)?;
+                        change.expected = restored;
+                    }
+                    change.blocks[index].decision = Some(accept);
+                } else {
+                    if change.whole.is_some() {
+                        return Err("Ce fichier est déjà traité.".into());
+                    }
+                    if !accept {
+                        restore(workspace, name, &change.expected, &change.before)?;
+                        change.expected = change.before.clone();
+                    }
+                    change.whole = Some(accept);
+                }
+                Ok(change.info(name, true))
+            }
+            _ => Err("Action de revue inconnue.".into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracks_overlapping_turns_and_editor_writes_by_workspace() {
+        let activity = TurnActivity::default();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let first = activity.begin(a.path());
+        let isolated = activity.begin(b.path());
+        let second = activity.begin(a.path());
+        activity.editor_saved(a.path());
+        assert_eq!(activity.finish(a.path(), &first), OVERLAP | EDITOR_WRITE);
+        assert_eq!(activity.finish(a.path(), &second), OVERLAP | EDITOR_WRITE);
+        assert_eq!(activity.finish(b.path(), &isolated), 0);
+        let next = activity.begin(a.path());
+        assert_eq!(activity.finish(a.path(), &next), 0);
+    }
+
+    #[test]
+    fn counts_only_changed_files_beyond_the_capture_limit() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        git(dir, &["init", "-b", "main"]).unwrap();
+        for index in 0..=MAX_FILES {
+            fs::write(dir.join(format!("{index:03}.txt")), "avant").unwrap();
+        }
+        let workspace = Workspace::open(dir, dir).unwrap();
+        let jobs = CommandJobs::default();
+        let activity = TurnActivity::default();
+        let mut reviews = TurnReviews::default();
+        let initial = json!({"id": "unchanged"});
+        reviews
+            .request(&workspace, "review-turn/start", &initial, &jobs, &activity)
+            .unwrap();
+        let unchanged = reviews
+            .request(&workspace, "review-turn/finish", &initial, &jobs, &activity)
+            .unwrap();
+        assert_eq!(unchanged["skipped"], 0);
+        let update = json!({"id":"changed"});
+        reviews
+            .request(&workspace, "review-turn/start", &update, &jobs, &activity)
+            .unwrap();
+        fs::write(dir.join(format!("{MAX_FILES:03}.txt")), "contenu différent").unwrap();
+        let changed = reviews
+            .request(&workspace, "review-turn/finish", &update, &jobs, &activity)
+            .unwrap();
+        assert_eq!(changed["skipped"], 1);
+        assert!(changed["files"].as_array().unwrap().is_empty());
+    }
 
     #[test]
     fn restores_selected_blocks_against_the_original_baseline() {
@@ -292,183 +607,5 @@ mod tests {
             change.restore_blocks(1).unwrap(),
             Some(b"one\ntwo\nthree\nlast\n".to_vec())
         );
-    }
-}
-
-impl TurnReviews {
-    pub fn request(
-        &mut self,
-        workspace: &Workspace,
-        route: &str,
-        body: &Value,
-        jobs: &CommandJobs,
-    ) -> Result<Value> {
-        let id = required(body, "id")?;
-        if id.len() > 64 || id.is_empty() {
-            return Err("Tour invalide.".into());
-        }
-        if !workspace.git_enabled {
-            return Ok(Value::Null);
-        }
-        match route {
-            "review-turn/start" => {
-                if self.pending.len() >= 8 || self.pending.contains_key(id) {
-                    return Err("Trop de tours ouverts.".into());
-                }
-                let mut dirty = HashMap::new();
-                let mut bytes = 0;
-                let names = paths(workspace)?;
-                for (index, name) in names.into_iter().enumerate() {
-                    let saved = if index >= MAX_FILES || bytes >= MAX_CAPTURE {
-                        Err("Limite de capture atteinte.".into())
-                    } else {
-                        disk(workspace, &name)
-                    };
-                    bytes += saved
-                        .as_ref()
-                        .ok()
-                        .and_then(|value| value.as_ref())
-                        .map_or(0, Vec::len);
-                    dirty.insert(name, saved);
-                }
-                self.pending.insert(
-                    id.into(),
-                    Baseline {
-                        head: head(workspace),
-                        dirty,
-                    },
-                );
-                Ok(Value::Null)
-            }
-            "review-turn/finish" => {
-                let Some(mut baseline) = self.pending.remove(id) else {
-                    return Ok(Value::Null);
-                };
-                let mut names = paths(workspace)?;
-                names.extend(baseline.dirty.keys().cloned());
-                let current_head = head(workspace);
-                if !baseline.head.is_empty()
-                    && !current_head.is_empty()
-                    && baseline.head != current_head
-                {
-                    let changed = git(
-                        &workspace.root,
-                        &[
-                            "diff",
-                            "--name-only",
-                            "--no-renames",
-                            "-z",
-                            &baseline.head,
-                            &current_head,
-                        ],
-                    )?;
-                    names.extend(changed.split_terminator('\0').map(str::to_owned));
-                }
-                if baseline.head.is_empty() && !current_head.is_empty() {
-                    let changed = git(
-                        &workspace.root,
-                        &["ls-tree", "-r", "--name-only", "-z", &current_head],
-                    )?;
-                    names.extend(changed.split_terminator('\0').map(str::to_owned));
-                }
-                let mut review = Review {
-                    files: HashMap::new(),
-                    skipped: 0,
-                };
-                let mut bytes = 0;
-                for name in names {
-                    if review.files.len() >= MAX_FILES || bytes >= MAX_CAPTURE {
-                        review.skipped += 1;
-                        continue;
-                    }
-                    let before = baseline
-                        .dirty
-                        .remove(&name)
-                        .unwrap_or_else(|| base(workspace, &baseline.head, &name, jobs));
-                    let (Ok(before), Ok(after)) = (before, disk(workspace, &name)) else {
-                        review.skipped += 1;
-                        continue;
-                    };
-                    if before == after {
-                        continue;
-                    }
-                    let Ok((patch, blocks)) = patch(&workspace.root, &name, &before, &after, jobs)
-                    else {
-                        review.skipped += 1;
-                        continue;
-                    };
-                    bytes += patch.len()
-                        + before.as_ref().map_or(0, Vec::len)
-                        + after.as_ref().map_or(0, Vec::len) * 2;
-                    review.files.insert(
-                        name,
-                        Change {
-                            before,
-                            expected: after.clone(),
-                            after,
-                            patch,
-                            blocks,
-                            whole: None,
-                        },
-                    );
-                }
-                self.completed.push_back((id.into(), review));
-                if self.completed.len() > 4 {
-                    self.completed.pop_front();
-                }
-                self.request(workspace, "review-turn/list", body, jobs)
-            }
-            "review-turn/list" | "review-turn/diff" | "review-turn/decide" => {
-                let (_, review) = self
-                    .completed
-                    .iter_mut()
-                    .find(|(key, _)| key == id)
-                    .ok_or("Cette revue a expiré.")?;
-                if route == "review-turn/list" {
-                    let mut names: Vec<_> = review.files.keys().collect();
-                    names.sort_unstable();
-                    return Ok(
-                        json!({"files":names.into_iter().map(|name| review.files[name].info(name, false)).collect::<Vec<_>>(), "skipped":review.skipped}),
-                    );
-                }
-                let name = required(body, "name")?;
-                let change = review
-                    .files
-                    .get_mut(name)
-                    .ok_or("Fichier absent de cette revue.")?;
-                if route == "review-turn/diff" {
-                    return Ok(change.info(name, true));
-                }
-                let accept = body["accept"].as_bool().ok_or("Décision invalide.")?;
-                if let Some(index) = body["block"].as_u64() {
-                    let index = index as usize;
-                    if change.whole.is_some()
-                        || change
-                            .blocks
-                            .get(index)
-                            .is_none_or(|block| block.decision.is_some())
-                    {
-                        return Err("Ce bloc est déjà traité ou indisponible.".into());
-                    }
-                    if !accept {
-                        let restored = change.restore_blocks(index)?;
-                        restore(workspace, name, &change.expected, &restored)?;
-                        change.expected = restored;
-                    }
-                    change.blocks[index].decision = Some(accept);
-                } else {
-                    if change.whole.is_some() {
-                        return Err("Ce fichier est déjà traité.".into());
-                    }
-                    if !accept {
-                        restore(workspace, name, &change.expected, &change.before)?;
-                        change.expected = change.before.clone();
-                    }
-                    change.whole = Some(accept);
-                }
-                Ok(change.info(name, true))
-            }
-            _ => Err("Action de revue inconnue.".into()),
-        }
     }
 }

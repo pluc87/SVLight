@@ -12,6 +12,8 @@ export function markdown(text, root, open) {
     table.replaceWith(wrapper);
     wrapper.append(table);
   }
+  const diagrams = [...body.querySelectorAll("pre > code.language-mermaid")];
+  if (diagrams.length) import("./markdown-diagrams.js").then(({ drawDiagrams }) => drawDiagrams(diagrams)).catch(() => {});
   if (!root || !open) return body;
 
   const destinations = new Map();

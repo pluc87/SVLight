@@ -76,6 +76,13 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
             Some(("terminal", action)) => {
                 matches!(action, "start" | "close" | "input" | "resize" | "elevated")
             }
+            Some(("notebook", action)) => matches!(
+                action,
+                "diff" | "environment" | "run" | "interrupt" | "stop"
+            ),
+            Some(("lsp", action)) => {
+                matches!(action, "start" | "stop" | "sync" | "query" | "close-file")
+            }
             _ => false,
         };
     if read || trusted && privileged {
@@ -118,6 +125,9 @@ mod tests {
             "terminal/elevated",
             "editor/models",
             "editor/act",
+            "notebook/run",
+            "notebook/diff",
+            "lsp/start",
             "codex/start",
             "claude/start",
             "vibe/prompt",

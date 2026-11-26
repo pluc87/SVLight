@@ -2,11 +2,28 @@ import { $, element, button, basename, query, status, report, confirmAction, tab
 import { reviewLine, reviewNotes } from "./review-notes.js";
 import { fileSplit } from "./file-split.js";
 import { t } from "./i18n.js";
+import { languageFor } from "./language-services.js";
 
-export function workspaceFiles({ api, workspace, quickAction, searchProject, semanticNavigation, refreshGit, sendReview, layoutChanged }) {
+export function workspaceFiles({ api, workspace, quickAction, searchProject, semanticNavigation, refreshGit, sendReview, layoutChanged, lsp }) {
   let activeFile;
   let editor;
   let editorModule;
+  let notebooks;
+  let wrap = false;
+  try { wrap = localStorage.getItem("vslight.lineWrap") === "true"; } catch {}
+  function renderWrap() {
+    $("line-wrap").setAttribute("aria-pressed", String(wrap));
+    $("editor-panes").classList.toggle("wrap-lines", wrap);
+  }
+  $("line-wrap").onclick = () => {
+    wrap = !wrap;
+    try { localStorage.setItem("vslight.lineWrap", String(wrap)); } catch {}
+    renderWrap();
+    if (editor) editorModule.setLineWrap(editor, wrap);
+    splitView.wrap(wrap);
+  };
+  renderWrap();
+  const isNotebook = (name) => /\.ipynb$/i.test(name || "");
   const tabs = new Map();
   const directories = new Set();
   let watchUpdate = Promise.resolve();
@@ -183,6 +200,7 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
         tab.state = update.state;
         if (update.selectionSet) layoutChanged();
         if (update.docChanged) {
+          lsp.changed(tab.name);
           splitView.update(tab, update);
           const dirty = !update.state.doc.eq(tab.cleanDoc);
           if (tab.dirty !== dirty) {
@@ -219,7 +237,8 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
   async function openDiff(name, layer, untracked) {
     const id = `diff:${layer}:${name}`;
     const diff = await api("diff" + query({ name, layer, ...(untracked ? { untracked: 1 } : {}) }));
-    tabs.set(id, { name, layer, untracked, title: `${basename(name)} · ${layer === "index" ? "index" : "diff"}`, diff });
+    const notebookDiff = isNotebook(name) ? await api("notebook/diff", { name, layer }).catch(() => null) : null;
+    tabs.set(id, { name, layer, untracked, notebookDiff, title: `${basename(name)} · ${layer === "index" ? "index" : "diff"}`, diff });
     selectFile(id);
   }
 
@@ -306,20 +325,37 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     if (editor && old && id !== activeFile) old.scroll = editor.scrollDOM.scrollTop;
     activeFile = id;
     const tab = tabs.get(id);
-    const code = Boolean(tab?.state);
+    const notebook = Boolean(tab?.notebookDiff || tab?.state && isNotebook(tab.name));
+    const notebookView = notebook && !tab.rawNotebook;
+    const code = Boolean(tab?.state) && !notebookView;
     if (editor) {
+      lsp.attach();
       editor.destroy();
       editor = undefined;
     }
     $("editor-empty").hidden = Boolean(tab);
-    $("code").hidden = $("save").hidden = $("encoding").hidden = !code;
-    $("diff").hidden = !tab || code || Boolean(tab.markdown);
+    $("line-wrap").hidden = !tab;
+    $("code").hidden = $("encoding").hidden = !code;
+    $("save").hidden = !tab?.state;
+    $("diff").hidden = !tab || code || notebookView || Boolean(tab.markdown);
+    $("notebook-toggle").hidden = !notebook;
+    $("notebook-toggle").ariaLabel = $("notebook-toggle").title = notebookView
+      ? (tab.notebookDiff ? t("Afficher le diff JSON", "Show JSON diff") : t("Afficher le JSON du notebook", "Show notebook JSON"))
+      : t("Afficher les cellules du notebook", "Show notebook cells");
+    notebooks?.clear();
     $("markdown-preview").hidden = !tab?.markdown;
     $("markdown-open").hidden = !code || !isMarkdown(tab.name);
     $("breadcrumb").hidden = !tab;
     if (tab) {
       $("breadcrumb").textContent = tab.name;
-      if (code) {
+      if (notebookView) {
+        import("./notebook.js").then(({ notebookPanel }) => {
+          if (tabs.get(activeFile) !== tab || tab.rawNotebook) return;
+          notebooks ??= notebookPanel({ api, trusted: () => workspace()?.trusted, root: () => workspace()?.root,
+            commit: commitNotebook });
+          notebooks.view(tab);
+        }).catch(report);
+      } else if (code) {
         editor = editorModule.mount(tab.state, $("code"), {
           searchProject,
           annotate: (state, offset) => reviewPanel.annotate(tab.name, state, offset),
@@ -327,9 +363,12 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
             if (workspace()?.trusted) quickAction(kind, context, id, tab.name);
             else status("Les actions IA nécessitent un dossier de confiance.", true);
           },
-          semanticNavigation: /\.[cm]?[jt]sx?$/i.test(tab.name) ?
+          semanticNavigation: languageFor(tab.name) ?
             (action, offset, text) => semanticNavigation(id, action, offset, text) : undefined,
+          lsp: languageFor(tab.name) ? (action, offset, view) => lsp.query(tab.name, action, offset, view) : undefined,
+          wrap,
         });
+        lsp.attach(tab.name, editor, editorModule);
         editorModule.markReview(editor, reviewPanel.forFile(tab.name));
         gitMarks();
         if (tab.scroll) editor.scrollDOM.scrollTop = tab.scroll;
@@ -346,9 +385,23 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     reviewPanel.render();
   }
 
+  $("notebook-toggle").onclick = () => {
+    const tab = tabs.get(activeFile);
+    if (tab) {
+      tab.rawNotebook = !tab.rawNotebook;
+      selectFile(activeFile);
+    }
+  };
+
   async function closeFile(id) {
-    if (tabs.get(id)?.dirty && !(await confirmAction("Fermer ce fichier avec des modifications non enregistrées ?"))) return;
-    if (tabs.get(id)?.state) { tabs.delete(id); watchFiles(); }
+    if ((tabs.get(id)?.dirty || notebooks?.hasDraft(id)) &&
+        !(await confirmAction("Fermer ce fichier avec des modifications non enregistrées ?"))) return;
+    if (tabs.get(id)?.state) {
+      if (isNotebook(id)) notebooks?.close(id);
+      lsp.close(id);
+      tabs.delete(id);
+      watchFiles();
+    }
     else tabs.delete(id);
     tabs.delete("markdown:" + id);
     if (activeFile === id || activeFile === "markdown:" + id) selectFile(Array.from(tabs.keys()).at(-1));
@@ -356,26 +409,43 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     layoutChanged();
   }
 
-  async function save() {
-    const tab = tabs.get(activeFile);
-    if (!tab?.dirty || tab.saving || tab.conflict) return;
-    tab.saving = true;
+  async function commitNotebook(tab, text, persist = false) {
+    if (tabs.get(tab.name) !== tab) throw Error(t("Le notebook a été fermé.", "The notebook was closed."));
+    const insert = tab.state.toText(text.replaceAll("\r\n", "\n").replaceAll("\n", tab.state.lineBreak));
+    if (!tab.state.doc.eq(insert)) {
+      const changes = { from: 0, to: tab.state.doc.length, insert };
+      if (activeFile === tab.name && editor) editor.dispatch({ changes });
+      else tab.update(tab.state.update({ changes }));
+    }
+    if (persist) return save(tab);
+  }
+
+  async function save(tab = tabs.get(activeFile)) {
+    if (!tab || tab.conflict) return false;
+    while (tab.saving) await tab.saving;
+    if (!tab.dirty) return true;
+    if (tab.conflict) return false;
     const document = tab.state.doc;
     const text = tab.state.sliceDoc();
-    try {
+    tab.saving = (async () => {
+      try {
       const result = await api("save", { name: tab.name, text, version: tab.version });
       tab.version = result.version;
       tab.cleanDoc = document;
       tab.dirty = !tab.state.doc.eq(document);
       renderFileTabs();
       status(`${tab.name} enregistré`);
-      await refreshGit();
-    } catch (error) {
-      report(error);
-    } finally {
-      tab.saving = false;
-      diskChanged([tab.name]);
-    }
+        refreshGit().catch(report);
+        return true;
+      } catch (error) {
+        report(error);
+        return false;
+      } finally {
+        tab.saving = undefined;
+        diskChanged([tab.name]);
+      }
+    })();
+    return tab.saving;
   }
 
   const reviewPanel = reviewNotes({
@@ -388,7 +458,8 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     },
     async reveal(note) {
       await openFile(note.name);
-      editorModule.reveal(editor, reviewLine(editor.state.doc, note), 1);
+      if (!editor && isNotebook(note.name)) { tabs.get(note.name).rawNotebook = true; selectFile(note.name); }
+      if (editor) editorModule.reveal(editor, reviewLine(editor.state.doc, note), 1);
     },
     async saveReport(date, text) {
       const { name } = await api("review/export", { date, text });
@@ -410,8 +481,13 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     },
     module: () => editorModule,
     tabs, current: () => activeFile, annotate: reviewPanel.annotate, notes: reviewPanel.forFile, report,
+    wrapped: () => wrap,
   });
   return { tabs, get activeFile() { return activeFile; }, renderFileTabs, refreshFiles, openFile, openReference, openDiff, renderDiff, openMarkdownPreview, isMarkdown, selectFile, save, reviewPanel, diskChanged, gitMarks,
+    notebookEvent(event) { notebooks?.event(event); },
+    notebookStateChanged() { notebooks?.stateChanged(); },
+    notebookRunning() { return notebooks?.running() || false; },
+    notebookHasDraft(name) { return notebooks?.hasDraft(name) || false; },
     snapshotLayout() {
       const savedTabs = [...tabs.values()].filter((tab) => tab.state).map((tab) => ({
         name: tab.name, ...cursorOf(tab.state), scroll: tab.name === activeFile && editor ? editor.scrollDOM.scrollTop : tab.scroll,

@@ -1,4 +1,4 @@
-import { $, button, element, report, status } from "./dom.js";
+import { $, button, confirmAction, element, report, status } from "./dom.js";
 import { t } from "./i18n.js";
 
 export function turnReview({ api, enabled, files, gitChanged, names }) {
@@ -55,12 +55,21 @@ export function turnReview({ api, enabled, files, gitChanged, names }) {
     }
     $("turn-review-skipped").textContent = record.skipped ? record.skipped + " " +
       t("fichier(s) hors des limites de capture", "file(s) outside capture limits") : "";
+    const warnings = [];
+    if (record.overlap) warnings.push(t("D’autres tours étaient actifs. Le diff peut inclure leurs changements.",
+      "Other turns overlapped. The diff may include their changes."));
+    if (record.editorWrite) warnings.push(t("Des fichiers ont été enregistrés depuis l’éditeur pendant ce tour.",
+      "Files were saved from the editor during this turn."));
+    $("turn-review-warning").textContent = warnings.join(" ");
   }
 
   async function decide(record, name, block, accept) {
     if (!accept && files.tabs.get(name)?.dirty) throw Error(t("Enregistre ou ferme le brouillon ouvert avant d’annuler.",
       "Save or close the open draft before reverting."));
-    const info = await api("review-turn/decide", { id: record.id, name, block, accept });
+    const mixed = record.overlap || record.editorWrite;
+    if (!accept && mixed && !await confirmAction(t("Ce changement peut venir d’un autre tour ou de l’éditeur. Confirmer son annulation ?",
+      "This change may come from another turn or the editor. Revert it anyway?"))) return null;
+    const info = await api("review-turn/decide", { id: record.id, name, block, accept, allowMixed: mixed });
     const index = record.files.findIndex((file) => file.name === name);
     record.files[index] = info;
     render();
@@ -75,7 +84,7 @@ export function turnReview({ api, enabled, files, gitChanged, names }) {
     const title = accept ? t("Accepter", "Accept") : t("Annuler", "Revert");
     const control = button(title, async () => {
       control.disabled = true;
-      try { const result = await decide(record, name, block, accept); updated?.(result); }
+      try { const result = await decide(record, name, block, accept); if (result) updated?.(result); }
       catch (error) { report(error); }
       finally { control.disabled = false; }
     }, "outline");

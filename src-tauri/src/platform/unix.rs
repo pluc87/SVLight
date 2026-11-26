@@ -31,6 +31,10 @@ pub fn npm_launcher(name: &str) -> OsString {
     name.into()
 }
 
+pub fn venv_python(venv: &Path) -> PathBuf {
+    venv.join("bin/python")
+}
+
 pub fn vscode_target() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "darwin-aarch64",

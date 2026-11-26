@@ -72,7 +72,7 @@ impl Workspace {
         self
     }
 
-    fn local_path(&self, name: &str) -> Result<PathBuf> {
+    pub(crate) fn local_path(&self, name: &str) -> Result<PathBuf> {
         let relative = Path::new(name);
         if name.contains(':') || relative.components().any(
             |part| !matches!(part, Component::Normal(value) if !value.eq_ignore_ascii_case(".git")),
@@ -154,7 +154,7 @@ impl Workspace {
         ))
     }
 
-    fn read(&self, name: &str) -> Result<(String, String)> {
+    pub(crate) fn read(&self, name: &str) -> Result<(String, String)> {
         read_text(&self.local_path(name)?)
     }
 
@@ -221,7 +221,7 @@ impl Workspace {
     fn save(&self, body: &Value) -> Result<Value> {
         let path = self.local_path(required(body, "name")?)?;
         let text = required(body, "text")?;
-        if text.len() as u64 > FILE_LIMIT {
+        if text.len() as u64 > file_limit(&path) {
             return Err("Fichier trop volumineux pour l’éditeur.".into());
         }
         let mut temporary =
@@ -234,7 +234,7 @@ impl Workspace {
         temporary.write_all(text.as_bytes()).map_err(detail)?;
         if read_text(&path)?.1 != required(body, "version")? {
             return Err(
-                "Le fichier a changé sur disque. Ferme et rouvre l’onglet avant d’enregistrer."
+                "Le fichier a changé sur disque. Utilise Comparer pour reprendre tes modifications."
                     .into(),
             );
         }
@@ -669,22 +669,35 @@ pub(crate) fn version(bytes: &[u8]) -> String {
 }
 
 fn read_text(path: &Path) -> Result<(String, String)> {
+    let limit = file_limit(path);
     let file = fs::File::open(path).map_err(detail)?;
     let metadata = file.metadata().map_err(detail)?;
-    if !metadata.is_file() || metadata.len() > FILE_LIMIT {
+    if !metadata.is_file() || metadata.len() > limit {
         return Err("Fichier trop volumineux pour l’éditeur.".into());
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(FILE_LIMIT + 1)
+    file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(detail)?;
-    if bytes.len() as u64 > FILE_LIMIT || bytes.contains(&0) {
+    if bytes.len() as u64 > limit || bytes.contains(&0) {
         return Err("Fichier binaire ou trop volumineux pour l’éditeur.".into());
     }
     let version = version(&bytes);
     let text =
         String::from_utf8(bytes).map_err(|_| "L’éditeur prend en charge les fichiers UTF-8.")?;
     Ok((text, version))
+}
+
+fn file_limit(path: &Path) -> u64 {
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ipynb"))
+    {
+        crate::notebook::FILE_LIMIT
+    } else {
+        FILE_LIMIT
+    }
 }
 
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String> {

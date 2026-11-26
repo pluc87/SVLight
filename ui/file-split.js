@@ -1,4 +1,4 @@
-export function fileSplit({ load, module, tabs, current, annotate, notes, report }) {
+export function fileSplit({ load, module, tabs, current, annotate, notes, report, wrapped }) {
   const $ = (id) => document.getElementById(id);
   const container = $("editor-panes");
   const pane = $("split-reader");
@@ -50,6 +50,7 @@ export function fileSplit({ load, module, tabs, current, annotate, notes, report
       if (revision !== request || pane.hidden) return;
       view?.destroy();
       view = module().mountReader(tab.state, $("split-host"), (state, offset) => annotate(name, state, offset));
+      module().setLineWrap(view, wrapped());
       selected = tab;
       diskCopy = false;
       module().markReview(view, notes(name));
@@ -108,6 +109,7 @@ export function fileSplit({ load, module, tabs, current, annotate, notes, report
 
   return {
     open, context, sync,
+    wrap(enabled) { if (view) module().setLineWrap(view, enabled); },
     snapshotLayout() { return pane.hidden ? null : { name: diskCopy ? undefined : selected?.name, width: Number(divider.getAttribute("aria-valuenow")) }; },
     async restoreLayout(layout) {
       if (!layout) return;
@@ -120,6 +122,7 @@ export function fileSplit({ load, module, tabs, current, annotate, notes, report
       request++;
       view?.destroy();
       view = module().mountReader(tab.state, $("split-host"), undefined, text);
+      module().setLineWrap(view, wrapped());
       selected = tab;
       diskCopy = true;
       sync();

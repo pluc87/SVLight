@@ -26,9 +26,16 @@ Ouvre [svlight.exe](src-tauri/target/release/svlight.exe), puis choisis **Ouvrir
 - **Compte et profil** choisit le profil de la fenêtre et permet de sélectionner l’outil dont on veut voir ou configurer la connexion. Chaque profil isole les données de Codex, Claude Code, Vibe et OpenCode. Les historiques mettent en cache les derniers titres et identifiants par profil et dossier.
 - Une ampoule sur la ligne active donne accès aux actions IA (`Ctrl+.`). Le moteur et le modèle se règlent dans la barre de l’éditeur. Les modifications proposées sont appliquées au buffer après validation. `Ctrl+Maj+V` ouvre l’aperçu d’un fichier Markdown.
 - Chaque agent a son bouton d’arrêt. Fermer la fenêtre libère ses processus. OpenCode 2 démarre avec son serveur privé.
-- Les agents affichent le Markdown, y compris les tableaux, et masquent les appels d’outils et la réflexion par défaut.
+- L’aperçu Markdown et les réponses des agents affichent les tableaux GFM et les diagrammes Mermaid. Le bouton ↵ ou `Alt+Z` replie visuellement les longues lignes.
 
 Les agents utilisent leurs installations et connexions habituelles. SVLight cherche les commandes installées hors du dossier de travail. Il sait aussi repérer Codex et Claude Code dans leurs extensions VS Code. Les variables `VSLIGHT_CODEX`, `VSLIGHT_CLAUDE_ACP`, `VSLIGHT_VIBE_ACP` et `VSLIGHT_OPENCODE` permettent d’indiquer un chemin explicite.
+
+## Notebooks et LSP
+
+- Ouvre un `.ipynb` pour voir ses cellules, ses sorties texte et ses images. Git affiche les changements par cellule. Le bouton `{ }` affiche le JSON ou son diff.
+- Le crayon permet de modifier une cellule. **Exécuter la cellule** lance le noyau indiqué par le notebook dans un dossier de confiance. Les cellules partagent l’état du noyau. En fin d’exécution, SVLight enregistre les sorties dans le `.ipynb` si sa version sur disque n’a pas changé.
+- L’exécution utilise Python 3.11 ou plus, `jupyter_client` et le noyau installé qui correspond au notebook, par exemple `ipykernel` pour Python. **Utiliser le .venv du projet** lance un notebook Python avec l’interpréteur de ce dossier si `ipykernel` y est installé. `SVLIGHT_PYTHON` permet de régler l’interpréteur utilisé pour lancer les autres noyaux.
+- Dans un fichier Python, Rust ou JavaScript/TypeScript, le bouton **LSP** démarre ou arrête son serveur dans la fenêtre. Utilise respectivement `pyright-langserver`, `rust-analyzer` ou `typescript-language-server` dans le PATH, ou renseigne `SVLIGHT_LSP_PYTHON`, `SVLIGHT_LSP_RUST` ou `SVLIGHT_LSP_TYPESCRIPT` avec un chemin absolu hors du dossier de travail.
 
 ## Confiance des dossiers
 
@@ -52,9 +59,9 @@ Le panneau **Sous-agents** affiche les événements transmis par Codex, Claude e
 
 ## Compiler
 
-Les adaptations système se trouvent dans `src-tauri/src/platform/` et `process_job.rs`. La CI compile l’application et exécute les tests Rust sous macOS. Le parcours graphique et le packaging ont été développés pour Windows. Sur Unix, le shell intégré utilise zsh, bash ou sh selon le système. La connexion interactive des CLI passe par le terminal système.
+Les adaptations système se trouvent dans `src-tauri/src/platform/` et `process_job.rs`. Les builds et tests natifs Windows et macOS se lancent manuellement. La CI automatique vérifie le frontend, le formatage Rust, les dépendances et leurs licences sous Ubuntu. Le parcours graphique et le packaging ont été développés pour Windows. Sur Unix, le shell intégré utilise zsh, bash ou sh selon le système. La connexion interactive des CLI passe par le terminal système.
 
-Windows, WebView2, Rust avec la cible MSVC, Visual Studio Build Tools C++ et Node.js 22 ou plus. Node sert à assembler l’interface.
+Windows, WebView2, Rust avec la cible MSVC, Visual Studio Build Tools C++ et Node.js 22.12 ou plus. Node sert à assembler l’interface.
 
 ```powershell
 npm.cmd ci --ignore-scripts --cache .npm-cache
@@ -62,7 +69,7 @@ npm.cmd run claude:install
 npm.cmd run desktop:build
 ```
 
-Les [versions publiées](https://github.com/pluc87/SVLight/releases) proposent aussi `svlight.exe` compilé par la CI. Ce binaire n’est pas signé : Windows SmartScreen affiche un avertissement au premier lancement. Vérifie l’empreinte avant de l’ouvrir, puis choisis **Informations complémentaires** et **Exécuter quand même**.
+Les [versions publiées](https://github.com/pluc87/SVLight/releases) proposent aussi `svlight.exe` compilé lors de la publication manuelle. Ce binaire n’est pas signé : Windows SmartScreen affiche un avertissement au premier lancement. Vérifie l’empreinte avant de l’ouvrir, puis choisis **Informations complémentaires** et **Exécuter quand même**.
 
 ```powershell
 (Get-FileHash .\svlight.exe -Algorithm SHA256).Hash   # à comparer avec SHA256SUMS.txt
