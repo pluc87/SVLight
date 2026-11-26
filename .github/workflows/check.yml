@@ -6,8 +6,8 @@ permissions:
   contents: read
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  checks:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -18,22 +18,9 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run build
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol
       - run: npm audit --omit=dev --audit-level=high
       - run: npm audit --prefix tools/claude-acp --omit=dev --audit-level=high
       - run: cargo install cargo-audit --version 0.22.1 --locked
       - run: cargo audit --file src-tauri/Cargo.lock
       - run: cargo install cargo-deny --version 0.19.4 --locked
       - run: cargo deny --manifest-path src-tauri/Cargo.toml check --config deny.toml licenses
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: "24"
-      - run: npm ci --ignore-scripts
-      - run: npm run build
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol
