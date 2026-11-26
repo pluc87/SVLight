@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SVLight</title>
+  <link rel="stylesheet" href="/terminal.css">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main id="layout" class="collapsed">
+    <div class="window-controls" aria-label="Commandes de fenêtre">
+      <button id="window-minimize" type="button" title="Réduire" aria-label="Réduire"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
+      <button id="window-maximize" type="button" title="Agrandir ou restaurer" aria-label="Agrandir ou restaurer"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1"/></svg></button>
+      <button id="window-close" type="button" title="Fermer la fenêtre" aria-label="Fermer la fenêtre"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 3.5 9 9m0-9-9 9"/></svg></button>
+    </div>
+    <nav id="sidebar-tabs" class="activity-rail" aria-label="Activités">
+      <button class="selected" data-panel="files" type="button" title="Fichiers" aria-label="Fichiers" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h8l4 4v14H7zM15 3v5h4M4 6v13"/></svg></button>
+      <button data-panel="search" type="button" title="Recherche (Ctrl+Maj+F)" aria-label="Recherche" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="5.5"/><path d="m14.5 14.5 5 5"/></svg></button>
+      <button data-panel="git" type="button" title="Git" aria-label="Git" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="5" r="2"/><circle cx="7" cy="19" r="2"/><circle cx="17" cy="7" r="2"/><path d="M7 7v10m0-2a10 10 0 0 0 10-6"/></svg><span id="git-count"></span></button>
+      <button id="rail-agents" type="button" title="Masquer le panneau agents (Ctrl+Alt+B)" aria-label="Agents" aria-controls="agent-panel" aria-expanded="true" aria-keyshortcuts="Control+Alt+B"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4zM8 10h8m-8 3h5"/></svg></button>
+      <button id="toggle-terminal" type="button" title="Terminal" aria-label="Terminal" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></button>
+      <button id="rail-subagents" type="button" title="Sous-agents" aria-label="Sous-agents" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5m-6 3v-3h12v3"/><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/></svg></button>
+      <button id="open-workspace" class="rail-bottom" type="button" title="Ouvrir un dossier" aria-label="Ouvrir un dossier"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V6h7l2 2h9v3M3 18l4-7h15l-4 7z"/></svg></button>
+      <button id="new-window" type="button" title="Nouvelle fenêtre" aria-label="Nouvelle fenêtre"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 8h18m-9 3v6m-3-3h6"/></svg></button>
+    </nav>
+    <aside class="sidebar" aria-label="Projet">
+      <div class="bar" data-tauri-drag-region>
+        <span id="sidebar-heading" data-tauri-drag-region>Fichiers</span>
+        <button id="refresh" class="icon" title="Actualiser" aria-label="Actualiser">↻</button>
+      </div>
+      <div id="files" class="sidebar-body"></div>
+      <div id="search" class="sidebar-body" hidden>
+        <form id="project-search-form" class="commit-form">
+          <input id="project-search-input" type="search" placeholder="Dans le dossier" aria-label="Rechercher dans le projet" required maxlength="500">
+          <label class="quiet-toggle"><input id="project-search-case" type="checkbox"> Respecter la casse</label>
+          <button class="primary" type="submit">Rechercher</button>
+        </form>
+        <div id="project-search-results" aria-live="polite"></div>
+      </div>
+      <div id="git" class="sidebar-body" hidden>
+        <div id="git-toolbar" hidden>
+          <select id="git-branch" aria-label="Branche Git"></select>
+          <button id="git-pull" class="outline" type="button" title="Pull en avance rapide uniquement">Pull</button>
+          <button id="git-push" class="outline" type="button" title="Push de la branche active">Push</button>
+          <button id="turn-review-toggle" class="outline" type="button" aria-controls="turn-review" hidden>Revue</button>
+        </div>
+        <form id="commit-form" class="commit-form">
+          <input id="commit-message" placeholder="Message de commit" aria-label="Message de commit" required>
+          <div id="commit-actions">
+            <button class="primary" id="commit" type="submit">Commit</button>
+            <button class="outline" id="commit-ai" type="button" aria-label="Générer le message de commit">IA</button>
+          </div>
+        </form>
+        <section id="turn-review" aria-label="Revue du tour" hidden>
+          <select id="turn-reviews" aria-label="Tour à examiner"></select>
+          <div id="turn-review-skipped" role="status"></div>
+          <div id="turn-review-files"></div>
+        </section>
+        <div id="changes"></div>
+      </div>
+    </aside>
+    <div class="resize vertical" data-resize="sidebar" role="separator" aria-label="Largeur de la sidebar" aria-orientation="vertical" tabindex="0"></div>
+    <section class="editor" aria-label="Éditeur">
+      <div class="bar" data-tauri-drag-region>
+        <div id="file-tabs" class="tabs" aria-label="Fichiers ouverts" data-tauri-drag-region></div>
+        <button id="save" class="icon save" title="Enregistrer (Ctrl+S)" hidden>Enregistrer</button>
+        <button id="markdown-open" class="icon" type="button" title="Aperçu Markdown (Ctrl+Maj+V)" aria-label="Aperçu Markdown" hidden>◫</button>
+        <button id="review-toggle" class="icon" type="button" title="Notes de revue" aria-label="Notes de revue" aria-controls="review-notes" aria-expanded="false" disabled>✎<span id="review-count" aria-hidden="true"></span></button>
+        <button id="split-toggle" class="icon" type="button" title="Scinder l’affichage" aria-label="Scinder l’affichage" aria-controls="split-reader" aria-expanded="false" disabled>◧</button>
+        <details id="editor-action-settings">
+          <summary title="Réglages des actions IA" aria-label="Réglages des actions IA">⚙</summary>
+          <div class="settings-card">
+            <label class="settings-wide">Agent des actions IA
+              <select id="editor-action-agent" aria-label="Agent des actions IA">
+                <option value="codex">Codex</option>
+                <option value="claude">Claude Code</option>
+                <option value="vibe">Mistral Vibe</option>
+                <option value="opencode">OpenCode</option>
+              </select>
+            </label>
+            <label class="settings-wide">Modèle
+              <input id="editor-action-model" list="editor-action-models" placeholder="Modèle par défaut" maxlength="140" autocomplete="off" spellcheck="false">
+              <datalist id="editor-action-models"></datalist>
+            </label>
+          </div>
+        </details>
+      </div>
+      <div id="breadcrumb" class="breadcrumb" hidden></div>
+      <div id="workspace-restricted" hidden>
+        <span>Mode restreint</span>
+        <button id="trust-folder" class="outline" type="button">Faire confiance au dossier…</button>
+      </div>
+      <div id="disk-conflict" role="status" hidden>
+        <span id="disk-conflict-text"></span>
+        <button id="disk-compare" class="outline" type="button">Comparer</button>
+        <button id="disk-reload" class="outline" type="button">Recharger</button>
+      </div>
+      <div id="editor-panes">
+        <div id="editor-body" class="editor-body">
+          <div id="editor-empty" class="empty">
+            <span class="empty-mark" aria-hidden="true">[ ]</span>
+            <h1>Ouvre un fichier</h1>
+            <p>Sélectionne un fichier dans l’arborescence ou un changement dans Git.</p>
+          </div>
+          <div id="code" hidden></div>
+          <pre id="diff" hidden></pre>
+          <article id="markdown-preview" aria-label="Aperçu Markdown" hidden></article>
+        </div>
+        <div id="split-divider" class="resize vertical" role="separator" aria-label="Largeur des deux fichiers" aria-orientation="vertical" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50" tabindex="0" hidden></div>
+        <section id="split-reader" aria-label="Fichier à droite" hidden>
+          <div id="split-header">
+            <select id="split-file" aria-label="Fichier à droite"></select>
+            <button id="split-close" type="button" aria-label="Fermer le fichier à droite">×</button>
+          </div>
+          <div id="split-host"></div>
+          <p id="split-hint">Choisis un fichier ouvert, ou fais Alt+clic sur un fichier dans l’explorateur.</p>
+        </section>
+      </div>
+      <section id="review-notes" aria-label="Notes de revue" hidden>
+        <header>
+          <strong>Notes de revue</strong>
+          <button id="review-add" class="outline" type="button" title="Annoter la ligne ou la sélection">+ Note</button>
+          <button id="review-export" class="outline" type="button">Exporter en Markdown</button>
+          <button id="review-close" type="button" aria-label="Fermer les notes de revue">×</button>
+        </header>
+        <form id="review-form" hidden>
+          <div id="review-form-location"></div>
+          <textarea id="review-comment" rows="3" placeholder="Ton commentaire ou ta question…" aria-label="Commentaire ou question" maxlength="4000" required></textarea>
+          <div class="review-actions">
+            <button class="primary" type="submit">Enregistrer la note</button>
+            <button id="review-cancel" type="button">Annuler</button>
+            <button id="review-delete" type="button" hidden>Supprimer la note</button>
+          </div>
+        </form>
+        <div id="review-list"></div>
+        <p id="review-empty">Place le curseur sur une ligne ou sélectionne un passage, puis clique sur + Note.</p>
+      </section>
+      <section id="editor-action" aria-label="Action IA" hidden>
+        <header>
+          <div id="editor-action-tabs" aria-label="Onglets des actions IA"></div>
+          <span id="editor-action-title"></span>
+          <button id="editor-action-new-question" type="button" title="Nouvelle question dans un onglet" aria-label="Nouvelle question dans un onglet" hidden>+</button>
+          <button id="editor-action-close" type="button" title="Fermer l’onglet actif" aria-label="Fermer l’action IA">×</button>
+        </header>
+        <div id="editor-action-result" aria-live="polite" hidden></div>
+        <form id="editor-action-form" hidden>
+          <input id="editor-action-instruction" aria-label="Modification demandée" placeholder="Qu’est-ce qui doit changer ?" maxlength="2000" required>
+          <button id="editor-action-submit" class="primary" type="submit">Proposer</button>
+        </form>
+        <div id="editor-action-buttons" hidden>
+          <button id="editor-action-reject" type="button">Refuser</button>
+          <button id="editor-action-apply" class="primary" type="button">Appliquer</button>
+        </div>
+      </section>
+      <div id="file-open-menu" popover><button id="file-open-right" type="button">Ouvrir à droite</button></div>
+    </section>
+    <div class="resize vertical" data-resize="agents" role="separator" aria-label="Largeur des agents" aria-orientation="vertical" tabindex="0"></div>
+    <section id="agent-panel" class="agents" aria-label="Agents">
+      <section id="linked-threads" class="agent-overlay" aria-label="Fils liés" hidden>
+        <header class="linked-header">
+          <strong id="thread-empty-title">Fils liés</strong>
+          <select id="thread-group" aria-label="Groupe de fils" hidden></select>
+          <button id="thread-new-group" type="button" aria-label="Nouveau groupe" title="Nouveau groupe">+</button>
+          <button type="button" data-close-overlay aria-label="Fermer les fils liés">×</button>
+        </header>
+        <form id="thread-group-form" hidden>
+          <input id="thread-group-name" aria-label="Nom du groupe" placeholder="Nom du groupe" maxlength="80" required>
+          <button class="primary">Créer</button>
+        </form>
+        <nav id="thread-views" aria-label="Vues du groupe" hidden>
+          <button data-thread-view="journal" aria-pressed="true" type="button">Journal</button>
+          <button data-thread-view="members" aria-pressed="false" type="button">Fils</button>
+          <button data-thread-view="archive" aria-pressed="false" type="button">Archives</button>
+        </nav>
+        <div id="thread-run" hidden>
+          <button id="thread-toggle-run" class="outline" type="button">Pause</button>
+          <span id="thread-run-state" role="status"></span>
+        </div>
+        <div id="thread-feedback" role="status" hidden></div>
+        <div id="thread-messages"></div>
+        <div id="thread-members-view" hidden>
+          <button id="thread-link-current" class="outline" type="button">Lier le fil affiché</button>
+          <p id="thread-member-hint"></p>
+          <form id="thread-existing-form" hidden>
+            <select id="thread-existing" aria-label="Autre fil à lier"></select>
+            <button id="thread-add-existing" class="outline">Lier</button>
+          </form>
+          <div id="thread-group-members"></div>
+        </div>
+      </section>
+      <section id="subagent-panel" class="agent-overlay" aria-label="Sous-agents" hidden>
+        <div class="overlay-heading"><strong>Sous-agents du fil</strong><button type="button" data-close-overlay aria-label="Fermer les sous-agents">×</button></div>
+        <div id="subagent-list" aria-live="polite"></div>
+      </section>
+      <div class="bar" data-tauri-drag-region>
+        <div id="agent-tabs" class="tabs" aria-label="Choix de l’agent" data-tauri-drag-region>
+          <button data-agent="claude" aria-label="Claude Code" type="button"><img src="/assets/claude.png" alt="" draggable="false"></button>
+          <button data-agent="codex" aria-label="Codex" class="selected" type="button"><img src="/assets/codex.png" alt="" draggable="false"></button>
+          <button data-agent="vibe" aria-label="Vibe" type="button"><img src="/assets/vibe.svg" alt="" draggable="false"></button>
+          <button data-agent="opencode" aria-label="OpenCode" type="button"><img src="/assets/opencode.png" alt="" draggable="false"></button>
+          <button data-agent="zcode" aria-label="ZCode" type="button">Z</button>
+        </div>
+        <button id="agents-hide" class="icon" type="button" title="Masquer le panneau agents" aria-label="Masquer le panneau agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14m2-11 3 4-3 4"/></svg></button>
+        <button id="agent-threads" type="button" title="Fils liés" aria-label="Fils liés" aria-controls="linked-threads" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 15 6-6m-8 4-2 2a3 3 0 0 0 4 4l4-4m-2-6 4-4a3 3 0 0 1 4 4l-2 2"/></svg></button>
+        <details id="profiles-menu">
+          <summary title="Compte et profil de cette fenêtre" aria-label="Compte et profil"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9" r="3"/><path d="M5.5 18.2a7 7 0 0 1 13 0"/></svg></summary>
+          <div class="settings-card">
+            <label class="settings-wide">Profil de cette fenêtre
+              <select id="profiles-select" aria-label="Profil de cette fenêtre"></select>
+            </label>
+            <form id="profiles-create" class="settings-actions">
+              <input id="profiles-name" aria-label="Nom du profil" placeholder="Nouveau profil" maxlength="32" pattern="[A-Za-z0-9_\-]+" required>
+              <button type="submit">Créer</button>
+            </form>
+            <label class="settings-wide">Outil
+              <select id="profiles-agent" aria-label="Outil du profil">
+                <option value="codex">Codex</option>
+                <option value="claude">Claude Code</option>
+                <option value="vibe">Mistral Vibe</option>
+                <option value="opencode">OpenCode</option>
+                <option value="zcode">ZCode</option>
+              </select>
+            </label>
+            <p id="profile-identity" class="settings-wide" aria-live="polite"></p>
+            <p id="profile-version" class="settings-wide" aria-live="polite"></p>
+            <button id="profile-login" class="outline settings-wide" type="button">Se connecter…</button>
+            <button id="agent-install" class="outline settings-wide" type="button">Installation officielle…</button>
+          </div>
+        </details>
+      </div>
+      <div id="codex" class="agent-body">
+        <div class="session-bar">
+          <button id="toggle-codex" class="session-icon" type="button" title="Démarrer Codex" aria-label="Démarrer Codex">▶</button>
+          <button id="codex-history-button" class="session-icon" type="button" title="Historique Codex" aria-label="Historique Codex" aria-controls="codex-history" aria-expanded="false" hidden>◷</button>
+          <button id="new-codex" class="session-icon" type="button" title="Nouveau fil Codex" aria-label="Nouveau fil Codex" hidden>+</button>
+          <div id="codex-sessions" class="session-tabs" role="group" aria-label="Fils Codex ouverts" hidden></div>
+        </div>
+        <section class="inline-history" id="codex-history" aria-label="Historique Codex du dossier" hidden>
+          <form id="history-search-form" class="history-search">
+            <input id="history-search" type="search" aria-label="Rechercher une session" placeholder="Rechercher dans l’historique">
+            <button class="outline" type="submit">Chercher</button>
+          </form>
+          <label class="quiet-toggle"><input id="history-archived" type="checkbox"> Archivées</label>
+          <div id="history-results" class="history-results" aria-live="polite"></div>
+          <button id="history-more" class="outline" type="button" hidden>Plus de sessions</button>
+        </section>
+        <div id="conversation" class="conversation" role="log" aria-label="Conversation Codex">
+          <button id="older-messages" class="outline" type="button" hidden>Messages précédents</button>
+          <div id="codex-empty" class="empty">
+            <span class="empty-mark" aria-hidden="true">✦</span>
+            <h2>Codex</h2>
+            <p>Codex démarre à ta demande dans cette fenêtre.</p>
+          </div>
+        </div>
+        <form id="prompt-form" class="composer" hidden>
+          <textarea id="prompt" rows="2" placeholder="Écrire à Codex…" aria-label="Message à Codex" required></textarea>
+          <div class="composer-actions">
+            <span id="codex-state">Prêt</span>
+            <select id="codex-reviewer" class="permission-mode" title="Mode d’autorisation Codex" aria-label="Autorisations Codex">
+              <option value="user">Me demander</option>
+              <option value="auto_review">Smart Allow</option>
+            </select>
+            <details id="codex-options" class="agent-settings">
+              <summary id="codex-options-summary">Réglages</summary>
+              <div class="settings-card">
+                <label>Modèle<select id="codex-model" aria-label="Modèle Codex"></select></label>
+                <label title="Le coût peut varier selon la vitesse choisie">Vitesse<select id="codex-speed" aria-label="Vitesse Codex"></select></label>
+                <label class="effort-control">Intensité <output id="codex-effort-value" for="codex-effort-slider"></output>
+                  <input id="codex-effort-slider" type="range" min="0" max="0" value="0" step="1" aria-label="Intensité Codex">
+                  <select id="codex-effort" hidden></select>
+                </label>
+                <div class="settings-actions">
+                  <button id="compact-codex" class="outline" type="button">Compacter</button>
+                  <label class="quiet-toggle"><input id="codex-activity" type="checkbox"> Détails</label>
+                </div>
+              </div>
+            </details>
+            <button id="interrupt" hidden type="button">Arrêter</button>
+            <button id="send" class="primary" type="submit">Envoyer <span aria-hidden="true">↑</span></button>
+          </div>
+        </form>
+      </div>
+      <div id="vibe-chat" class="agent-body" hidden>
+        <div class="session-bar">
+          <button id="vibe-toggle" class="session-icon" type="button" title="Démarrer Vibe" aria-label="Démarrer Vibe">▶</button>
+          <button id="vibe-history-button" class="session-icon" type="button" title="Historique Vibe" aria-label="Historique Vibe" aria-controls="vibe-history" aria-expanded="false" hidden>◷</button>
+          <button id="vibe-new" class="session-icon" type="button" title="Nouveau fil Vibe" aria-label="Nouveau fil Vibe" hidden>+</button>
+          <button id="vibe-terminal-mode" type="button">Terminal Vibe</button>
+          <div id="vibe-sessions" class="session-tabs" role="group" aria-label="Fils Vibe ouverts" hidden></div>
+        </div>
+        <section class="inline-history" id="vibe-history" aria-label="Historique Vibe du dossier" hidden>
+          <div id="vibe-history-results" class="history-results" aria-live="polite"></div>
+          <button id="vibe-history-more" class="outline" type="button" hidden>Plus de sessions</button>
+        </section>
+        <div id="vibe-conversation" class="conversation" role="log" aria-label="Conversation Vibe">
+          <div id="vibe-empty" class="empty"><h2>Mistral Vibe</h2></div>
+        </div>
+        <form id="vibe-form" class="composer" hidden>
+          <textarea id="vibe-prompt" rows="2" placeholder="Écrire à Vibe…" aria-label="Message à Vibe" required></textarea>
+          <div class="composer-actions">
+            <span id="vibe-state" class="acp-state">Prêt</span>
+            <div id="vibe-mode" hidden></div>
+            <details id="vibe-settings" class="agent-settings">
+              <summary id="vibe-settings-summary">Réglages</summary>
+              <div class="settings-card">
+                <div id="vibe-config-options" class="settings-wide acp-config-options"></div>
+                <div class="settings-actions">
+                  <button id="vibe-compact" class="outline" type="button" hidden>Compacter</button>
+                  <label class="quiet-toggle"><input id="vibe-details" type="checkbox"> Détails</label>
+                </div>
+              </div>
+            </details>
+            <button id="vibe-cancel" type="button" hidden>Interrompre</button>
+            <button id="vibe-send" class="primary" type="submit">Envoyer ↑</button>
+          </div>
+        </form>
+      </div>
+      <div id="agent-terminal" class="agent-body" hidden>
+        <button id="agent-chat-mode" type="button" class="outline mode-return" hidden>Conversation</button>
+        <div id="terminal-agent-controls" class="agent-controls" hidden>
+          <div id="terminal-agent-actions"></div>
+          <button id="close-agent" class="agent-stop" type="button">Arrêter</button>
+        </div>
+        <div id="agent-launch" class="empty">
+          <span class="empty-mark" aria-hidden="true">›_</span>
+          <h2 id="agent-name"></h2>
+          <button id="launch-agent" class="primary" type="button">Lancer</button>
+          <button id="terminal-agent-install" class="outline" type="button" title="SVLight cherche zcode dans le PATH ou via VSLIGHT_ZCODE">Documentation du CLI ZCode…</button>
+          <button id="resume-agent" class="outline" type="button" hidden>Reprendre une session</button>
+          <label id="agent-detail-setting" class="quiet-toggle" hidden><input id="agent-detailed" type="checkbox"> Vue détaillée</label>
+        </div>
+      </div>
+    </section>
+    <div class="resize horizontal" data-resize="terminal" role="separator" aria-label="Hauteur du terminal" tabindex="0"></div>
+    <section id="terminal-panel" class="terminal" aria-label="Terminal" hidden>
+      <div class="bar">
+        <span class="panel-label">Terminal</span>
+        <div id="terminal-tabs" class="tabs" aria-label="Terminaux ouverts"></div>
+        <button id="new-terminal" class="icon" type="button" title="Nouveau terminal" aria-label="Nouveau terminal">＋</button>
+        <button id="admin-terminal" class="icon" type="button" title="PowerShell administrateur" aria-label="PowerShell administrateur">⛨</button>
+        <button id="hide-terminal" class="icon" type="button" title="Replier" aria-label="Replier">⌄</button>
+      </div>
+      <div id="terminal-body">
+        <div id="terminal-empty" class="empty"><button id="open-shell" type="button">Ouvrir un terminal</button></div>
+      </div>
+    </section>
+  </main>
+  <footer class="statusbar">
+    <button id="workspace-trust" type="button" title="Gérer la confiance du dossier" hidden></button>
+    <button id="branch" title="Afficher Git" type="button">Git</button>
+    <output id="status" aria-live="polite"></output>
+    <span id="encoding" hidden>UTF-8</span>
+  </footer>
+  <dialog class="result-dialog" id="symbol-results" aria-labelledby="symbol-title">
+    <header class="dialog-bar"><h2 id="symbol-title"></h2><form method="dialog"><button class="outline">Fermer</button></form></header>
+    <div id="symbol-locations" class="dialog-results"></div>
+  </dialog>
+  <dialog class="result-dialog" id="quick-files" aria-label="Ouverture rapide">
+    <header><input id="quick-files-query" type="search" role="combobox" aria-label="Rechercher un fichier" aria-controls="quick-files-results" aria-expanded="true" autocomplete="off" spellcheck="false"><button id="quick-files-close" type="button" aria-label="Fermer l’ouverture rapide">×</button></header>
+    <div id="quick-files-results" role="listbox" aria-label="Fichiers"></div>
+    <div id="quick-files-state" role="status"></div>
+  </dialog>
+  <div id="terminal-selection-menu" popover></div>
+  <dialog class="result-dialog confirmation" id="confirm-action" aria-labelledby="confirm-text">
+    <p id="confirm-text"></p>
+    <form method="dialog">
+      <button class="outline" type="submit" value="cancel" autofocus>Annuler</button>
+      <button class="primary" type="submit" value="continue">Continuer</button>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,44 @@
+export const $ = (id) => document.getElementById(id);
+export function element(tag, text = "", className = "") {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = className;
+  return node;
+}
+
+export function button(text, action, className = "", title = "") {
+  const node = element("button", text, className);
+  node.type = "button";
+  if (title) node.title = node.ariaLabel = title;
+  node.onclick = action;
+  return node;
+}
+
+export function status(text = "", error = false) {
+  $("status").textContent = $("status").title = text;
+  $("status").classList.toggle("error", error);
+}
+
+export function report(error) {
+  status(error.message, true);
+}
+
+export function confirmAction(text) {
+  const dialog = $("confirm-action");
+  if (dialog.open) return Promise.resolve(false);
+  $("confirm-text").textContent = text;
+  dialog.returnValue = "cancel";
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "continue"), { once: true });
+    dialog.showModal();
+  });
+}
+
+export const query = (params) => "?" + new URLSearchParams(params);
+export const basename = (name) => name.split("/").at(-1);
+
+export function tabNode(title, selected, select, close, tooltip = title) {
+  const node = element("div", "", "tab" + (selected ? " selected" : ""));
+  node.append(button(title, select, "tab-label", tooltip), button("×", close, "icon", `Fermer ${title}`));
+  return node;
+}

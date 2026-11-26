@@ -1,0 +1,116 @@
+import { $, button, element, report, status } from "./dom.js";
+import { t } from "./i18n.js";
+
+export function turnReview({ api, enabled, files, gitChanged, names }) {
+  const records = new Map();
+  const select = $("turn-reviews");
+  const section = $("turn-review");
+  let selected;
+
+  async function start(agent) {
+    if (!enabled()) return;
+    const id = crypto.randomUUID();
+    try {
+      await api("review-turn/start", { id });
+      return { agent, id };
+    } catch (error) { report(error); }
+  }
+
+  async function finish(ticket, thread) {
+    if (!ticket || !enabled()) return;
+    try {
+      const result = await api("review-turn/finish", { id: ticket.id });
+      if (!result?.files.length && !result?.skipped) return;
+      records.set(ticket.id, { ...result, ...ticket, at: new Date(), thread });
+      if (records.size > 4) records.delete(records.keys().next().value);
+      selected = ticket.id;
+      $("turn-review-toggle").hidden = false;
+      const count = result.files.length;
+      $("turn-review-toggle").textContent = t("Revue", "Review") + " (" + count + ")";
+      if (!$("git").hidden) section.hidden = false;
+      status(t("Revue du tour disponible dans Git.", "Turn review available in Git."));
+      render();
+    } catch (error) { report(error); }
+  }
+
+  function render() {
+    if (section.hidden) return;
+    select.replaceChildren(...[...records.values()].reverse().map((record) =>
+      new Option(names[record.agent] + " · " + record.at.toLocaleTimeString(), record.id)));
+    select.value = selected;
+    const record = records.get(selected);
+    if (!record) return;
+    const rows = $("turn-review-files");
+    rows.replaceChildren();
+    for (const file of record.files) {
+      const row = element("div", "", "change turn-change");
+      const diff = button(file.name, () => open(record, file.name).catch(report), "change-main", file.name);
+      row.append(diff);
+      if (file.state === null) {
+        row.append(decideButton(record, file.name, undefined, true), decideButton(record, file.name, undefined, false));
+      } else {
+        row.append(element("span", file.state ? t("Gardé", "Kept") : t("Annulé", "Reverted"), "linked-meta"));
+      }
+      rows.append(row);
+    }
+    $("turn-review-skipped").textContent = record.skipped ? record.skipped + " " +
+      t("fichier(s) hors des limites de capture", "file(s) outside capture limits") : "";
+  }
+
+  async function decide(record, name, block, accept) {
+    if (!accept && files.tabs.get(name)?.dirty) throw Error(t("Enregistre ou ferme le brouillon ouvert avant d’annuler.",
+      "Save or close the open draft before reverting."));
+    const info = await api("review-turn/decide", { id: record.id, name, block, accept });
+    const index = record.files.findIndex((file) => file.name === name);
+    record.files[index] = info;
+    render();
+    if (!accept) {
+      files.diskChanged([name]);
+      await gitChanged();
+    }
+    return info;
+  }
+
+  function decideButton(record, name, block, accept, updated) {
+    const title = accept ? t("Accepter", "Accept") : t("Annuler", "Revert");
+    const control = button(title, async () => {
+      control.disabled = true;
+      try { const result = await decide(record, name, block, accept); updated?.(result); }
+      catch (error) { report(error); }
+      finally { control.disabled = false; }
+    }, "outline");
+    return control;
+  }
+
+  async function open(record, name) {
+    let detail = await api("review-turn/diff", { id: record.id, name });
+    const hunks = (detail.patch || "").split(/(?=^@@ )/m).slice(1);
+    function renderDiff() {
+      files.openReview(record.id, name, detail.patch || t("Changement binaire ou sans contenu textuel.", "Binary or non-textual change."),
+        (index, start, end) => {
+          const actions = [];
+          if (detail.partial && detail.blocks[index] === null) {
+            const update = (result) => { detail = result; renderDiff(); };
+            actions.push(decideButton(record, name, index, true, update), decideButton(record, name, index, false, update));
+          }
+          if (detail.blocks[index] !== null && detail.blocks[index] !== undefined) actions.push(element("small",
+            detail.blocks[index] ? t(" Gardé", " Kept") : t(" Annulé", " Reverted")));
+          actions.push(button(t("Commenter", "Comment"), () => files.reviewPanel.annotatePatch({
+            name, first: start, last: end, anchor: "", context: (hunks[index] || "").slice(0, 4000),
+            thread: record.thread ? { agent: record.agent, id: record.thread } : undefined,
+          }), "outline"));
+          return actions;
+        });
+    }
+    renderDiff();
+  }
+
+  $("turn-review-toggle").onclick = () => { section.hidden = !section.hidden; render(); };
+  select.onchange = () => { selected = select.value; render(); };
+  document.addEventListener("vslight:languagechange", () => {
+    const record = records.get(selected);
+    if (record) $("turn-review-toggle").textContent = t("Revue", "Review") + " (" + record.files.length + ")";
+    render();
+  });
+  return { start, finish };
+}

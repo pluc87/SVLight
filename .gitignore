@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.npm-cache/
+.vslight-state/
+.cargo-cache/
+src-tauri/target/

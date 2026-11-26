@@ -1,0 +1,18 @@
+use std::ffi::OsString;
+
+#[cfg(unix)]
+#[path = "platform/unix.rs"]
+mod imp;
+#[cfg(windows)]
+#[path = "platform/windows.rs"]
+mod imp;
+
+pub use imp::{
+    apply_execution_policy, apply_pty_policy, background, cli_directories, cli_names,
+    directory_key, elevated_shell, executable, home_directory, interactive_login, npm_launcher,
+    open_url, outside, pty_program, same_volume, shell, vscode_target,
+};
+
+pub fn tool_name(name: &str) -> OsString {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX).into()
+}

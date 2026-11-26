@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+      - name: Check tag matches version
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ("$env:GITHUB_REF_NAME" -ne "v$version") {
+            throw "Le tag $env:GITHUB_REF_NAME ne correspond pas à la version v$version de package.json."
+          }
+      - run: npm ci --ignore-scripts
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol
+      - run: npm run desktop:build
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory release | Out-Null
+          Copy-Item src-tauri/target/release/svlight.exe release/
+          Copy-Item LICENSE release/LICENSE.txt
+          Get-ChildItem release -File | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content release/SHA256SUMS.txt -Encoding ascii
+          Get-Content release/SHA256SUMS.txt
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" release/svlight.exe release/LICENSE.txt release/SHA256SUMS.txt `
+            --repo "$env:GITHUB_REPOSITORY" --title "$env:GITHUB_REF_NAME" --generate-notes `
+            --notes "Binaire Windows non signé. Vérifie son empreinte SHA-256 avec SHA256SUMS.txt avant de l'ouvrir."

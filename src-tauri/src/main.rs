@@ -1,0 +1,576 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod acp;
+mod codex;
+mod editor_action;
+mod file_watch;
+mod git_workflow;
+mod ipc;
+mod platform;
+mod process_job;
+mod profile;
+mod runtime_routes;
+mod terminal;
+mod turn_review;
+mod workspace;
+
+use acp::Acp;
+use codex::Codex;
+use editor_action::EditorAction;
+use profile::Profile;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use tauri::{
+    AppHandle, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use terminal::Terminal;
+use workspace::Workspace;
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Default)]
+struct WindowState {
+    workspace: Option<Workspace>,
+    file_watch: Option<file_watch::FileWatch>,
+    turn_reviews: Arc<Mutex<turn_review::TurnReviews>>,
+    git_jobs: Arc<process_job::CommandJobs>,
+    terminals: HashMap<String, (String, Arc<Terminal>)>,
+    codex: Option<Arc<Codex>>,
+    editor_actions: HashMap<String, Arc<EditorAction>>,
+    profile: Profile,
+    acp: HashMap<&'static str, Arc<Acp>>,
+    closed: bool,
+}
+
+impl WindowState {
+    fn stop(&mut self) {
+        std::mem::take(&mut self.git_jobs).stop();
+        for (_, action) in self.editor_actions.drain() {
+            action.stop();
+        }
+        for (_, (_, terminal)) in self.terminals.drain() {
+            terminal.close();
+        }
+        if let Some(codex) = self.codex.take() {
+            codex.close();
+        }
+        for (_, agent) in self.acp.drain() {
+            agent.close();
+        }
+    }
+}
+
+struct Desktop {
+    data: PathBuf,
+    next_window: AtomicU64,
+    windows: Mutex<HashMap<String, Arc<Mutex<WindowState>>>>,
+    active_threads: Arc<Mutex<HashSet<String>>>,
+    active_acp_sessions: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Desktop {
+    fn workspace_info(&self, workspace: &Workspace) -> Value {
+        let mut info = workspace.info();
+        info["trusted"] = Value::Bool(workspace.trusted(&self.data));
+        info
+    }
+
+    fn change_trust(
+        &self,
+        window: &WebviewWindow,
+        workspace: &Workspace,
+        trusted: bool,
+    ) -> Result<Value> {
+        let marker = workspace.trust_file(&self.data);
+        if trusted {
+            let approved = window
+                .dialog()
+                .message(format!(
+                    "Autoriser les agents, Git et le terminal dans ce dossier ?\n\n{}",
+                    workspace.root.display()
+                ))
+                .title("Dossier de confiance")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancel)
+                .blocking_show();
+            if !approved {
+                return Ok(Value::Bool(false));
+            }
+            fs::create_dir_all(marker.parent().ok_or("Dossier de confiance invalide.")?)
+                .map_err(detail)?;
+            fs::write(&marker, b"trusted-workspace-v1").map_err(detail)?;
+        } else {
+            match fs::remove_file(&marker) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(detail(error)),
+            }
+        }
+        let windows: Vec<_> = self
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(label, state)| (label.clone(), state.clone()))
+            .collect();
+        for (label, entry) in windows {
+            let mut state = entry.lock().unwrap();
+            if state
+                .workspace
+                .as_ref()
+                .is_none_or(|current| current.root != workspace.root)
+            {
+                continue;
+            }
+            if !trusted {
+                state.stop();
+                state.file_watch = None;
+            }
+            if let Some(target) = window.app_handle().get_webview_window(&label) {
+                emit(
+                    &target,
+                    serde_json::json!({ "type": "workspace-trust", "trusted": trusted }),
+                );
+            }
+        }
+        Ok(Value::Bool(trusted))
+    }
+
+    fn create_window(&self, app: &AppHandle, initial: Option<Workspace>) -> Result<()> {
+        let index = self.next_window.fetch_add(1, Ordering::Relaxed);
+        let label = if index == 0 {
+            "main".into()
+        } else {
+            format!("workspace-{index}")
+        };
+        let title = window_title(initial.as_ref(), &label);
+        let state = WindowState {
+            workspace: initial.map(|workspace| workspace.for_window(&label)),
+            ..Default::default()
+        };
+        self.windows
+            .lock()
+            .unwrap()
+            .insert(label.clone(), Arc::new(Mutex::new(state)));
+        let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+            .title(title)
+            .decorations(false)
+            .shadow(true)
+            .inner_size(1400.0, 900.0)
+            .min_inner_size(730.0, 480.0)
+            .data_directory(self.data.join("webview"))
+            .enable_clipboard_access()
+            .on_navigation(|url| {
+                matches!(
+                    (url.scheme(), url.host_str()),
+                    ("http", Some("tauri.localhost")) | ("tauri", Some("localhost"))
+                )
+            })
+            .devtools(cfg!(debug_assertions));
+        if let Err(error) = builder.build() {
+            self.windows.lock().unwrap().remove(&label);
+            return Err(detail(error));
+        }
+        Ok(())
+    }
+
+    fn request(
+        &self,
+        window: WebviewWindow,
+        route: &str,
+        params: &Value,
+        body: &Value,
+    ) -> Result<Value> {
+        let window_state = self
+            .windows
+            .lock()
+            .unwrap()
+            .get(window.label())
+            .cloned()
+            .ok_or("Fenêtre fermée.")?;
+        match route {
+            "agent/install" => {
+                terminal::open_install_page(required(body, "agent")?)?;
+                return Ok(Value::Null);
+            }
+            "window/close" => {
+                let mut state = window_state.lock().unwrap();
+                if state.closed {
+                    return Ok(Value::Null);
+                }
+                state.closed = true;
+                state.stop();
+                if let Err(error) = window.destroy() {
+                    state.closed = false;
+                    return Err(detail(error));
+                }
+                drop(state);
+                self.windows.lock().unwrap().remove(window.label());
+                return Ok(Value::Null);
+            }
+            "window/new" => {
+                let workspace = window_state.lock().unwrap().workspace.clone();
+                self.create_window(window.app_handle(), workspace)?;
+                return Ok(Value::Null);
+            }
+            "workspace/open" => {
+                let selected = window.dialog().file().blocking_pick_folder();
+                let Some(selected) = selected else {
+                    return Ok(Value::Null);
+                };
+                let path = selected.into_path().map_err(detail)?;
+                let workspace = Workspace::open(&path, &self.data)?.for_window(window.label());
+                let mut state = window_state.lock().unwrap();
+                if state.closed {
+                    return Err("Fenêtre fermée.".into());
+                }
+                fs::write(
+                    self.data.join("last-workspace"),
+                    workspace.root.to_string_lossy().as_bytes(),
+                )
+                .map_err(detail)?;
+                state.stop();
+                let info = self.workspace_info(&workspace);
+                state.file_watch = None;
+                state.turn_reviews = Default::default();
+                let _ = window.set_title(&window_title(Some(&workspace), window.label()));
+                state.workspace = Some(workspace);
+                return Ok(info);
+            }
+            _ => {}
+        }
+
+        let mut state = window_state.lock().unwrap();
+        if state.closed {
+            return Err("Fenêtre fermée.".into());
+        }
+        if route == "info" {
+            return Ok(state
+                .workspace
+                .as_ref()
+                .map_or(Value::Null, |workspace| self.workspace_info(workspace)));
+        }
+        if route == "profile/list" {
+            return Ok(
+                serde_json::json!({ "active": state.profile.id, "names": Profile::list(&self.data) }),
+            );
+        }
+        if route == "profile/select" {
+            let profile =
+                Profile::select(&self.data, required(body, "id")?, body["create"] == true)?;
+            if profile.id != state.profile.id {
+                state.stop();
+                state.profile = profile;
+            }
+            return Ok(Value::Null);
+        }
+        let profile = state.profile.clone();
+        let mut workspace = state
+            .workspace
+            .clone()
+            .ok_or("Ouvre d’abord un dossier de travail.")?;
+        if route == "workspace/trust" {
+            drop(state);
+            return self.change_trust(&window, &workspace, body["trusted"] == true);
+        }
+        let trusted = workspace.trusted(&self.data);
+        ipc::authorize(route, trusted)?;
+        if route == "files/quick" {
+            drop(state);
+            return workspace.quick_files(trusted);
+        }
+        if route.starts_with("git/") {
+            let jobs = state.git_jobs.clone();
+            drop(state);
+            return git_workflow::request(&workspace, route, body, &jobs);
+        }
+        if route.starts_with("review-turn/") {
+            let reviews = state.turn_reviews.clone();
+            let jobs = state.git_jobs.clone();
+            drop(state);
+            let mut reviews = reviews.lock().unwrap();
+            ipc::authorize(route, workspace.trusted(&self.data))?;
+            return reviews.request(&workspace, route, body, &jobs);
+        }
+        if route == "files/watch" {
+            if state.file_watch.is_none() {
+                state.file_watch = Some(file_watch::FileWatch::new(window)?);
+            }
+            return state.file_watch.as_mut().unwrap().replace(&workspace, body);
+        }
+        if route == "search" && !trusted {
+            return workspace.search_restricted(body);
+        }
+        if !profile.id.is_empty() {
+            workspace = workspace.for_window(&format!("{}.profile-{}", window.label(), profile.id));
+        }
+        if ipc::workspace_operation(route) {
+            if route == "save" {
+                return workspace.request(route, params, body);
+            }
+            drop(state);
+            return workspace.request(route, params, body);
+        }
+        self.runtime_request(
+            runtime_routes::RuntimeRequest {
+                window,
+                route,
+                body,
+                workspace,
+                profile,
+                window_state: &window_state,
+            },
+            state,
+        )
+    }
+}
+
+#[tauri::command]
+async fn desktop_request(
+    window: WebviewWindow,
+    desktop: tauri::State<'_, Arc<Desktop>>,
+    route: String,
+    params: Value,
+    body: Value,
+) -> Result<Value> {
+    let desktop = desktop.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || desktop.request(window, &route, &params, &body))
+        .await
+        .map_err(detail)?
+}
+
+fn command(program: impl AsRef<OsStr>) -> Command {
+    platform::background(program)
+}
+
+fn managed_cli(name: &str, workspace: Option<&Path>) -> Result<PathBuf> {
+    let variable = match name {
+        "claude" => "VSLIGHT_CLAUDE",
+        "vibe" => "VSLIGHT_VIBE",
+        "opencode" => "VSLIGHT_OPENCODE",
+        "zcode" => "VSLIGHT_ZCODE",
+        _ => return Err("Agent inconnu.".into()),
+    };
+    if let Some(path) = std::env::var_os(variable) {
+        return checked_executable(path, workspace).ok_or_else(|| {
+            format!("{variable} désigne un chemin invalide ou situé dans le dossier de travail.")
+        });
+    }
+    cli_for_workspace(name, workspace).ok_or_else(|| format!("CLI {name} introuvable."))
+}
+
+fn checked_executable(path: impl AsRef<Path>, workspace: Option<&Path>) -> Option<PathBuf> {
+    let path = dunce::canonicalize(path).ok()?;
+    (platform::executable(&path) && workspace.is_none_or(|root| platform::outside(&path, root)))
+        .then_some(path)
+}
+
+fn cli_for_workspace(name: &str, workspace: Option<&Path>) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut directories: Vec<_> = std::env::split_paths(&path)
+        .filter(|path| path.is_absolute())
+        .collect();
+    directories.extend(platform::cli_directories());
+    let names = platform::cli_names(name);
+    directories
+        .into_iter()
+        .find_map(|directory| {
+            names
+                .iter()
+                .find_map(|pattern| checked_executable(directory.join(pattern), workspace))
+        })
+        .or_else(|| {
+            let path = (name == "claude").then(claude_extension_binary).flatten()?;
+            checked_executable(path, workspace)
+        })
+}
+
+fn scoped_path(workspace: &Path) -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::env::split_paths(&path).filter_map(|directory| {
+        if !directory.is_absolute() {
+            return None;
+        }
+        let directory = dunce::canonicalize(directory).ok()?;
+        platform::outside(&directory, workspace).then_some(directory)
+    }))
+    .unwrap_or_default()
+}
+
+fn scoped_command(program: impl AsRef<OsStr>, workspace: &Path) -> Command {
+    let mut process = command(program);
+    process.env("PATH", scoped_path(workspace));
+    platform::apply_execution_policy(&mut process);
+    process
+}
+
+#[cfg(test)]
+mod executable_tests {
+    use super::*;
+
+    #[test]
+    fn only_executables_outside_the_workspace_can_be_selected() {
+        let fixture = tempfile::tempdir().unwrap();
+        let inside = fixture.path().join("repo");
+        let sibling = fixture.path().join("repo-shell");
+        fs::create_dir(&inside).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let untrusted = inside.join(platform::tool_name("agent"));
+        let installed = sibling.join(platform::tool_name("agent"));
+        fs::write(&untrusted, "fixture, never executed").unwrap();
+        fs::write(&installed, "fixture, never executed").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&installed, &untrusted] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let root = dunce::canonicalize(inside).unwrap();
+        assert!(checked_executable(untrusted, Some(&root)).is_none());
+        assert!(checked_executable(installed, Some(&root)).is_some());
+    }
+}
+
+fn claude_extension_binary() -> Option<PathBuf> {
+    let extensions = platform::home_directory()?
+        .join(".vscode")
+        .join("extensions");
+    fs::read_dir(extensions)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = name.to_str()?.strip_prefix("anthropic.claude-code-")?;
+            let version = version
+                .split('-')
+                .next()?
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()?;
+            let executable = entry
+                .path()
+                .join("resources")
+                .join("native-binary")
+                .join(platform::tool_name("claude"));
+            executable.is_file().then_some((version, executable))
+        })
+        .max()
+        .map(|(_, executable)| executable)
+}
+
+fn window_title(workspace: Option<&Workspace>, label: &str) -> String {
+    let mut title = "SVLight".to_owned();
+    if let Some(workspace) = workspace {
+        title.push_str(" · ");
+        title.push_str(
+            &workspace
+                .root
+                .file_name()
+                .unwrap_or(workspace.root.as_os_str())
+                .to_string_lossy(),
+        );
+    }
+    if let Some(index) = label
+        .strip_prefix("workspace-")
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        title.push_str(&format!(" ({})", index + 1));
+    }
+    title
+}
+
+fn emit(window: &WebviewWindow, event: Value) {
+    let _ = window.emit_to(
+        EventTarget::webview_window(window.label()),
+        "vslight-event",
+        event,
+    );
+}
+
+fn required<'a>(body: &'a Value, name: &str) -> Result<&'a str> {
+    body[name]
+        .as_str()
+        .ok_or_else(|| format!("Paramètre invalide : {name}"))
+}
+
+fn detail(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+fn main() {
+    let result = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let data = std::env::var_os("VSLIGHT_DATA_DIR")
+                .map(PathBuf::from)
+                .unwrap_or(app.path().app_local_data_dir()?);
+            fs::create_dir_all(&data)?;
+            let path = std::env::args_os()
+                .skip(1)
+                .find(|arg| !arg.to_string_lossy().starts_with('-'))
+                .map(PathBuf::from)
+                .or_else(|| {
+                    fs::read_to_string(data.join("last-workspace"))
+                        .ok()
+                        .map(PathBuf::from)
+                });
+            let initial = path
+                .as_deref()
+                .and_then(|path: &Path| Workspace::open(path, &data).ok());
+            if let Some(workspace) = &initial {
+                let _ = fs::write(
+                    data.join("last-workspace"),
+                    workspace.root.to_string_lossy().as_bytes(),
+                );
+            }
+            let desktop = Arc::new(Desktop {
+                data,
+                next_window: AtomicU64::new(0),
+                windows: Mutex::default(),
+                active_threads: Arc::default(),
+                active_acp_sessions: Arc::default(),
+            });
+            app.manage(desktop.clone());
+            desktop
+                .create_window(app.handle(), initial)
+                .map_err(std::io::Error::other)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let desktop = window.state::<Arc<Desktop>>();
+                let state = desktop.windows.lock().unwrap().remove(window.label());
+                if let Some(state) = state {
+                    // Process cleanup must not block WebView2's event loop.
+                    std::thread::spawn(move || {
+                        let mut state = state.lock().unwrap();
+                        state.closed = true;
+                        state.stop();
+                    });
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![desktop_request])
+        .build(tauri::generate_context!());
+    let app = result.expect("Initialisation de SVLight");
+    app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            let desktop = app.state::<Arc<Desktop>>();
+            let mut windows = desktop.windows.lock().unwrap();
+            for (_, state) in windows.drain() {
+                state.lock().unwrap().stop();
+            }
+        }
+    });
+}

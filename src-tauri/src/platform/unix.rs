@@ -1,0 +1,103 @@
+use std::ffi::{OsStr, OsString};
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::{Result, detail};
+use portable_pty::CommandBuilder;
+
+pub fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+pub fn cli_directories() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ];
+    #[cfg(target_os = "macos")]
+    paths.insert(0, PathBuf::from("/opt/homebrew/bin"));
+    if let Some(home) = home_directory() {
+        paths.push(home.join(".local/bin"));
+    }
+    paths
+}
+
+pub fn cli_names(name: &str) -> Vec<OsString> {
+    vec![name.into()]
+}
+pub fn npm_launcher(name: &str) -> OsString {
+    name.into()
+}
+
+pub fn vscode_target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "darwin-aarch64",
+        ("macos", _) => "darwin-x86_64",
+        (_, "aarch64") => "linux-aarch64",
+        _ => "linux-x86_64",
+    }
+}
+
+pub fn background(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.process_group(0);
+    command
+}
+
+pub fn interactive_login(_command: Command) -> Result<()> {
+    Err("Lance la connexion de cette CLI dans un terminal système.".into())
+}
+
+pub fn apply_execution_policy(_command: &mut Command) {}
+pub fn apply_pty_policy(_command: &mut CommandBuilder) {}
+
+pub fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+pub fn outside(path: &Path, root: &Path) -> bool {
+    !path.starts_with(root)
+}
+pub fn directory_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+pub fn same_volume(_path: &Path, _root: &Path) -> bool {
+    true
+}
+
+pub fn shell() -> Result<CommandBuilder> {
+    let (program, args): (&str, &[&str]) =
+        if cfg!(target_os = "macos") && executable(Path::new("/bin/zsh")) {
+            ("/bin/zsh", &["-f"])
+        } else if executable(Path::new("/bin/bash")) {
+            ("/bin/bash", &["--noprofile", "--norc"])
+        } else {
+            ("/bin/sh", &[])
+        };
+    let mut command = CommandBuilder::new(program);
+    command.args(args);
+    command.env_remove("ENV");
+    command.env_remove("BASH_ENV");
+    Ok(command)
+}
+
+pub fn pty_program(path: PathBuf) -> Result<CommandBuilder> {
+    Ok(CommandBuilder::new(path))
+}
+
+pub fn elevated_shell(_root: &Path) -> Result<()> {
+    Err("L’ouverture d’un terminal administrateur n’est disponible que sous Windows.".into())
+}
+
+pub fn open_url(url: &str) -> Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "/usr/bin/xdg-open"
+    };
+    Command::new(opener).arg(url).spawn().map_err(detail)?;
+    Ok(())
+}

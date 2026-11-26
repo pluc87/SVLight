@@ -1,0 +1,22 @@
+# cargo deny --manifest-path src-tauri/Cargo.toml check licenses
+# Licences compatibles avec la distribution de SVLight sous AGPL-3.0-or-later.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+exceptions = [{ allow = ["AGPL-3.0-or-later"], crate = "svlight" }]
