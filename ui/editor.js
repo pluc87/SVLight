@@ -2,6 +2,7 @@ import { autocompletion, closeBrackets, closeBracketsKeymap, completeAnyWord, co
 import { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment } from "@codemirror/commands";
 import { bracketMatching, ensureSyntaxTree, foldGutter, foldKeymap, HighlightStyle, indentOnInput, language as activeLanguage, LanguageDescription, syntaxHighlighting } from "@codemirror/language";
 import { linter, lintGutter, lintKeymap } from "@codemirror/lint";
+import { languageFor } from "./language-services.js";
 import { gotoLine, highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import { Compartment, EditorState, RangeSet, StateEffect, StateField, Text } from "@codemirror/state";
 import { EditorView, GutterMarker, crosshairCursor, drawSelection, highlightActiveLine, highlightActiveLineGutter, hoverTooltip, keymap, lineNumberMarkers, lineNumbers, rectangularSelection } from "@codemirror/view";
@@ -221,7 +222,7 @@ export async function createState(title, text, onUpdate) {
       ]),
       theme, labels, syntaxHighlighting(colors), syntax || [],
       outline?.extension || [], editorMenu(outline?.open),
-      diagnosticLanguages.has(languageName) || /\.pyi$/i.test(title) ? syntaxDiagnostics : [],
+      diagnosticLanguages.has(languageName) || languageFor(title) ? syntaxDiagnostics : [],
       EditorView.updateListener.of(onUpdate),
     ],
   });

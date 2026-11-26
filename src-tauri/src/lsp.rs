@@ -14,12 +14,14 @@ use tauri::{Url, WebviewWindow};
 
 use crate::{
     Result, checked_executable, cli_for_workspace, detail, emit,
+    notebook::project_python,
     process_job::ProcessJob,
     required, scoped_command,
     workspace::{Workspace, version},
 };
 
 const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+const STDERR_LIMIT: usize = 4096;
 type Reply = mpsc::SyncSender<Result<Value>>;
 
 pub fn executable(language: &str, root: &Path) -> Result<(PathBuf, &'static [&'static str])> {
@@ -31,6 +33,9 @@ pub fn executable(language: &str, root: &Path) -> Result<(PathBuf, &'static [&'s
             "SVLIGHT_LSP_TYPESCRIPT",
             &["--stdio"],
         ),
+        "terraform" => ("terraform-ls", "SVLIGHT_LSP_TERRAFORM", &["serve"]),
+        "yaml" => ("yaml-language-server", "SVLIGHT_LSP_YAML", &["--stdio"]),
+        "docker" => ("docker-langserver", "SVLIGHT_LSP_DOCKER", &["--stdio"]),
         _ => return Err("Langage LSP inconnu.".into()),
     };
     let path = if let Some(explicit) = std::env::var_os(variable) {
@@ -47,6 +52,10 @@ pub fn executable(language: &str, root: &Path) -> Result<(PathBuf, &'static [&'s
 }
 
 pub fn language_for(name: &str) -> Option<(&'static str, &'static str)> {
+    let basename = Path::new(name).file_name()?.to_str()?.to_ascii_lowercase();
+    if basename == "dockerfile" || basename.starts_with("dockerfile.") {
+        return Some(("docker", "dockerfile"));
+    }
     match Path::new(name)
         .extension()?
         .to_str()?
@@ -59,6 +68,10 @@ pub fn language_for(name: &str) -> Option<(&'static str, &'static str)> {
         "jsx" => Some(("typescript", "javascriptreact")),
         "ts" | "mts" | "cts" => Some(("typescript", "typescript")),
         "tsx" => Some(("typescript", "typescriptreact")),
+        "tf" => Some(("terraform", "terraform")),
+        "tfvars" => Some(("terraform", "terraform-vars")),
+        "yaml" | "yml" => Some(("yaml", "yaml")),
+        "dockerfile" => Some(("docker", "dockerfile")),
         _ => None,
     }
 }
@@ -116,6 +129,8 @@ pub struct LanguageServer {
     incremental: AtomicU8,
     root: PathBuf,
     language: String,
+    python: Option<PathBuf>,
+    stderr: Mutex<Vec<u8>>,
     input: Mutex<ChildStdin>,
     pending: Mutex<HashMap<u64, Reply>>,
     sequence: AtomicU64,
@@ -131,18 +146,26 @@ impl LanguageServer {
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(detail)?;
         let job = ProcessJob::for_child(&mut child).map_err(detail)?;
         let output = child.stdout.take().ok_or("Sortie LSP indisponible.")?;
         let input = child.stdin.take().ok_or("Entrée LSP indisponible.")?;
+        let mut errors = child
+            .stderr
+            .take()
+            .ok_or("Sortie d’erreur LSP indisponible.")?;
         let server = Arc::new(Self {
             alive: AtomicBool::new(true),
             ready: AtomicBool::new(false),
             incremental: AtomicU8::new(1),
             root: root.into(),
             language: language.into(),
+            python: (language == "python")
+                .then(|| project_python(root, root))
+                .flatten(),
+            stderr: Mutex::default(),
             input: Mutex::new(input),
             job,
             pending: Mutex::default(),
@@ -150,23 +173,54 @@ impl LanguageServer {
             documents: Mutex::default(),
         });
         let client = server.clone();
+        let (stderr_done, stderr_finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 1024];
+            while let Ok(count @ 1..) = errors.read(&mut buffer) {
+                let mut tail = client.stderr.lock().unwrap();
+                let overflow = (tail.len() + count).saturating_sub(STDERR_LIMIT);
+                tail.drain(..overflow);
+                tail.extend_from_slice(&buffer[..count]);
+            }
+            let _ = stderr_done.send(());
+        });
+        let client = server.clone();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(output);
-            while let Ok(Some(message)) = packet(&mut reader) {
-                client.receive(&window, message);
-            }
-            client.alive.store(false, Ordering::Release);
+            let protocol_error = loop {
+                match packet(&mut reader) {
+                    Ok(Some(message)) => client.receive(&window, message),
+                    Ok(None) => break None,
+                    Err(error) => break Some(error),
+                }
+            };
+            let unexpected = client.alive.swap(false, Ordering::AcqRel);
             client.job.stop();
             let _ = child.wait();
+            let _ = stderr_finished.recv_timeout(Duration::from_millis(250));
+            let error = client.with_stderr(
+                protocol_error.unwrap_or_else(|| "Le serveur LSP s’est arrêté.".into()),
+            );
             for (_, reply) in client.pending.lock().unwrap().drain() {
-                let _ = reply.send(Err("Le serveur LSP s’est arrêté.".into()));
+                let _ = reply.send(Err(error.clone()));
             }
             emit(
                 &window,
-                json!({"type":"lsp-stopped","language":client.language}),
+                json!({"type":"lsp-stopped","language":client.language,"error":unexpected.then_some(error)}),
             );
         });
         Ok(server)
+    }
+
+    fn with_stderr(&self, message: String) -> String {
+        let tail = self.stderr.lock().unwrap();
+        let stderr = String::from_utf8_lossy(&tail);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            message
+        } else {
+            format!("{message}\n{stderr}")
+        }
     }
 
     pub fn initialize(&self) -> Result<Value> {
@@ -201,7 +255,8 @@ impl LanguageServer {
             .or_else(|| sync["change"].as_u64())
             .unwrap_or(1);
         self.incremental.store(kind.min(2) as u8, Ordering::Release);
-        self.notify("initialized", json!({}))?;
+        self.notify("initialized", json!({}))
+            .map_err(|error| self.with_stderr(error))?;
         self.ready.store(true, Ordering::Release);
         Ok(response)
     }
@@ -225,20 +280,24 @@ impl LanguageServer {
         {
             let mut pending = self.pending.lock().unwrap();
             if !self.alive.load(Ordering::Acquire) {
-                return Err("Le serveur LSP est arrêté.".into());
+                return Err(self.with_stderr("Le serveur LSP est arrêté.".into()));
             }
             pending.insert(id, tx);
         }
-        let result = self
-            .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .and_then(|_| match rx.recv_timeout(Duration::from_secs(seconds)) {
-                Ok(response) => response,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = self.notify("$/cancelRequest", json!({"id":id}));
-                    Err("Le serveur LSP n’a pas répondu à temps.".into())
-                }
-                Err(_) => Err("Le serveur LSP s’est arrêté.".into()),
-            });
+        let result =
+            match self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})) {
+                Ok(()) => match rx.recv_timeout(Duration::from_secs(seconds)) {
+                    Ok(response) => response,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = self.notify("$/cancelRequest", json!({"id":id}));
+                        Err(self.with_stderr("Le serveur LSP n’a pas répondu à temps.".into()))
+                    }
+                    Err(_) => Err("Le serveur LSP s’est arrêté.".into()),
+                },
+                Err(error) => rx
+                    .recv_timeout(Duration::from_millis(500))
+                    .unwrap_or_else(|_| Err(self.with_stderr(error))),
+            };
         self.pending.lock().unwrap().remove(&id);
         result
     }
@@ -249,11 +308,19 @@ impl LanguageServer {
                 let id = message["id"].clone();
                 let reply = match method {
                     "workspace/configuration" => {
-                        let items = message["params"]["items"]
+                        let items: Vec<_> = message["params"]["items"]
                             .as_array()
-                            .map_or(0, Vec::len)
-                            .min(256);
-                        json!({"id":id,"result":vec![Value::Null;items]})
+                            .into_iter()
+                            .flatten()
+                            .take(256)
+                            .map(
+                                |item| match (item["section"].as_str(), self.python.as_ref()) {
+                                    (Some("python"), Some(python)) => json!({"pythonPath":python}),
+                                    _ => Value::Null,
+                                },
+                            )
+                            .collect();
+                        json!({"id":id,"result":items})
                     }
                     "workspace/workspaceFolders" => {
                         let name = self

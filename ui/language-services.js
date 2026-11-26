@@ -5,6 +5,9 @@ export function languageFor(name) {
   if (/\.pyi?$/i.test(name)) return "python";
   if (/\.rs$/i.test(name)) return "rust";
   if (/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(name)) return "typescript";
+  if (/\.tf(?:vars)?$/i.test(name)) return "terraform";
+  if (/\.ya?ml$/i.test(name)) return "yaml";
+  if (/(^|\/)Dockerfile(?:\.[^/]+)?$|\.dockerfile$/i.test(name)) return "docker";
   return null;
 }
 
@@ -140,7 +143,11 @@ export function languageServices({ api, trusted }) {
       render();
     },
     event(event) {
-      if (event.type === "lsp-stopped") { clear(event.language); return; }
+      if (event.type === "lsp-stopped") {
+        if (event.error && running.has(event.language)) status(event.error, true);
+        clear(event.language);
+        return;
+      }
       const record = documents.get(event.name);
       if (!record || record.language !== event.language || !running.has(event.language)) return;
       record.diagnostics = { version: event.version, values: event.diagnostics };

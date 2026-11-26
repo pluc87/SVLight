@@ -35,7 +35,17 @@ Les agents utilisent leurs installations et connexions habituelles. SVLight cher
 - Ouvre un `.ipynb` pour voir ses cellules, ses sorties texte et ses images. Git affiche les changements par cellule. Le bouton `{ }` affiche le JSON ou son diff.
 - Le crayon permet de modifier une cellule. **Exécuter la cellule** lance le noyau indiqué par le notebook dans un dossier de confiance. Les cellules partagent l’état du noyau. En fin d’exécution, SVLight enregistre les sorties dans le `.ipynb` si sa version sur disque n’a pas changé.
 - L’exécution utilise Python 3.11 ou plus, `jupyter_client` et le noyau installé qui correspond au notebook, par exemple `ipykernel` pour Python. **Utiliser le .venv du projet** lance un notebook Python avec l’interpréteur de ce dossier si `ipykernel` y est installé. `SVLIGHT_PYTHON` permet de régler l’interpréteur utilisé pour lancer les autres noyaux.
-- Dans un fichier Python, Rust ou JavaScript/TypeScript, le bouton **LSP** démarre ou arrête son serveur dans la fenêtre. Utilise respectivement `pyright-langserver`, `rust-analyzer` ou `typescript-language-server` dans le PATH, ou renseigne `SVLIGHT_LSP_PYTHON`, `SVLIGHT_LSP_RUST` ou `SVLIGHT_LSP_TYPESCRIPT` avec un chemin absolu hors du dossier de travail.
+- Dans un dossier de confiance, le bouton **LSP** démarre ou arrête le serveur du fichier ouvert. Le serveur doit être dans le PATH ou être désigné par un chemin absolu hors du dossier de travail. En cas d’arrêt inattendu, survole le message dans la barre d’état pour lire les dernières lignes d’erreur du serveur.
+- Pyright reçoit automatiquement le chemin de l’interpréteur du `.venv` à la racine du dossier ouvert. Redémarre le serveur LSP si tu crées l’environnement après son démarrage.
+
+| Fichiers | Serveur | Variable pour un chemin personnalisé |
+| --- | --- | --- |
+| Python | `pyright-langserver` | `SVLIGHT_LSP_PYTHON` |
+| Rust | `rust-analyzer` | `SVLIGHT_LSP_RUST` |
+| JavaScript et TypeScript | `typescript-language-server` | `SVLIGHT_LSP_TYPESCRIPT` |
+| Terraform | `terraform-ls` | `SVLIGHT_LSP_TERRAFORM` |
+| YAML | `yaml-language-server` | `SVLIGHT_LSP_YAML` |
+| Dockerfile | `docker-langserver` | `SVLIGHT_LSP_DOCKER` |
 
 ## Confiance des dossiers
 
