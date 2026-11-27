@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Result, detail,
-    git_workflow::{clean, command},
+    git_workflow::{ancestor, clean, command},
     process_job::CommandJobs,
     required,
     workspace::{Workspace, git_command},
@@ -82,6 +82,7 @@ mod tests {
         assert!(preview["patch"].as_str().unwrap().contains("+agent"));
         preview["branch"] = json!(branch);
         preview["confirmed"] = json!(true);
+        assert!(remove(&project, &state, &jobs, &preview, |_| false).is_err());
         assert!(request(&project, &state, &jobs, "git/worktree/merge", &preview).is_err());
         assert_eq!(
             git_conflicts::request(&project, "git/conflicts", &Value::Null, &jobs).unwrap(),
@@ -103,6 +104,13 @@ mod tests {
         git_conflicts::request(&project, "git/conflict/resolve", &resolution, &jobs).unwrap();
         git_workflow::request(&project, "git/merge/finish", &Value::Null, &jobs).unwrap();
         assert_eq!(project.read(file).unwrap().0, "local\nagent\n");
+        assert!(remove(&project, &state, &jobs, &preview, |_| true).is_err());
+        fs::write(tree.root.join("local.txt"), "keep").unwrap();
+        assert!(remove(&project, &state, &jobs, &preview, |_| false).is_err());
+        fs::remove_file(tree.root.join("local.txt")).unwrap();
+        remove(&project, &state, &jobs, &preview, |_| false).unwrap();
+        assert!(!tree.root.exists());
+        assert!(git(&root, &["show-ref", "--verify", branch]).is_err());
         assert_eq!(
             git(&root, &["rev-list", "--parents", "-1", "HEAD"])
                 .unwrap()
@@ -229,6 +237,43 @@ pub fn open(
     Workspace::open(&destination, data)
 }
 
+pub fn remove(
+    workspace: &Workspace,
+    data: &Path,
+    jobs: &CommandJobs,
+    body: &Value,
+    in_use: impl FnOnce(&Path) -> bool,
+) -> Result<Value> {
+    let root = &workspace.root;
+    let branch = required(body, "branch")?;
+    let tree = registered(root, data, jobs)?
+        .into_iter()
+        .find(|tree| tree.branch == branch && tree.path != *root)
+        .ok_or("Worktree introuvable.")?;
+    if body["confirmed"] != true || body["head"] != tree.head {
+        return Err("Le worktree a changé. Actualise sa liste avant de le supprimer.".into());
+    }
+    if in_use(&tree.path) {
+        return Err("Ferme la fenêtre du worktree avant de le supprimer.".into());
+    }
+    let merged = ancestor(jobs, root, &tree.head, "HEAD")?;
+    if !merged && body["discardUnmerged"] != true {
+        return Err("Confirme la suppression des commits qui n’ont pas été fusionnés.".into());
+    }
+    clean(jobs, &tree.path)?;
+    let path = tree.path.to_str().ok_or("Chemin du worktree invalide.")?;
+    command(jobs, root, &["worktree", "remove", "--", path])?;
+    let name = branch
+        .strip_prefix("refs/heads/")
+        .ok_or("Branche du worktree invalide.")?;
+    if merged {
+        command(jobs, root, &["branch", "-d", "--", name])?;
+    } else {
+        command(jobs, root, &["update-ref", "-d", branch, &tree.head])?;
+    }
+    Ok(Value::Null)
+}
+
 pub fn request(
     workspace: &Workspace,
     data: &Path,
@@ -239,12 +284,26 @@ pub fn request(
     let root = &workspace.root;
     let trees = registered(root, data, jobs)?;
     if route == "git/worktree/list" {
+        if trees.is_empty() {
+            return Ok(json!([]));
+        }
+        let merged = command(
+            jobs,
+            root,
+            &[
+                "for-each-ref",
+                "--merged=HEAD",
+                "--format=%(refname)",
+                PREFIX,
+            ],
+        )?;
+        let merged: std::collections::HashSet<_> = merged.lines().collect();
         return Ok(json!(
             trees
                 .into_iter()
                 .filter(|tree| tree.path != *root)
                 .map(|tree| json!({
-                    "branch": tree.branch, "head": tree.head,
+                    "branch": tree.branch, "head": tree.head, "merged": merged.contains(tree.branch.as_str()),
                 }))
                 .collect::<Vec<_>>()
         ));

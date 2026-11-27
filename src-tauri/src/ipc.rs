@@ -84,7 +84,7 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
                     | "approve"
             ),
             Some(("editor", action)) => matches!(action, "act" | "cancel" | "models"),
-            Some(("tasks", action)) => matches!(action, "list" | "run"),
+            Some(("tasks", action)) => matches!(action, "list" | "run" | "cancel"),
             Some(("git", action)) => matches!(
                 action,
                 "branches"
@@ -102,6 +102,7 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
                     | "worktree/list"
                     | "worktree/review"
                     | "worktree/merge"
+                    | "worktree/remove"
                     | "conflicts"
                     | "conflict"
                     | "conflict/resolve"
@@ -187,12 +188,14 @@ mod tests {
             "git/worktree/list",
             "git/worktree/review",
             "git/worktree/merge",
+            "git/worktree/remove",
             "git/conflicts",
             "git/conflict",
             "git/conflict/resolve",
             "git/merge/finish",
             "tasks/list",
             "tasks/run",
+            "tasks/cancel",
             "git/commits",
             "git/review",
             "git/blame",

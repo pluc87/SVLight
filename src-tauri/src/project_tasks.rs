@@ -149,11 +149,11 @@ pub fn request(
             .env("CI", "1")
             .args(task.args),
         64 * 1024,
-        Duration::from_secs(120),
+        Duration::from_secs(15 * 60),
     );
     let output = match output {
         Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-            return Ok(json!({"ok":false, "error":"Délai maximal de la tâche dépassé (120 s)."}));
+            return Ok(json!({"timedOut":true}));
         }
         output => output.map_err(detail)?,
     };

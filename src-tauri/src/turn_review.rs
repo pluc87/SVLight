@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, Weak,
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_FILES: usize = 80;
 const MAX_CAPTURE: usize = 8 * 1024 * 1024;
+const MAX_BACKUPS: usize = 20;
 type Contents = Option<Vec<u8>>;
 const OVERLAP: u8 = 1;
 const EDITOR_WRITE: u8 = 2;
@@ -354,6 +355,64 @@ fn restore(
     }
 }
 
+fn prune_backups(root: &Path, jobs: &CommandJobs) -> Result<()> {
+    let refs = command(
+        jobs,
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)",
+            "refs/svlight/",
+        ],
+    )?;
+    let mut backups: Vec<_> = refs
+        .lines()
+        .filter_map(|record| {
+            let (name, object) = record.split_once('\t')?;
+            let id = name
+                .strip_prefix("refs/svlight/turn-")
+                .or_else(|| name.strip_prefix("refs/svlight/restored-"))?;
+            if !matches!(object.len(), 40 | 64)
+                || !object.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let time = id
+                .split_once('-')
+                .and_then(|(time, _)| {
+                    (time.len() == 13)
+                        .then(|| time.parse::<u64>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            Some((time, name, object))
+        })
+        .collect();
+    if backups.len() <= MAX_BACKUPS {
+        return Ok(());
+    }
+    backups.sort_unstable_by(|a, b| b.cmp(a));
+    let mut input = tempfile::tempfile().map_err(detail)?;
+    for (_, name, object) in backups.into_iter().skip(MAX_BACKUPS) {
+        writeln!(input, "delete {name} {object}").map_err(detail)?;
+    }
+    input.rewind().map_err(detail)?;
+    let output = jobs
+        .output_with_timeout(
+            git_command(root)?
+                .current_dir(root)
+                .stdin(input)
+                .args(["update-ref", "--stdin"]),
+            4096,
+            std::time::Duration::from_secs(15),
+        )
+        .map_err(detail)?;
+    if !output.status.success() {
+        return Err(detail(String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(())
+}
+
 fn history_change(
     workspace: &Workspace,
     jobs: &CommandJobs,
@@ -433,6 +492,9 @@ impl TurnReviews {
                 }
                 if !start.is_empty() {
                     command(jobs, &workspace.root, &["update-ref", &backup, &start, ""])?;
+                    if let Err(error) = prune_backups(&workspace.root, jobs) {
+                        eprintln!("Revue Git : {error}");
+                    }
                 }
                 self.pending.insert(
                     id.into(),
@@ -569,6 +631,9 @@ impl TurnReviews {
                         .ok_or("Commit après le tour indisponible.")?;
                     command(jobs, root, &["update-ref", &recovery, previous])?;
                     command(jobs, root, &["reset", "--keep", reference.trim()])?;
+                    if let Err(error) = prune_backups(root, jobs) {
+                        eprintln!("Revue Git : {error}");
+                    }
                     review.history["restorable"] = Value::Bool(false);
                     return Ok(Value::Null);
                 }
@@ -629,6 +694,39 @@ impl TurnReviews {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retains_twenty_recent_backups_and_preserves_other_refs() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        git(root, &["init", "-b", "main"]).unwrap();
+        git(root, &["config", "user.name", "Fixture"]).unwrap();
+        git(root, &["config", "user.email", "fixture@example.invalid"]).unwrap();
+        git(root, &["commit", "--allow-empty", "-m", "Initial"]).unwrap();
+        git(root, &["update-ref", "refs/svlight/custom", "HEAD"]).unwrap();
+        for time in 1_800_000_000_000..1_800_000_000_022_i64 {
+            git(
+                root,
+                &[
+                    "update-ref",
+                    &format!("refs/svlight/turn-{time}-fixture"),
+                    "HEAD",
+                ],
+            )
+            .unwrap();
+        }
+        prune_backups(root, &CommandJobs::default()).unwrap();
+        let kept = git(
+            root,
+            &["for-each-ref", "--format=%(refname)", "refs/svlight/"],
+        )
+        .unwrap();
+        assert_eq!(kept.lines().count(), 21);
+        assert!(kept.contains("refs/svlight/custom"));
+        assert!(!kept.contains("turn-1800000000000-fixture"));
+        assert!(kept.contains("turn-1800000000002-fixture"));
+        assert!(kept.contains("turn-1800000000021-fixture"));
+    }
+
     #[test]
     fn protects_and_restores_rewritten_history_only_from_a_clean_tree() {
         let fixture = tempfile::tempdir().unwrap();

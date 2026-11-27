@@ -168,6 +168,42 @@ mod command_tests {
     }
 
     #[test]
+    fn stopping_registered_commands_ends_a_running_process() {
+        let jobs = Arc::new(CommandJobs::default());
+        let background = jobs.clone();
+        let worker = std::thread::spawn(move || {
+            #[cfg(windows)]
+            let mut command = {
+                let mut command = crate::platform::background("powershell.exe");
+                command.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Start-Sleep -Seconds 20",
+                ]);
+                command
+            };
+            #[cfg(unix)]
+            let mut command = {
+                let mut command = crate::platform::background("/bin/sleep");
+                command.arg("20");
+                command
+            };
+            background.output_with_timeout(&mut command, 4096, Duration::from_secs(15))
+        });
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while jobs.0.lock().unwrap().as_ref().is_some_and(Vec::is_empty) {
+            assert!(
+                std::time::Instant::now() < until,
+                "Le processus n’a pas démarré."
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        jobs.stop();
+        assert!(!worker.join().unwrap().unwrap().status.success());
+    }
+
+    #[test]
     fn timed_command_returns_when_the_process_stalls() {
         #[cfg(windows)]
         let mut command = {

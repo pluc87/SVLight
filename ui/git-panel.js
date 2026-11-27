@@ -137,18 +137,19 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
   async function perform(route, data) {
     if (changing) return;
     changing = true;
+    const changesFiles = !["git/push", "git/worktree/remove"].includes(route);
     for (const id of ["git-branch", "git-pull", "git-push"]) $(id).disabled = true;
     try {
-      if (route !== "git/push" && dirty()) throw Error(t("Enregistre d’abord tes fichiers ouverts.", "Save your open files first."));
+      if (changesFiles && dirty()) throw Error(t("Enregistre d’abord tes fichiers ouverts.", "Save your open files first."));
       await api(route, data);
       status(t("Opération Git terminée.", "Git operation completed."));
-      if (route !== "git/push") {
+      if (changesFiles) {
         files.diskChanged(files.tabs.keys());
         await files.refreshFiles();
       }
       return true;
     } catch (error) {
-      if (route !== "git/push") files.diskChanged(files.tabs.keys());
+      if (changesFiles) files.diskChanged(files.tabs.keys());
       report(error);
       return false;
     }

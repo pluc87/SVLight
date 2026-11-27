@@ -18,7 +18,7 @@ export function gitIntegration({ api, files, dirty, currentAgent, askAgent, perf
     const entries = await api("git/worktree/list", {});
     if (trees.hidden || revision !== treeRevision) return;
     treeList.replaceChildren();
-    for (const { branch } of entries) {
+    for (const { branch, head: listedHead, merged } of entries) {
       const row = element("div", "", "history-row");
       const label = branch.replace("refs/heads/", "");
       const merge = button(t("Fusionner"), async () => {
@@ -26,11 +26,11 @@ export function gitIntegration({ api, files, dirty, currentAgent, askAgent, perf
         if (!await confirmAction(t("Fusionner le commit relu dans cette branche ?") + "\n\n" +
           target.replace("refs/heads/", "") + " ← " + head.slice(0, 12) +
           (truncated ? "\n" + t("L’aperçu du diff est tronqué.") : ""))) return;
-        await perform("git/worktree/merge", { branch, head, base, target, confirmed: true });
+        if (await perform("git/worktree/merge", { branch, head, base, target, confirmed: true })) await refreshTrees();
       }, "outline");
       let preview;
       merge.disabled = true;
-      row.append(element("span", label),
+      row.append(element("span", merged ? label + " · " + t("Fusionné") : label),
         button(t("Ouvrir le worktree"), () => api("git/worktree/open", { branch }), "outline"),
         button(t("Relire le worktree"), async () => {
           merge.disabled = true;
@@ -41,7 +41,15 @@ export function gitIntegration({ api, files, dirty, currentAgent, askAgent, perf
           files.openLocalDiff("worktree:" + branch, label, patch, ticket);
           if (preview.truncated) status(t("L’aperçu du diff est tronqué."), true);
           merge.disabled = false;
-        }, "outline"), merge);
+        }, "outline"), merge,
+        button(t("Supprimer le worktree"), async () => {
+          const question = merged ? t("Supprimer le worktree et sa branche fusionnée ?")
+            : t("Supprimer le worktree et abandonner ses commits non fusionnés ?");
+          if (!await confirmAction(question + "\n\n" + label)) return;
+          if (await perform("git/worktree/remove", {
+            branch, head: listedHead, confirmed: true, discardUnmerged: !merged,
+          })) await refreshTrees();
+        }, "outline"));
       treeList.append(row);
     }
   }

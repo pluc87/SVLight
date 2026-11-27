@@ -51,7 +51,7 @@ struct WindowState {
     workspace: Option<Workspace>,
     initial_reference: Option<Value>,
     initial_agent: Option<String>,
-    task_running: Arc<Mutex<()>>,
+    task_running: Option<(String, Arc<process_job::CommandJobs>)>,
     file_watch: Option<file_watch::FileWatch>,
     turn_reviews: Arc<Mutex<turn_review::TurnReviews>>,
     git_jobs: Arc<process_job::CommandJobs>,
@@ -68,6 +68,9 @@ struct WindowState {
 impl WindowState {
     fn stop(&mut self) {
         std::mem::take(&mut self.git_jobs).stop();
+        if let Some((_, task)) = self.task_running.take() {
+            task.stop();
+        }
         self.turn_reviews = Default::default();
         for (_, notebook) in self.notebooks.drain() {
             notebook.close();
@@ -98,6 +101,7 @@ struct Desktop {
     active_acp_sessions: Arc<Mutex<HashSet<String>>>,
     turn_activity: turn_review::TurnActivity,
     editor_writes: Mutex<()>,
+    worktree_windows: Mutex<()>,
 }
 
 impl Desktop {
@@ -423,20 +427,46 @@ impl Desktop {
             drop(state);
             return workspace.quick_files(trusted);
         }
-        if route.starts_with("tasks/") {
+        if route == "tasks/list" {
             let jobs = state.git_jobs.clone();
-            let running = state.task_running.clone();
             drop(state);
-            let _task = if route == "tasks/run" {
-                Some(
-                    running
-                        .try_lock()
-                        .map_err(|_| "Une tâche est déjà en cours.")?,
-                )
-            } else {
-                None
-            };
             return project_tasks::request(&workspace, route, body, &jobs);
+        }
+        if matches!(route, "tasks/run" | "tasks/cancel") {
+            let id = required(body, "requestId")?;
+            if id.is_empty() || id.len() > 64 {
+                return Err("Identifiant de tâche invalide.".into());
+            }
+            if route == "tasks/cancel" {
+                if state
+                    .task_running
+                    .as_ref()
+                    .is_some_and(|(current, _)| current == id)
+                    && let Some((_, jobs)) = state.task_running.take()
+                {
+                    drop(state);
+                    jobs.stop();
+                    return Ok(Value::Bool(true));
+                }
+                return Ok(Value::Bool(false));
+            }
+            if state.task_running.is_some() {
+                return Err("Une tâche est déjà en cours.".into());
+            }
+            let jobs = Arc::new(process_job::CommandJobs::default());
+            state.task_running = Some((id.into(), jobs.clone()));
+            drop(state);
+            let result = project_tasks::request(&workspace, route, body, &jobs);
+            let mut state = window_state.lock().unwrap();
+            if state
+                .task_running
+                .as_ref()
+                .is_some_and(|(_, current)| Arc::ptr_eq(current, &jobs))
+            {
+                state.task_running.take();
+                return result;
+            }
+            return Ok(serde_json::json!({"cancelled":true}));
         }
         if route.starts_with("git/") {
             let jobs = state.git_jobs.clone();
@@ -446,6 +476,7 @@ impl Desktop {
             }
             return match route {
                 "git/worktree/create" | "git/worktree/open" => {
+                    let _worktree = self.worktree_windows.lock().unwrap();
                     let destination =
                         agent_worktree::open(&workspace, &self.data, &jobs, route, body)?;
                     if !workspace.trusted(&self.data) {
@@ -466,6 +497,21 @@ impl Desktop {
                         agent,
                     )?;
                     Ok(Value::Null)
+                }
+                "git/worktree/remove" => {
+                    let _worktree = self.worktree_windows.lock().unwrap();
+                    agent_worktree::remove(&workspace, &self.data, &jobs, body, |root| {
+                        let windows: Vec<_> =
+                            self.windows.lock().unwrap().values().cloned().collect();
+                        windows.iter().any(|window| {
+                            let window = window.lock().unwrap();
+                            !window.closed
+                                && window
+                                    .workspace
+                                    .as_ref()
+                                    .is_some_and(|workspace| workspace.root == root)
+                        })
+                    })
                 }
                 "git/worktree/list" | "git/worktree/review" | "git/worktree/merge" => {
                     agent_worktree::request(&workspace, &self.data, &jobs, route, body)
@@ -870,6 +916,7 @@ fn main() {
                 active_acp_sessions: Arc::default(),
                 turn_activity: Default::default(),
                 editor_writes: Mutex::default(),
+                worktree_windows: Mutex::default(),
             });
             app.manage(desktop.clone());
             desktop

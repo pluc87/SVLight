@@ -9,7 +9,7 @@ export function turnReview({ api, enabled, files, gitChanged, names, dirty, expl
 
   async function start(agent) {
     if (!enabled()) return;
-    const id = crypto.randomUUID();
+    const id = Date.now() + "-" + crypto.randomUUID();
     try {
       await api("review-turn/start", { id });
       return { agent, id };
