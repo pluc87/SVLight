@@ -14,7 +14,7 @@ export function fileSplit({ load, module, tabs, current, annotate, notes, report
 
   function sync() {
     if (pane.hidden) return;
-    const files = [...tabs.values()].filter((tab) => tab.state);
+    const files = [...tabs.values()].filter((tab) => tab.state && !tab.draft);
     if (selected && !files.includes(selected)) {
       view?.destroy();
       view = selected = undefined;
@@ -70,7 +70,7 @@ export function fileSplit({ load, module, tabs, current, annotate, notes, report
   $("file-open-right").onclick = () => { menu.hidePopover(); open(menuFile); };
   toggle.onclick = () => {
     if (!pane.hidden) { show(false); return; }
-    const alternative = [...tabs.values()].reverse().find((tab) => tab.state && tab.name !== current());
+    const alternative = [...tabs.values()].reverse().find((tab) => tab.state && !tab.draft && tab.name !== current());
     if (alternative) open(alternative.name);
     else { show(true); selector.focus(); }
   };
@@ -110,6 +110,7 @@ export function fileSplit({ load, module, tabs, current, annotate, notes, report
   return {
     open, context, sync,
     wrap(enabled) { if (view) module().setLineWrap(view, enabled); },
+    refreshAppearance() { if (view) module().setSecretMask(view); },
     snapshotLayout() { return pane.hidden ? null : { name: diskCopy ? undefined : selected?.name, width: Number(divider.getAttribute("aria-valuenow")) }; },
     async restoreLayout(layout) {
       if (!layout) return;

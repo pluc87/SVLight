@@ -10,7 +10,13 @@ export function button(text, action, className = "", title = "") {
   const node = element("button", text, className);
   node.type = "button";
   if (title) node.title = node.ariaLabel = title;
-  node.onclick = action;
+  node.onclick = (event) => {
+    try {
+      action.call(node, event)?.catch?.(report);
+    } catch (error) {
+      report(error);
+    }
+  };
   return node;
 }
 

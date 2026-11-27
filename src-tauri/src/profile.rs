@@ -28,6 +28,64 @@ fn valid(id: &str) -> bool {
 }
 
 impl Profile {
+    pub fn shortcuts(&self, data: &Path, save: Option<&Value>) -> Result<Value> {
+        let directory = if self.id.is_empty() {
+            data
+        } else {
+            self.directory.as_path()
+        };
+        let path = directory.join("shortcuts.json");
+        let Some(values) = save else {
+            return Ok(fs::metadata(&path)
+                .ok()
+                .filter(|meta| meta.len() <= 4096)
+                .and_then(|_| fs::read(path).ok())
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({})));
+        };
+        let values = values
+            .as_object()
+            .filter(|values| values.len() <= 12)
+            .ok_or("Raccourcis invalides.")?;
+        for (name, value) in values {
+            if !matches!(
+                name.as_str(),
+                "save"
+                    | "quickOpen"
+                    | "commands"
+                    | "search"
+                    | "problems"
+                    | "reopen"
+                    | "wordWrap"
+                    | "agents"
+                    | "markdown"
+                    | "occurrence"
+                    | "allOccurrences"
+                    | "gotoLine"
+            ) {
+                return Err("Action de raccourci inconnue.".into());
+            }
+            let key = value
+                .as_str()
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 24
+                        && value
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
+                })
+                .ok_or("Combinaison de touches invalide.")?;
+            if !key.contains('-') {
+                return Err("Un modificateur est obligatoire.".into());
+            }
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(detail)?;
+        serde_json::to_writer(&mut temporary, &values).map_err(detail)?;
+        temporary.persist(path).map_err(detail)?;
+        Ok(Value::Null)
+    }
+
     pub fn zcode_home(&self) -> Option<PathBuf> {
         (!self.id.is_empty()).then(|| self.directory.join("zcode"))
     }
@@ -56,18 +114,15 @@ impl Profile {
             return Err("Nom de profil invalide. Utilise 1 à 32 lettres ASCII, chiffres, tirets ou underscores.".into());
         }
         let profiles = data.join("profiles");
-        if create {
-            fs::create_dir_all(&profiles).map_err(detail)?;
-        }
+        crate::platform::private_directory(&profiles, create).map_err(detail)?;
         let directory = profiles.join(id.to_ascii_lowercase());
         if create {
             fs::create_dir(&directory).map_err(detail)?;
         }
-        if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-            return Err("Ce profil n’existe pas.".into());
-        }
+        crate::platform::private_directory(&directory, false)
+            .map_err(|_| "Le dossier de ce profil est indisponible.")?;
         let codex = directory.join("codex");
-        fs::create_dir_all(&codex).map_err(detail)?;
+        crate::platform::private_directory(&codex, true).map_err(detail)?;
         match OpenOptions::new()
             .write(true)
             .create_new(true)

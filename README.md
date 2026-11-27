@@ -25,6 +25,15 @@ Ouvre [svlight.exe](src-tauri/target/release/svlight.exe), puis choisis **Ouvrir
 - **▶** démarre l’agent sélectionné. Claude Code et OpenCode ont une conversation graphique avec leurs réglages natifs. Les modes d’autorisation de Codex et Claude sont visibles dans la barre de saisie. `Entrée` envoie et `Maj+Entrée` insère une nouvelle ligne.
 - **Compte et profil**, en bas de la barre d’activité, choisit le profil de la fenêtre et permet de sélectionner l’outil dont on veut voir ou configurer la connexion. Chaque profil isole les données de Codex, Claude Code, Vibe et OpenCode. Les historiques mettent en cache les derniers titres et identifiants par profil et dossier.
 - Une ampoule sur la ligne active donne accès aux actions IA (`Ctrl+.`). Le moteur et le modèle se règlent dans la barre de l’éditeur. Les modifications proposées sont appliquées au buffer après validation. `Ctrl+Maj+V` ouvre l’aperçu d’un fichier Markdown.
+- Le menu **⋯** d’une conversation permet de copier le prompt ou la discussion affichée et de coller dans le prompt. Le clic droit sur un message permet de le copier ou de le reprendre comme brouillon. Une image collée est jointe si le protocole la prend en charge. Sinon, elle s’ouvre en aperçu.
+- **Expliquer ce diff** dans une revue de tour lance une action IA avec le modèle choisi dans l’éditeur. Les fichiers observés pendant un tour peuvent venir de tout processus qui a écrit dans le dossier.
+- Les actions IA Codex démarrent le panneau si nécessaire, puis réutilisent son processus avec un fil éphémère en lecture seule. Les actions Claude, Vibe et OpenCode utilisent leur mode isolé.
+- Le clic droit sur un onglet permet de l’épingler, de fermer les autres ou d’ouvrir l’historique local. La restauration utilise la version du disque vérifiée à l’ouverture du dialogue. Depuis la recherche projet, prévisualise le remplacement avant de l’appliquer.
+- **Problèmes** regroupe les diagnostics LSP des fichiers ouverts. Dans Git, **Blame**, **Revue Git** et **Stash** permettent de consulter l’origine des lignes et de travailler avec les commits ou les stashes.
+- Dans **Git → Worktrees**, lance l’agent sélectionné dans un nouveau dossier associé à une branche dédiée. Le worktree part du dernier commit. Après avoir commité le résultat, relis le diff dans la fenêtre du dépôt et fusionne le commit relu dans la branche d’intégration active. En cas de conflit textuel, choisis une résolution pour chaque bloc, indexe le fichier puis termine la fusion.
+- La revue de tour conserve le HEAD de départ sous `refs/svlight/turn-…`. Elle affiche les commits ajoutés et retirés en cas de réécriture. La restauration exige un arbre et un index propres. Un push forcé exige une confirmation et vérifie la version distante attendue.
+- Dans **Problèmes**, **Corriger avec l’agent** envoie un diagnostic à la conversation sélectionnée. **Tâches du projet** lance les scripts npm ou les tests Cargo et pytest détectés, avec un délai maximal de 120 secondes. Tu peux envoyer un extrait de l’échec à l’agent.
+- **Compte et profil** contient le thème, l’accent, le masquage visuel des secrets détectés et les raccourcis de la fenêtre. Le masquage concerne l’affichage du texte dans l’éditeur.
 - Chaque agent a son bouton d’arrêt. Fermer la fenêtre libère ses processus. OpenCode 2 démarre avec son serveur privé.
 - L’aperçu Markdown et les réponses des agents affichent les tableaux GFM et les diagrammes Mermaid. Le bouton ↵ ou `Alt+Z` replie visuellement les longues lignes.
 
@@ -36,6 +45,7 @@ Les agents utilisent leurs installations et connexions habituelles. SVLight cher
 - Le crayon permet de modifier une cellule. **Exécuter la cellule** lance le noyau indiqué par le notebook dans un dossier de confiance. Les cellules partagent l’état du noyau. En fin d’exécution, SVLight enregistre les sorties dans le `.ipynb` si sa version sur disque n’a pas changé.
 - L’exécution utilise Python 3.11 ou plus, `jupyter_client` et le noyau installé qui correspond au notebook, par exemple `ipykernel` pour Python. **Utiliser le .venv du projet** lance un notebook Python avec l’interpréteur de ce dossier si `ipykernel` y est installé. `SVLIGHT_PYTHON` permet de régler l’interpréteur utilisé pour lancer les autres noyaux.
 - Dans un dossier de confiance, le bouton **LSP** démarre ou arrête le serveur du fichier ouvert. Le serveur doit être dans le PATH ou être désigné par un chemin absolu hors du dossier de travail. En cas d’arrêt inattendu, survole le message dans la barre d’état pour lire les dernières lignes d’erreur du serveur.
+- Si le dossier choisi est dans un dépôt, SVLight propose d’ouvrir la racine Git. Annuler garde le sous-dossier comme périmètre de travail. La recherche de racine s’arrête au dossier personnel.
 - Pyright reçoit automatiquement le chemin de l’interpréteur du `.venv` à la racine du dossier ouvert. Redémarre le serveur LSP si tu crées l’environnement après son démarrage.
 
 | Fichiers | Serveur | Variable pour un chemin personnalisé |
@@ -65,11 +75,11 @@ Le menu **Compte et profil** contient un lien vers l’installation officielle d
 
 Dans **Fils liés**, crée un groupe. L’onglet **Fils** permet de lier la conversation affichée ou d’en choisir une dans l’historique local. Dans **Boîte**, ouvre **Nouvelle passation** et choisis le destinataire. Les groupes et les boîtes sont locaux au dossier et au profil. Ouvre une passation puis clique sur **Préparer le brouillon** pour l’insérer dans le fil choisi. L’envoi se fait dans le chat. L’onglet **Archives** permet de rouvrir une passation archivée.
 
-Le panneau **Sous-agents** affiche les événements transmis par Codex, Claude et OpenCode avec les extraits disponibles dans le fil courant.
+Le panneau **Sous-agents** affiche les événements transmis par Codex, Claude, Vibe et OpenCode avec les extraits disponibles dans le fil courant.
 
 ## Compiler
 
-Les adaptations système se trouvent dans `src-tauri/src/platform/` et `process_job.rs`. Les builds et tests natifs Windows et macOS se lancent manuellement. La CI automatique vérifie le frontend, le formatage Rust, les dépendances et leurs licences sous Ubuntu. Le parcours graphique et le packaging ont été développés pour Windows. Sur Unix, le shell intégré utilise zsh, bash ou sh selon le système. La connexion interactive des CLI passe par le terminal système.
+Les adaptations système se trouvent dans `src-tauri/src/platform/` et `process_job.rs`. Les builds natifs pour publication se lancent manuellement. La CI automatique vérifie le frontend, le formatage Rust, les dépendances et leurs licences sous Ubuntu, puis lance Clippy et les tests Rust sous Windows. Le parcours graphique et le packaging ont été développés pour Windows. Sur Unix, le shell intégré utilise zsh, bash ou sh selon le système. La connexion interactive des CLI passe par le terminal système.
 
 Windows, WebView2, Rust avec la cible MSVC, Visual Studio Build Tools C++ et Node.js 22.12 ou plus. Node sert à assembler l’interface.
 

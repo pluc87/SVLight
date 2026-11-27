@@ -1,7 +1,7 @@
 import { $, button, confirmAction, element, report, status } from "./dom.js";
 import { t } from "./i18n.js";
 
-export function turnReview({ api, enabled, files, gitChanged, names }) {
+export function turnReview({ api, enabled, files, gitChanged, names, dirty, explainDiff }) {
   const records = new Map();
   const select = $("turn-reviews");
   const section = $("turn-review");
@@ -20,7 +20,7 @@ export function turnReview({ api, enabled, files, gitChanged, names }) {
     if (!ticket || !enabled()) return;
     try {
       const result = await api("review-turn/finish", { id: ticket.id });
-      if (!result?.files.length && !result?.skipped) return;
+      if (!result?.files.length && !result?.skipped && !result?.history) return;
       records.set(ticket.id, { ...result, ...ticket, at: new Date(), thread });
       if (records.size > 4) records.delete(records.keys().next().value);
       selected = ticket.id;
@@ -36,7 +36,7 @@ export function turnReview({ api, enabled, files, gitChanged, names }) {
   function render() {
     if (section.hidden) return;
     select.replaceChildren(...[...records.values()].reverse().map((record) =>
-      new Option(names[record.agent] + " · " + record.at.toLocaleTimeString(), record.id)));
+      new Option(t("Pendant le tour de") + " " + names[record.agent] + " · " + record.at.toLocaleTimeString(), record.id)));
     select.value = selected;
     const record = records.get(selected);
     if (!record) return;
@@ -45,7 +45,7 @@ export function turnReview({ api, enabled, files, gitChanged, names }) {
     for (const file of record.files) {
       const row = element("div", "", "change turn-change");
       const diff = button(file.name, () => open(record, file.name).catch(report), "change-main", file.name);
-      row.append(diff);
+      row.append(diff, button(t("Expliquer ce diff"), () => explain(record, file.name), "outline"));
       if (file.state === null) {
         row.append(decideButton(record, file.name, undefined, true), decideButton(record, file.name, undefined, false));
       } else {
@@ -55,21 +55,44 @@ export function turnReview({ api, enabled, files, gitChanged, names }) {
     }
     $("turn-review-skipped").textContent = record.skipped ? record.skipped + " " +
       t("fichier(s) hors des limites de capture", "file(s) outside capture limits") : "";
-    const warnings = [];
+    const warnings = [t("Source inconnue. La comparaison couvre tout le dossier pendant ce tour.")];
     if (record.overlap) warnings.push(t("D’autres tours étaient actifs. Le diff peut inclure leurs changements.",
       "Other turns overlapped. The diff may include their changes."));
     if (record.editorWrite) warnings.push(t("Des fichiers ont été enregistrés depuis l’éditeur pendant ce tour.",
       "Files were saved from the editor during this turn."));
     $("turn-review-warning").textContent = warnings.join(" ");
+    renderHistory(record);
+  }
+
+  function renderHistory(record) {
+    const panel = $("turn-review-history");
+    panel.replaceChildren();
+    panel.hidden = !record.history;
+    if (panel.hidden) return;
+    const { before, after, removed, added, rewritten, restorable } = record.history;
+    if (rewritten) panel.append(element("strong", t("Historique réécrit")));
+    for (const [label, hash, commits] of [[t("Avant le tour"), before, removed], [t("Après le tour"), after, added]]) {
+      panel.append(element("p", label + " · " + hash.slice(0, 12)));
+      if (commits) panel.append(element("pre", commits.trim()));
+    }
+    if (restorable) panel.append(button(t("Revenir à l’état d’avant le tour"), async () => {
+      if (dirty()) throw Error(t("Enregistre d’abord tes fichiers ouverts."));
+      if (!await confirmAction(t("Ramener la branche au commit d’avant le tour ? L’arbre de travail doit être propre.") +
+        "\n\n" + after.slice(0, 12) + " → " + before.slice(0, 12)) || dirty()) return;
+      await api("review-turn/restore-head", { id: record.id, confirmed: true });
+      record.history.restorable = false;
+      files.diskChanged(files.tabs.keys());
+      await files.refreshFiles();
+      await gitChanged();
+      render();
+    }, "outline"));
   }
 
   async function decide(record, name, block, accept) {
-    if (!accept && files.tabs.get(name)?.dirty) throw Error(t("Enregistre ou ferme le brouillon ouvert avant d’annuler.",
+    if (!accept && (files.tabs.get(name)?.dirty || files.notebookHasDraft(name))) throw Error(t("Enregistre ou ferme le brouillon ouvert avant d’annuler.",
       "Save or close the open draft before reverting."));
-    const mixed = record.overlap || record.editorWrite;
-    if (!accept && mixed && !await confirmAction(t("Ce changement peut venir d’un autre tour ou de l’éditeur. Confirmer son annulation ?",
-      "This change may come from another turn or the editor. Revert it anyway?"))) return null;
-    const info = await api("review-turn/decide", { id: record.id, name, block, accept, allowMixed: mixed });
+    if (!accept && !await confirmAction(t("L’auteur de ce changement est inconnu. Confirmer son annulation ?"))) return null;
+    const info = await api("review-turn/decide", { id: record.id, name, block, accept, confirmUnattributed: !accept });
     const index = record.files.findIndex((file) => file.name === name);
     record.files[index] = info;
     render();
@@ -91,10 +114,20 @@ export function turnReview({ api, enabled, files, gitChanged, names }) {
     return control;
   }
 
+  async function explain(record, name, detail) {
+    detail ??= await api("review-turn/diff", { id: record.id, name });
+    if (!detail.patch?.startsWith("diff --git")) {
+      status(t("Ce fichier n’a pas de diff textuel à expliquer."), true);
+      return;
+    }
+    explainDiff(name, detail.patch);
+  }
+
   async function open(record, name) {
+    const ticket = files.beginNavigation();
     let detail = await api("review-turn/diff", { id: record.id, name });
     const hunks = (detail.patch || "").split(/(?=^@@ )/m).slice(1);
-    function renderDiff() {
+    function renderDiff(navigationTicket) {
       files.openReview(record.id, name, detail.patch || t("Changement binaire ou sans contenu textuel.", "Binary or non-textual change."),
         (index, start, end) => {
           const actions = [];
@@ -104,14 +137,14 @@ export function turnReview({ api, enabled, files, gitChanged, names }) {
           }
           if (detail.blocks[index] !== null && detail.blocks[index] !== undefined) actions.push(element("small",
             detail.blocks[index] ? t(" Gardé", " Kept") : t(" Annulé", " Reverted")));
-          actions.push(button(t("Commenter", "Comment"), () => files.reviewPanel.annotatePatch({
+          actions.push(button(t("Ajouter une note", "Add a note"), () => files.reviewPanel.annotatePatch({
             name, first: start, last: end, anchor: "", context: (hunks[index] || "").slice(0, 4000),
             thread: record.thread ? { agent: record.agent, id: record.thread } : undefined,
           }), "outline"));
           return actions;
-        });
+        }, navigationTicket, () => explain(record, name, detail));
     }
-    renderDiff();
+    renderDiff(ticket);
   }
 
   $("turn-review-toggle").onclick = () => { section.hidden = !section.hidden; render(); };

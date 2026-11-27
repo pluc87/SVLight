@@ -1,11 +1,15 @@
 import { $, element, button, report, tabNode } from "./dom.js";
 import { t } from "./i18n.js";
+import { terminalTheme } from "./appearance.js";
 
-export function terminalPanel({ api, agentNames, renderAgents, addContext }) {
+export function terminalPanel({ api, agentNames, renderAgents, addContext, explain }) {
   let activeShell;
   let shellNumber = 0;
   const terminals = new Map();
   const detailedAgents = new Set();
+  document.addEventListener("vslight:appearancechange", () => {
+    for (const { xterm } of terminals.values()) xterm.options.theme = terminalTheme();
+  });
   function fitTerminal(record) {
     if (record.host.hidden || !record.host.clientWidth || !record.host.clientHeight) return;
     record.fit.fit();
@@ -27,7 +31,7 @@ export function terminalPanel({ api, agentNames, renderAgents, addContext }) {
     const fit = new FitAddon();
     const xterm = new Terminal({
       convertEol: false, cursorBlink: true, fontFamily: "Consolas, monospace", fontSize: 13,
-      scrollback: 1000, theme: { background: "#14191b", foreground: "#dbe6e5", cursor: "#89ded0" },
+      scrollback: 1000, theme: terminalTheme(),
     });
     xterm.parser.registerOscHandler(8, () => true);
     xterm.parser.registerOscHandler(52, () => true);
@@ -47,15 +51,29 @@ export function terminalPanel({ api, agentNames, renderAgents, addContext }) {
       event.preventDefault();
       event.stopPropagation();
       const selection = xterm.getSelection();
-      if (selection.trim()) {
+      const screen = host.querySelector(".xterm-screen")?.getBoundingClientRect();
+      const row = screen?.height ? Math.floor((event.clientY - screen.top) * xterm.rows / screen.height) : -1;
+      const buffer = xterm.buffer.active;
+      const line = row >= 0 && row < xterm.rows ? buffer.getLine(buffer.viewportY + row)?.translateToString(true) : "";
+      const source = selection.trim() || line?.trim();
+      if (source) {
         const menu = $("terminal-selection-menu");
         menu.style.left = Math.max(0, Math.min(event.clientX, innerWidth - 190)) + "px";
         menu.style.top = Math.max(0, Math.min(event.clientY, innerHeight - 160)) + "px";
-        const actions = Object.entries(agentNames).filter(([agent]) => agent !== "zcode").map(([agent, name]) =>
+        const actions = [button(t("Expliquer cette erreur"), () => {
+          menu.hidePopover();
+          explain(source.slice(0, 16_000));
+        })];
+        if (selection.trim()) actions.push(...Object.entries(agentNames).filter(([agent]) => agent !== "zcode").map(([agent, name]) =>
           button(t("Envoyer à ", "Send to ") + name, () => {
             menu.hidePopover();
             addContext(agent, t("Sélection du terminal", "Terminal selection") + "\n\n" + selection.slice(0, 16000));
-          }));
+          })));
+        if (canPaste() && navigator.clipboard?.readText) actions.push(button(t("Coller"), async () => {
+          menu.hidePopover();
+          const text = await navigator.clipboard.readText();
+          if (text && canPaste()) { xterm.focus(); xterm.paste(text); }
+        }));
         menu.replaceChildren(...actions);
         if (!menu.matches(":popover-open")) menu.showPopover();
         actions[0]?.focus();

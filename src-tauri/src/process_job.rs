@@ -135,6 +135,124 @@ mod unix_tests {
     }
 }
 
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn captures_stderr_while_stdout_is_open() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = crate::platform::background("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Error.Write('x' * 262144); [Console]::Write('ok')",
+            ]);
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = crate::platform::background("/bin/sh");
+            command.args(["-c", "head -c 262144 /dev/zero >&2; printf ok"]);
+            command
+        };
+        let output = CommandJobs::default()
+            .output_with_timeout(&mut command, 64, Duration::from_secs(10))
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok");
+        assert_eq!(output.stderr.len(), 16_384);
+    }
+
+    #[test]
+    fn timed_command_returns_when_the_process_stalls() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = crate::platform::background("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 20",
+            ]);
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = crate::platform::background("/bin/sleep");
+            command.arg("20");
+            command
+        };
+        let error = CommandJobs::default()
+            .output_with_timeout(&mut command, 4096, Duration::from_millis(150))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+}
+
+pub fn write_agent_line(
+    job: &Arc<ProcessJob>,
+    input: &Mutex<std::process::ChildStdin>,
+    message: &serde_json::Value,
+) -> io::Result<()> {
+    use std::io::Write;
+
+    let mut packet = serde_json::to_vec(message)?;
+    packet.push(b'\n');
+    let mut input = input
+        .lock()
+        .map_err(|_| io::Error::other("Entrée de l’agent indisponible."))?;
+    with_deadline(job, std::time::Duration::from_secs(10), || {
+        input.write_all(&packet).and_then(|_| input.flush())
+    })
+}
+
+pub fn read_agent_line(reader: &mut impl io::BufRead, buffer: &mut Vec<u8>) -> io::Result<bool> {
+    use std::io::{BufRead, Read};
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    buffer.clear();
+    let count = reader.take(LIMIT + 1).read_until(b'\n', buffer)?;
+    if count as u64 > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Message de l’agent trop volumineux.",
+        ));
+    }
+    Ok(count > 0)
+}
+
+pub fn with_deadline<T>(
+    job: &Arc<ProcessJob>,
+    timeout: std::time::Duration,
+    operation: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let job = job.clone();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let timer = std::thread::spawn(move || {
+        let timed_out =
+            wait.recv_timeout(timeout) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        if timed_out {
+            job.stop();
+        }
+        timed_out
+    });
+    let result = operation();
+    drop(done);
+    if timer
+        .join()
+        .map_err(|_| io::Error::other("Minuterie interrompue."))?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Délai de commande dépassé.",
+        ));
+    }
+    result
+}
+
 pub struct CommandJobs(Mutex<Option<Vec<Weak<ProcessJob>>>>);
 
 impl Default for CommandJobs {
@@ -153,6 +271,58 @@ impl CommandJobs {
     }
 
     pub fn output(&self, command: &mut Command) -> io::Result<Output> {
+        self.output_with_timeout(
+            command,
+            8 * 1024 * 1024,
+            std::time::Duration::from_secs(120),
+        )
+    }
+
+    pub fn output_limited(&self, command: &mut Command, limit: usize) -> io::Result<Output> {
+        self.output_with_timeout(command, limit, std::time::Duration::from_secs(45))
+    }
+
+    pub fn output_with_timeout(
+        &self,
+        command: &mut Command,
+        limit: usize,
+        timeout: std::time::Duration,
+    ) -> io::Result<Output> {
+        use std::io::Read;
+
+        fn capture(mut input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            (&mut input).take(limit as u64).read_to_end(&mut bytes)?;
+            io::copy(&mut input, &mut io::sink())?;
+            Ok(bytes)
+        }
+
+        let (mut process, job) = self.spawn(command)?;
+        drop(process.stdin.take());
+        let stdout = process
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("Sortie indisponible."))?;
+        let stderr = process
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("Sortie d’erreur indisponible."))?;
+        with_deadline(&job, timeout, || {
+            let errors = std::thread::spawn(move || capture(stderr, 16_384));
+            let stdout = capture(stdout, limit);
+            let status = process.wait()?;
+            let stderr = errors
+                .join()
+                .map_err(|_| io::Error::other("Lecture d’erreur interrompue."))??;
+            Ok(Output {
+                status,
+                stdout: stdout?,
+                stderr,
+            })
+        })
+    }
+
+    fn spawn(&self, command: &mut Command) -> io::Result<(std::process::Child, Arc<ProcessJob>)> {
         let mut process = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -170,6 +340,6 @@ impl CommandJobs {
             jobs.retain(|job| job.strong_count() > 0);
             jobs.push(Arc::downgrade(&job));
         }
-        process.wait_with_output()
+        Ok((process, job))
     }
 }

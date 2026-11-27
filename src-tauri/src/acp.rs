@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::BufReader;
 use std::path::PathBuf;
 use std::process::{ChildStdin, Stdio};
 use std::sync::{
@@ -38,9 +38,9 @@ impl Agent {
 
 pub struct Acp {
     window: WebviewWindow,
-    interactive: bool,
+    pub connection: Option<String>,
     agent: Agent,
-    job: ProcessJob,
+    job: Arc<ProcessJob>,
     stdin: Mutex<ChildStdin>,
     sequence: AtomicU64,
     pending: Mutex<HashMap<u64, Reply>>,
@@ -49,6 +49,8 @@ pub struct Acp {
     children: Mutex<HashMap<String, String>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
     busy: AtomicBool,
+    initialized: AtomicBool,
+    pub prompt_images: AtomicBool,
     pub alive: AtomicBool,
 }
 
@@ -71,7 +73,7 @@ impl Acp {
         workspace: &Workspace,
         profile: &Profile,
         active_sessions: Arc<Mutex<HashSet<String>>>,
-        interactive: bool,
+        connection: Option<String>,
     ) -> Result<Arc<Self>> {
         let (variable, binary) = match agent {
             Agent::Vibe => ("VSLIGHT_VIBE_ACP", "vibe-acp"),
@@ -113,9 +115,9 @@ impl Acp {
             .map_err(|error| format!("Isolation du processus ACP : {error}"))?;
         let owned = Arc::new(Self {
             window,
-            interactive,
+            connection,
             agent,
-            job,
+            job: Arc::new(job),
             stdin: Mutex::new(child.stdin.take().ok_or("Entrée ACP indisponible.")?),
             sequence: AtomicU64::new(0),
             pending: Mutex::default(),
@@ -124,90 +126,88 @@ impl Acp {
             children: Mutex::default(),
             active_sessions,
             busy: AtomicBool::new(false),
+            initialized: AtomicBool::new(false),
+            prompt_images: AtomicBool::new(false),
             alive: AtomicBool::new(true),
         });
         let stdout = child.stdout.take().ok_or("Sortie ACP indisponible.")?;
         let client = owned.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout)
-                .lines()
-                .map_while(std::result::Result::ok)
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
+            while client.alive.load(Ordering::Acquire)
+                && matches!(
+                    crate::process_job::read_agent_line(&mut reader, &mut line),
+                    Ok(true)
+                )
             {
-                if !client.alive.load(Ordering::Acquire) {
-                    break;
-                }
-                if let Ok(message) = serde_json::from_str(&line) {
+                if let Ok(message) = serde_json::from_slice(&line) {
                     client.receive(message);
                 }
             }
-            if client.alive.swap(false, Ordering::AcqRel) {
-                client.event(
-                    "disconnected",
-                    json!("Le processus de l’agent s’est arrêté."),
-                );
-            }
+            let disconnected = client.alive.swap(false, Ordering::AcqRel);
             client.job.stop();
             let _ = child.wait();
             client.session.lock().unwrap().take();
+            if disconnected {
+                client.event("disconnected", Value::Null);
+            }
             for (_, reply) in client.pending.lock().unwrap().drain() {
                 let _ = reply.send(Err("Le processus de l’agent s’est arrêté.".into()));
             }
         });
-        let handshake = owned.rpc("initialize", json!({
-            "protocolVersion": 1, "clientCapabilities": if agent == Agent::Claude && interactive { json!({"subagents": {}}) } else { json!({}) },
+        Ok(owned)
+    }
+
+    pub fn initialize(&self) -> Result<()> {
+        let handshake = self.rpc("initialize", json!({
+            "protocolVersion": 1, "clientCapabilities": if self.agent == Agent::Claude && self.connection.is_some() { json!({"subagents": {}}) } else { json!({}) },
             "clientInfo": { "name": "svlight", "title": "SVLight", "version": env!("CARGO_PKG_VERSION") }
         }), Some(25));
         match handshake {
-            Ok(value) if value["protocolVersion"] == 1 => Ok(owned),
+            Ok(value) if value["protocolVersion"] == 1 => {
+                if !self.alive.load(Ordering::Acquire) {
+                    return Err("Le processus de l’agent s’est arrêté.".into());
+                }
+                self.prompt_images.store(
+                    value["agentCapabilities"]["promptCapabilities"]["image"] == true,
+                    Ordering::Release,
+                );
+                self.initialized.store(true, Ordering::Release);
+                Ok(())
+            }
             Ok(_) => {
-                owned.close();
+                self.close();
                 Err("Version ACP non prise en charge.".into())
             }
             Err(error) => {
-                owned.close();
+                self.close();
                 Err(error)
             }
         }
     }
 
-    fn event(&self, kind: &str, payload: Value) {
-        if !self.interactive {
-            return;
+    pub fn require_ready(&self) -> Result<()> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err("Le processus de l’agent s’est arrêté.".into());
         }
-        emit(
-            &self.window,
-            json!({ "type": format!("{}-{kind}", self.agent.key()), "payload": payload }),
-        );
+        if !self.initialized.load(Ordering::Acquire) {
+            return Err("Attends la fin du démarrage de l’agent.".into());
+        }
+        Ok(())
     }
 
-    pub fn models(&self, root: &std::path::Path) -> Result<Value> {
-        let session = self.rpc(
-            "session/new",
-            json!({ "cwd": root, "mcpServers": [] }),
-            Some(35),
-        )?;
-        let list = session["configOptions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|option| option["category"] == "model" || option["id"] == "model")
-            .map(|option| option["options"].clone())
-            .or_else(|| {
-                session["models"]["availableModels"]
-                    .as_array()
-                    .map(|models| json!(models))
-            })
-            .unwrap_or_else(|| json!([]));
-        Ok(list)
+    fn event(&self, kind: &str, payload: Value) {
+        if let Some(connection) = &self.connection {
+            emit(
+                &self.window,
+                json!({ "type": format!("{}-{kind}", self.agent.key()), "payload": payload, "connection": connection }),
+            );
+        }
     }
 
     fn send(&self, message: &Value) -> Result<()> {
-        let mut stdin = self.stdin.lock().unwrap();
-        serde_json::to_writer(&mut *stdin, message).map_err(detail)?;
-        stdin
-            .write_all(b"\n")
-            .and_then(|_| stdin.flush())
-            .map_err(detail)
+        crate::process_job::write_agent_line(&self.job, &self.stdin, message).map_err(detail)
     }
 
     fn rpc(&self, method: &str, params: Value, seconds: Option<u64>) -> Result<Value> {
@@ -226,7 +226,12 @@ impl Acp {
                 if let Some(seconds) = seconds {
                     rx.recv_timeout(Duration::from_secs(seconds))
                         .map_err(|error| match error {
-                            mpsc::RecvTimeoutError::Timeout => format!("Délai dépassé ({method})."),
+                            mpsc::RecvTimeoutError::Timeout => {
+                                if method == "session/prompt" {
+                                    self.job.stop();
+                                }
+                                format!("Délai dépassé ({method}).")
+                            }
                             mpsc::RecvTimeoutError::Disconnected => {
                                 "Le processus de l’agent s’est arrêté.".to_owned()
                             }
@@ -269,6 +274,13 @@ impl Acp {
                     Some("available_commands_update") => {
                         self.event("commands", update["availableCommands"].clone())
                     }
+                    Some("usage_update") => self.event(
+                        "usage",
+                        json!({
+                            "id": params["sessionId"], "used": update["used"],
+                            "size": update["size"], "cost": update["cost"]
+                        }),
+                    ),
                     _ => {}
                 }
             }
@@ -373,6 +385,12 @@ impl Acp {
                 json!({"root":root, "id":id, "title":limit(&meta["title"]), "text":text}),
             );
             return true;
+        }
+        if self.agent == Agent::Vibe {
+            if let Some(entry) = vibe_subagent(&root, update) {
+                self.event("subagent", entry);
+            }
+            return false;
         }
         if self.agent != Agent::Claude {
             return false;
@@ -513,14 +531,25 @@ impl Acp {
             }), Some(20))),
             "prompt" => self.exclusive(|| {
                 let text = required(body,"text")?;
-                if text.trim().is_empty() || text.len() > 100_000 { return Err("Message invalide.".into()); }
+                let image = crate::image_preview::prompt_image(body)?;
+                if (text.trim().is_empty() && image.is_none()) || text.len() > 100_000 { return Err("Message invalide.".into()); }
+                let mut prompt = Vec::new();
+                if !text.is_empty() { prompt.push(json!({"type":"text","text":text})); }
+                if let Some((mime, data)) = image {
+                    if !self.prompt_images.load(Ordering::Acquire) {
+                        return Err("Cet agent ne prend pas en charge les images.".into());
+                    }
+                    prompt.push(json!({"type":"image","mimeType":mime,"data":data}));
+                }
                 let id = self.current()?;
                 if body["expectedSessionId"].as_str().is_some_and(|expected| expected != id) {
                     return Err("Le fil destinataire a changé.".into());
                 }
-                self.rpc("session/prompt", json!({
-                    "sessionId":id, "prompt":[{"type":"text","text":text}]
-                }), None)
+                let result = self.rpc("session/prompt", json!({
+                    "sessionId":id, "prompt":prompt
+                }), Some(30 * 60));
+                self.approvals.lock().unwrap().clear();
+                result
             }),
             "cancel" => {
                 self.send(&json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.current()?}}))?;
@@ -530,6 +559,9 @@ impl Acp {
                 Ok(Value::Null)
             }
             "approve" => {
+                if self.connection.as_deref() != Some(required(body, "connection")?) {
+                    return Err("Cette autorisation appartient à une ancienne connexion.".into());
+                }
                 let key = required(body,"id")?;
                 let option = body["option"].as_str();
                 let mut approvals = self.approvals.lock().unwrap();
@@ -549,6 +581,76 @@ impl Acp {
         if self.alive.swap(false, Ordering::AcqRel) {
             self.job.stop();
         }
+    }
+}
+
+fn vibe_subagent(root: &str, update: &Value) -> Option<Value> {
+    let meta = &update["_meta"];
+    if meta["effect_kind"] != "subagent"
+        || !matches!(
+            update["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        )
+    {
+        return None;
+    }
+    let id = update["toolCallId"].as_str()?;
+    let excerpt = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(|text| text.chars().take(2500).collect::<String>())
+    };
+    let result = excerpt(&meta["response"]).or_else(|| excerpt(&update["rawOutput"]["message"]));
+    let text: String = if result.is_none() {
+        update["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "content" && item["content"]["type"] == "text")
+            .filter_map(|item| item["content"]["text"].as_str())
+            .flat_map(str::chars)
+            .take(2500)
+            .collect()
+    } else {
+        String::new()
+    };
+    Some(json!({
+        "root": root, "id": id,
+        "title": excerpt(&meta["agent"]).or_else(|| excerpt(&update["title"])),
+        "description": excerpt(&meta["task"]),
+        "status": update["status"],
+        "result": result,
+        "text": text,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_vibe_delegation_from_start_to_result() {
+        let start = json!({
+            "sessionUpdate":"tool_call", "toolCallId":"call-1", "kind":"think",
+            "status":"in_progress", "_meta":{"effect_kind":"subagent","agent":"explore","task":"Lire les tests"}
+        });
+        let finish = json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"call-1", "status":"completed",
+            "_meta":{"effect_kind":"subagent","child_session_id":"child-1","response":"Tests lus"}
+        });
+        let active = vibe_subagent("vibe-thread", &start).unwrap();
+        let completed = vibe_subagent("vibe-thread", &finish).unwrap();
+        assert_eq!(active["root"], "vibe-thread");
+        assert_eq!(active["title"], "explore");
+        assert_eq!(active["status"], "in_progress");
+        assert_eq!(completed["id"], active["id"]);
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["result"], "Tests lus");
+
+        let mut other = start;
+        other["_meta"]["effect_kind"] = json!("skill");
+        assert!(vibe_subagent("vibe-thread", &other).is_none());
     }
 }
 

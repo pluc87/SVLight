@@ -1,6 +1,6 @@
-const references = /\[([^\]\n]+)\]\((<[^>\n]+>|[^)\n]+)\)|`([^`\n]+)`|(?<![\w:/\\.-])((?:[a-zA-Z]:[/\\]|\.\.?[/\\])?(?:[\w.-]+[/\\])*[\w.-]+\.[\w-]+:\d+(?::\d+)?)/g;
+const references = /\[([^\]\n]+)\]\((<[^>\n]+>|[^)\n]+)\)|`([^`\n]+)`|(?<![\w:/\\.-])((?:[a-zA-Z]:[/\\]|\.\.?[/\\]|\/)?(?:[\w.-]+[/\\])*[\w.-]+\.[\w-]+:\d+(?::\d+)?)/g;
 
-export function fileReference(value, root) {
+export function fileReference(value) {
   let source = value.trim().replace(/^<(.+)>$/, "$1");
   if (/^(?:file:\/\/|vscode:\/\/file\/)/i.test(source)) {
     try {
@@ -13,27 +13,19 @@ export function fileReference(value, root) {
   if (source.includes("://")) return null;
   const [, path, line, column] = /^(.*?)(?::(\d+)(?::(\d+))?|#L(\d+)(?:-L\d+)?)?$/i.exec(source) || [];
   if (!path) return null;
-  let name = path.replaceAll("\\", "/");
-  let absolute = false;
-  if (/^[a-z]:\/|^\//i.test(name)) {
-    const prefix = root.replaceAll("\\", "/").replace(/\/+$/, "") + "/";
-    if (name.toLowerCase().startsWith(prefix.toLowerCase())) name = name.slice(prefix.length);
-    else absolute = /^[a-z]:\/|^\/\/[^/]/i.test(name);
-    if (!absolute && name.startsWith("/")) return null;
-  }
-  name = name.replace(/^\.\//, "");
-  const parts = name.replace(/^[a-z]:\/|^\/\//i, "").split("/");
-  if (!parts.every((part) => part && part !== "." && part !== ".." && !part.includes(":"))) return null;
+  const name = path.replaceAll("\\", "/").replace(/^\.\//, "");
+  const parts = name.replace(/^[a-z]:\/|^\/{1,2}/i, "").split("/");
+  if (!parts.every((part) => part && !part.includes(":") && !/[\x00-\x1f]/.test(part))) return null;
   if (!/\.[\w-]+$|^(?:readme|makefile|dockerfile|license|gemfile)$/i.test(parts.at(-1))) return null;
   const sourceLine = line || source.match(/#L(\d+)(?:-L\d+)?$/i)?.[1];
-  return { name, absolute, line: Number(sourceLine) || 0, column: Number(column) || 1 };
+  return { name, line: Number(sourceLine) || 0, column: Number(column) || 1 };
 }
 
-export function appendReferences(node, text, root, open) {
+export function appendReferences(node, text, open) {
   let offset = 0;
   for (const match of text.matchAll(references)) {
     node.append(text.slice(offset, match.index));
-    const reference = fileReference(match[2] || match[3] || match[4], root);
+    const reference = fileReference(match[2] || match[3] || match[4]);
     if (reference) {
       const link = document.createElement("button");
       link.className = "path-link";
@@ -60,6 +52,6 @@ export async function formatAgentReply(node, text, root, open) {
   } catch {
     if (node.textContent !== text) return;
     node.replaceChildren();
-    appendReferences(node, text, root, open);
+    appendReferences(node, text, open);
   }
 }

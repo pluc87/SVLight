@@ -1,16 +1,80 @@
-import { $, element, button, status, report } from "./dom.js";
+import { $, element, button, status, report, confirmAction } from "./dom.js";
 import { t } from "./i18n.js";
+import { gitIntegration } from "./git-integration.js";
 
-export function gitPanel({ api, workspace, files, dirty }) {
+export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent }) {
+  const integration = gitIntegration({ api, files, dirty, currentAgent, askAgent, perform });
   let gitRevision = 0;
   let changing = false;
   let generating = false;
+  const review = $("git-review-picker");
+  const reviewForm = $("git-review-form");
+  const commits = $("git-review-commit");
+  const commitSha = $("git-review-sha");
+  const pullRequest = $("git-review-pr");
+  const reviewError = $("git-review-error");
+  let loadingReview = false;
+  const selectedCommit = () => pullRequest.value.trim() ? "" : commitSha.value.trim() || commits.value;
+  function commitControls() {
+    const full = /^(?:[\da-f]{40}|[\da-f]{64})$/i.test(selectedCommit());
+    $("git-copy-sha").disabled = !full || !navigator.clipboard?.writeText;
+    $("git-cherry-pick").disabled = $("git-revert-commit").disabled = !full;
+  }
+  $("git-copy-sha").onclick = () => navigator.clipboard.writeText(selectedCommit())
+    .then(() => status(t("Copié dans le presse-papiers."))).catch(report);
+  for (const [control, route, question] of [
+    ["git-cherry-pick", "git/cherry-pick", "Appliquer ce commit ?"],
+    ["git-revert-commit", "git/revert", "Créer un commit qui annule celui-ci ?"],
+  ]) $(control).onclick = async () => {
+    const id = selectedCommit();
+    review.close();
+    if (await confirmAction(t(question))) await perform(route, { id });
+  };
+  $("git-review-open").onclick = async () => {
+    if (review.open) return;
+    commits.replaceChildren(new Option(t("Choisir un commit", "Choose a commit"), ""));
+    pullRequest.value = commitSha.value = reviewError.textContent = "";
+    commitControls();
+    review.showModal();
+    try {
+      const recent = await api("git/commits", {});
+      if (review.open) commits.append(...recent.map(({ id, title }) => new Option(id.slice(0, 9) + " · " + title, id)));
+    } catch (error) {
+      if (review.open) reviewError.textContent = error.message;
+    }
+  };
+  commits.onchange = () => { if (commits.value) pullRequest.value = commitSha.value = ""; commitControls(); };
+  pullRequest.oninput = () => { if (pullRequest.value) commits.value = commitSha.value = ""; commitControls(); };
+  commitSha.oninput = () => { if (commitSha.value) commits.value = pullRequest.value = ""; commitControls(); };
+  $("git-review-cancel").onclick = () => review.close();
+  review.oncancel = (event) => { if (loadingReview) event.preventDefault(); };
+  reviewForm.onsubmit = async (event) => {
+    event.preventDefault();
+    const pr = pullRequest.value.trim();
+    const id = pr || commitSha.value.trim() || commits.value;
+    if (loadingReview || !id) return;
+    loadingReview = true;
+    for (const control of reviewForm.elements) control.disabled = true;
+    reviewError.textContent = t("Chargement du diff…", "Loading the diff…");
+    try {
+      const ticket = files.beginNavigation();
+      const data = await api("git/review", { kind: pr ? "pr" : "commit", id });
+      review.close();
+      files.openGitReview(data, ticket);
+    } catch (error) { reviewError.textContent = error.message; }
+    finally {
+      loadingReview = false;
+      for (const control of reviewForm.elements) control.disabled = false;
+      commitControls();
+    }
+  };
   async function refreshGit() {
     if (!workspace()?.trusted) {
       $("git-count").textContent = "";
       $("branch").textContent = "";
       $("commit-form").hidden = true;
       $("git-toolbar").hidden = true;
+      integration.refresh(null);
       $("changes").replaceChildren(element("p", "Git est désactivé en mode restreint.", "group-label"));
       return;
     }
@@ -21,6 +85,7 @@ export function gitPanel({ api, workspace, files, dirty }) {
     $("branch").textContent = info.enabled ? `⑂ ${info.branch}` : "Git";
     $("commit-form").hidden = !info.enabled;
     $("git-toolbar").hidden = !info.enabled;
+    integration.refresh(info);
     $("commit").disabled = !info.changes.some(({ index }) => index !== " " && index !== "?" && index !== "U");
     $("commit-ai").disabled = $("commit").disabled || generating;
     if (info.enabled) {
@@ -74,14 +139,19 @@ export function gitPanel({ api, workspace, files, dirty }) {
     changing = true;
     for (const id of ["git-branch", "git-pull", "git-push"]) $(id).disabled = true;
     try {
-      if (route === "git/switch" && dirty()) throw Error(t("Enregistre d’abord tes fichiers ouverts.", "Save your open files first."));
+      if (route !== "git/push" && dirty()) throw Error(t("Enregistre d’abord tes fichiers ouverts.", "Save your open files first."));
       await api(route, data);
       status(t("Opération Git terminée.", "Git operation completed."));
       if (route !== "git/push") {
         files.diskChanged(files.tabs.keys());
         await files.refreshFiles();
       }
-    } catch (error) { report(error); }
+      return true;
+    } catch (error) {
+      if (route !== "git/push") files.diskChanged(files.tabs.keys());
+      report(error);
+      return false;
+    }
     finally {
       changing = false;
       for (const id of ["git-branch", "git-pull", "git-push"]) $(id).disabled = false;
@@ -91,7 +161,51 @@ export function gitPanel({ api, workspace, files, dirty }) {
 
   $("git-branch").onchange = () => perform("git/switch", { branch: $("git-branch").value });
   $("git-pull").onclick = () => perform("git/pull");
-  $("git-push").onclick = () => perform("git/push");
+  $("git-push").onclick = async () => {
+    try {
+      const target = await api("git/push/info", {});
+      if (!target.rewritten) {
+        await perform("git/push");
+        return;
+      }
+      if (await confirmAction(t("Ce push forcé remplacera l’historique déjà publié. Continuer avec vérification de la version distante ?") +
+        "\n\n" + target.remote + " · " + target.reference + "\n" + target.previous.slice(0, 12) + " → " + target.head.slice(0, 12))) {
+        await perform("git/push", { ...target, force: true, confirmed: true });
+      }
+    } catch (error) { report(error); }
+  };
+  async function refreshStashes() {
+    if ($("git-stashes").hidden) return;
+    const list = $("git-stash-list");
+    const entries = await api("git/stash/list", {});
+    if ($("git-stashes").hidden) return;
+    list.replaceChildren();
+    if (!entries.length) list.append(element("p", t("Aucun stash.")));
+    for (const { name, id, title } of entries) {
+      const row = element("div", "", "history-row");
+      row.append(element("span", name + " · " + title), button(t("Récupérer"), async () => {
+        if (await confirmAction(t("Récupérer ce stash et le retirer de la liste ?"))) {
+          await perform("git/stash/pop", { name, id });
+          await refreshStashes();
+        }
+      }, "outline"));
+      list.append(row);
+    }
+  }
+  $("git-stash-toggle").onclick = () => {
+    const panel = $("git-stashes");
+    panel.hidden = !panel.hidden;
+    $("git-stash-toggle").setAttribute("aria-expanded", String(!panel.hidden));
+    refreshStashes().catch(report);
+  };
+  $("git-stash-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const text = $("git-stash-message").value;
+    if (await perform("git/stash/push", { text, untracked: $("git-stash-untracked").checked })) {
+      $("git-stash-message").value = "";
+    }
+    await refreshStashes().catch(report);
+  };
   $("commit-ai").onclick = async () => {
     const input = $("commit-message");
     const draft = input.value;

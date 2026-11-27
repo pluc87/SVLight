@@ -34,6 +34,7 @@ export function projectNavigation({ api, files, openReference, showSearch, works
   async function semanticNavigation(name, action, offset, text) {
     if (semanticBusy || !workspace()) return;
     semanticBusy = true;
+    const ticket = files().beginNavigation();
     clearTimeout(semanticIdle);
     status("Recherche du symbole…");
     try {
@@ -53,14 +54,14 @@ export function projectNavigation({ api, files, openReference, showSearch, works
         projectFiles.set(name, { name, text });
         locations = await analyzeSymbol({ name, action, offset, files: Array.from(projectFiles.values()) });
       }
-      if (files().activeFile !== name) { status(""); return; }
+      if (!files().navigationIsCurrent(ticket) || files().activeFile !== name) return;
       if (!locations.length) {
         status(truncated ? "Aucun résultat dans les fichiers analysés. Le dossier dépasse la limite d’analyse." : "Aucun résultat pour ce symbole dans le dossier.");
         return;
       }
       status(truncated ? "Résultats partiels. Le dossier dépasse la limite d’analyse." : "");
       if (locations.length === 1 && action !== "references") {
-        await openReference(locations[0]);
+        await openReference(locations[0], ticket);
         return;
       }
       const labels = { definition: "Définitions", typeDefinition: "Définitions du type", implementation: "Implémentations", references: "Références" };

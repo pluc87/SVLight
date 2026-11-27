@@ -3,8 +3,12 @@ import { reviewLine, reviewNotes } from "./review-notes.js";
 import { fileSplit } from "./file-split.js";
 import { t } from "./i18n.js";
 import { languageFor } from "./language-services.js";
+import { fileCreation } from "./file-creation.js";
+import { diffComments } from "./diff-comments.js";
+import { gitReviewView, reviewFiles } from "./git-review-view.js";
+import { actionPopover } from "./action-popover.js";
 
-export function workspaceFiles({ api, workspace, quickAction, searchProject, semanticNavigation, refreshGit, sendReview, layoutChanged, lsp }) {
+export function workspaceFiles({ api, workspace, quickAction, reviewSettings, searchProject, semanticNavigation, refreshGit, sendReview, layoutChanged, lsp, showHistory }) {
   let activeFile;
   let editor;
   let editorModule;
@@ -24,41 +28,80 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
   };
   renderWrap();
   const isNotebook = (name) => /\.ipynb$/i.test(name || "");
+  const imageFile = (name) => /\.(?:png|jpe?g|gif|webp|svg)$/i.test(name || "");
   const tabs = new Map();
+  const closedTabs = [];
+  const tabMenu = actionPopover();
+  const tabOrder = () => [...tabs].sort(([, a], [, b]) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
   const directories = new Set();
+  const create = fileCreation(api);
+  const comments = diffComments({ api, workspace, settings: reviewSettings,
+    async openExport(name) { await openFile(name); await refreshFiles(); await refreshGit(); } });
+  const gitReview = gitReviewView({ api, settings: reviewSettings, trusted: () => workspace()?.trusted });
+  let createIn = "";
+  let draftNumber = 0;
   let watchUpdate = Promise.resolve();
   let registerTimer;
   let watchTimer;
+  let checkingDisk = false;
   const changedOnDisk = new Set();
   let markersRevision = 0;
+  let blameEnabled = false;
+  $("git-blame").onclick = () => {
+    blameEnabled = !blameEnabled;
+    $("git-blame").setAttribute("aria-pressed", String(blameEnabled));
+    gitMarks().catch(report);
+  };
+  let navigation = 0;
+  const beginNavigation = () => ++navigation;
+  const hasEdits = (tab) => Boolean(tab?.dirty || notebooks?.hasDraft(tab?.name));
 
   async function gitMarks() {
     const active = editor;
     const tab = tabs.get(activeFile);
     const revision = ++markersRevision;
-    if (!active || !tab?.state) return;
-    const result = workspace()?.trusted && workspace().gitEnabled
-      ? await api("git/gutter", { name: tab.name }).catch(() => null) : null;
-    if (active === editor && revision === markersRevision) editorModule.markGit(active, result);
+    const available = Boolean(active && tab?.state && !tab.draft && workspace()?.trusted && workspace().gitEnabled);
+    $("git-blame").hidden = !available;
+    if (!active) return;
+    const doc = active.state.doc;
+    const [result, blame] = await Promise.all([
+      available ? api("git/gutter", { name: tab.name }).catch(() => null) : null,
+      available && blameEnabled && !tab.dirty ? api("git/blame", { name: tab.name }).catch(() => []) : [],
+    ]);
+    if (active === editor && revision === markersRevision) {
+      editorModule.markGit(active, result);
+      if (active.state.doc === doc) editorModule.markBlame(active, blame);
+    }
   }
 
   function watchFiles() {
     clearTimeout(registerTimer);
     registerTimer = setTimeout(() => {
-      const names = [...tabs.values()].filter((tab) => tab.state).map((tab) => tab.name).slice(0, 256);
+      const names = [...tabs.values()].filter((tab) => tab.state && !tab.draft).map((tab) => tab.name).slice(0, 256);
       watchUpdate = watchUpdate.catch(() => {}).then(() => api("files/watch", { names }));
       watchUpdate.then(() => diskChanged(names)).catch(report);
     }, 75);
   }
 
   function diskChanged(names) {
-    for (const name of names) if (tabs.get(name)?.state) changedOnDisk.add(name);
+    for (const name of names) if (tabs.get(name)?.state && !tabs.get(name).draft) changedOnDisk.add(name);
     if (!changedOnDisk.size) return;
     clearTimeout(watchTimer);
-    watchTimer = setTimeout(() => {
-      for (const name of changedOnDisk) checkDisk(tabs.get(name)).catch(report);
-      changedOnDisk.clear();
-    }, 180);
+    watchTimer = setTimeout(checkChangedFiles, 180);
+  }
+
+  async function checkChangedFiles() {
+    if (checkingDisk) return;
+    checkingDisk = true;
+    try {
+      while (changedOnDisk.size) {
+        const names = [...changedOnDisk].slice(0, 4);
+        for (const name of names) changedOnDisk.delete(name);
+        await Promise.all(names.map((name) => checkDisk(tabs.get(name)).catch(report)));
+      }
+    } finally {
+      checkingDisk = false;
+    }
   }
 
   function cursorOf(state) {
@@ -67,16 +110,45 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     return { line: line.number, column: head - line.from + 1 };
   }
 
+  function renderEditorStatus() {
+    const tab = tabs.get(activeFile);
+    const position = $("status-position");
+    const language = $("status-language");
+    position.hidden = !editor;
+    language.hidden = !tab || Boolean(tab.notebookDiff || tab.state && isNotebook(tab.name) && !tab.rawNotebook);
+    if (!language.hidden) language.textContent = tab.markdown ? "Markdown" :
+      editorModule?.languageLabel(tab.title) || t("Texte brut", "Plain text");
+    if (editor) {
+      const { line, column } = cursorOf(editor.state);
+      position.textContent = t("Lig.", "Ln") + " " + line + ", " + t("Col.", "Col") + " " + column;
+    }
+    const diagnostics = $("status-diagnostics");
+    const counts = editor ? editorModule.problems(editor) : [];
+    diagnostics.hidden = !counts.length;
+    diagnostics.textContent = counts.map(([icon, count]) => icon + " " + count).join("  ");
+    diagnostics.title = diagnostics.ariaLabel = t("Afficher les problèmes", "Show problems");
+  }
+  $("status-position").onclick = () => { if (editor) editorModule.goToLine(editor); };
+  $("status-diagnostics").onclick = () => { if (editor) editorModule.openProblems(editor); };
+  document.addEventListener("vslight:languagechange", renderEditorStatus);
+  document.addEventListener("vslight:shortcutschange", () => { if (editor) editorModule.refreshShortcuts(editor); });
+  document.addEventListener("vslight:appearancechange", () => {
+    if (editor) editorModule.setSecretMask(editor);
+    splitView.refreshAppearance();
+  });
+
   function positionAt(state, { line, column }) {
     const row = state.doc.line(Math.max(1, Math.min(state.doc.lines, line)));
     return Math.min(row.from + Math.max(0, column - 1), row.to);
   }
 
-  async function reloadDisk(tab, file, previous, revision) {
+  async function reloadDisk(tab, file, previous, revision, discardRevision) {
     const clean = await editorModule.createState(tab.title, file.text, tab.update);
-    if (tabs.get(tab.name) !== tab || tab.diskRevision !== revision || tab.state.doc !== previous) return;
+    if (tabs.get(tab.name) !== tab || tab.diskRevision !== revision || tab.state.doc !== previous ||
+        (discardRevision === undefined ? hasEdits(tab) : (notebooks?.draftRevision(tab.name) || 0) !== discardRevision)) return false;
+    if (discardRevision !== undefined) notebooks?.discardDrafts(tab.name);
     const anchor = positionAt(clean, cursorOf(tab.state));
-    const scroll = activeFile === tab.name ? editor.scrollDOM.scrollTop : tab.scroll;
+    const scroll = activeFile === tab.name && editor ? editor.scrollDOM.scrollTop : tab.scroll;
     tab.state = clean.update({ selection: { anchor } }).state;
     tab.cleanDoc = clean.doc;
     tab.version = file.version;
@@ -84,37 +156,39 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     tab.conflict = undefined;
     tab.scroll = scroll;
     splitView.reload(tab);
-    if (activeFile === tab.name) selectFile(tab.name, false);
+    if (activeFile === tab.name) showFile(tab.name, false);
     else if (tabs.get(activeFile)?.markdown === tab.name) renderMarkdown(activeFile, tabs.get(activeFile));
     else renderFileTabs();
+    return true;
   }
 
   async function checkDisk(tab) {
     if (!tab || tab.saving) return;
     const revision = tab.diskRevision = (tab.diskRevision || 0) + 1;
-    const file = await api("file" + query({ name: tab.name })).catch(() => null);
+    const file = await api("file" + query({ name: tab.name, disk: 1 }));
     if (tabs.get(tab.name) !== tab || tab.diskRevision !== revision || tab.saving) return;
     if (file?.version === tab.version) {
       if (tab.conflict) { tab.conflict = undefined; renderConflict(); }
       return;
     }
-    if (!file || tab.dirty) {
+    if (!file || hasEdits(tab)) {
       tab.conflict = { file };
       renderConflict();
       return;
     }
     await reloadDisk(tab, file, tab.state.doc, revision);
-    if (tab.dirty && tab.version !== file.version && tab.diskRevision === revision) diskChanged([tab.name]);
+    if (hasEdits(tab) && tab.version !== file.version && tab.diskRevision === revision) diskChanged([tab.name]);
   }
 
   function renderConflict() {
     const tab = tabs.get(activeFile);
     const conflict = tab?.conflict;
     $("disk-conflict").hidden = !conflict;
-    $("save").disabled = !tab?.dirty || Boolean(conflict);
+    $("save").disabled = !(tab?.dirty || tab?.draft) || Boolean(conflict);
     $("disk-conflict-text").textContent = conflict?.file
       ? t("Le fichier a changé sur disque.") : t("Le fichier est indisponible sur disque.");
-    $("disk-compare").hidden = $("disk-reload").hidden = !conflict?.file;
+    $("disk-keep").hidden = $("disk-compare").hidden = $("disk-reload").hidden = !conflict?.file;
+    $("disk-save-as").hidden = !conflict || Boolean(conflict.file);
   }
 
   $("disk-compare").onclick = () => {
@@ -124,15 +198,30 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
   };
   $("disk-reload").onclick = async () => {
     const tab = tabs.get(activeFile);
-    if (!tab?.conflict?.file || (tab.dirty && !await confirmAction("Recharger le fichier et abandonner les modifications de cet onglet ?"))) return;
-    const revision = tab.diskRevision = (tab.diskRevision || 0) + 1;
+    if (!tab?.conflict?.file || tab.saving) return;
     const previous = tab.state.doc;
+    const draftRevision = notebooks?.draftRevision(tab.name) || 0;
+    if (hasEdits(tab) && !await confirmAction(t("Recharger le fichier et abandonner les modifications de cet onglet ?"))) return;
+    const revision = tab.diskRevision = (tab.diskRevision || 0) + 1;
     try {
       const file = await api("file" + query({ name: tab.name }));
-      await reloadDisk(tab, file, previous, revision);
+      if (!await reloadDisk(tab, file, previous, revision, draftRevision)) {
+        status(t("Le fichier ou le brouillon a changé. Réessaie de recharger."));
+      }
     } catch (error) { report(error); }
   };
-  window.addEventListener("focus", () => diskChanged(tabs.keys()));
+  $("disk-keep").onclick = () => {
+    const tab = tabs.get(activeFile);
+    if (tab?.conflict?.file) save(tab, tab.conflict).catch(report);
+  };
+  $("disk-save-as").onclick = () => {
+    const tab = tabs.get(activeFile);
+    if (tab?.conflict && !tab.conflict.file) createEntry("file", tab).catch(report);
+  };
+  window.addEventListener("focus", () => {
+    const tab = tabs.get(activeFile);
+    if (tab) diskChanged([tab.name]);
+  });
   document.addEventListener("vslight:languagechange", renderConflict);
   async function tree(name = "") {
     const entries = await api("files" + query({ name }));
@@ -145,14 +234,21 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
       const toggle = button("", async (event) => {
         try {
           if (!entry.directory) {
+            createIn = name;
             await (event.altKey ? splitView.open(full) : openFile(full));
             return;
           }
+          createIn = full;
           if (directories.delete(full)) {
             row.querySelector("ul")?.remove();
           } else {
             directories.add(full);
-            row.append(await tree(full));
+            toggle.disabled = true;
+            try {
+              row.append(await tree(full));
+            } finally {
+              toggle.disabled = false;
+            }
           }
         } catch (error) {
           directories.delete(full);
@@ -177,40 +273,137 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     $("files").replaceChildren(await tree());
   }
 
+  async function createEntry(kind, draft) {
+    const ticket = beginNavigation();
+    if (!workspace()) {
+      status(t("Ouvre un dossier de travail pour enregistrer le fichier.", "Open a workspace folder to save the file."), true);
+      return false;
+    }
+    const directory = draft && !draft.draft ? draft.name.split("/").slice(0, -1).join("/") : createIn;
+    const result = await create(kind, directory, draft);
+    if (!result) return false;
+    const { name, version } = result;
+    const parts = name.split("/");
+    parts.pop();
+    for (let index = 1; index <= parts.length; index++) directories.add(parts.slice(0, index).join("/"));
+    createIn = kind === "directory" ? name : parts.join("/");
+    if (kind === "directory") directories.add(name);
+    if (kind !== "directory") {
+      const saved = await loadFile(name);
+      if (draft && tabs.get(draft.name) === draft && (saved.version !== version || hasEdits(saved))) {
+        renderFileTabs();
+        diskChanged([name]);
+        status(t("Le nouveau fichier a changé. Le brouillon d’origine est conservé."), true);
+        await refreshFiles();
+        return false;
+      }
+      if (draft && tabs.get(draft.name) === draft) {
+        const text = draft.state.sliceDoc().replace(/\r\n|\n/g, saved.state.lineBreak);
+        if (text !== saved.state.sliceDoc()) {
+          const changes = { from: 0, to: saved.state.doc.length, insert: saved.state.toText(text) };
+          saved.update(saved.state.update({ changes }));
+        }
+        const anchor = positionAt(saved.state, cursorOf(draft.state));
+        saved.state = saved.state.update({ selection: { anchor } }).state;
+        if (!draft.draft) {
+          saved.rawNotebook = draft.rawNotebook;
+          notebooks?.moveDrafts(draft, saved);
+          if (isNotebook(draft.name)) notebooks?.close(draft.name);
+          lsp.close(draft.name);
+        }
+        tabs.delete(draft.name);
+        tabs.delete("markdown:" + draft.name);
+        watchFiles();
+      }
+      if (ticket === navigation) selectFile(name);
+      else if (draft && (draft.name === activeFile || "markdown:" + draft.name === activeFile) && !tabs.has(activeFile)) {
+        showFile(name, false);
+      } else renderFileTabs();
+    }
+    await refreshFiles();
+    refreshGit().catch(report);
+    return true;
+  }
+  $("new-file").onclick = () => createEntry("file").catch(report);
+  $("new-folder").onclick = () => createEntry("directory").catch(report);
+  $("file-tabs").ondblclick = (event) => {
+    if (event.target === event.currentTarget) newDraft().catch(report);
+  };
+
   function renderFileTabs() {
-    $("file-tabs").replaceChildren(...Array.from(tabs, ([id, tab]) => {
-      const node = tabNode((tab.dirty ? "● " : "") + tab.title, activeFile === id,
-        () => selectFile(id), () => closeFile(id), tab.name);
-      if (tab.state) node.oncontextmenu = (event) => splitView.context(event, tab.name);
+    $("file-tabs").replaceChildren(...tabOrder().map(([id, tab]) => {
+      const node = tabNode((tab.dirty ? "● " : "") + (tab.pinned ? "◆ " : "") + tab.title, activeFile === id,
+        () => selectFile(id), () => closeFiles([id]), tab.name);
+      node.oncontextmenu = (event) => {
+        event.preventDefault();
+        const order = tabOrder().map(([key]) => key);
+        const unpinned = (keys) => keys.filter((key) => !tabs.get(key)?.pinned);
+        const other = unpinned(order.filter((key) => key !== id));
+        const right = unpinned(order.slice(order.indexOf(id) + 1));
+        const action = (keys) => () => closeFiles(keys);
+        const actions = [
+          [t(tab.pinned ? "Désépingler l’onglet" : "Épingler l’onglet"), () => {
+            tab.pinned = !tab.pinned; renderFileTabs(); layoutChanged();
+          }],
+          [t("Ouvrir à droite"), () => splitView.open(tab.name), Boolean(tab.state && !tab.draft)],
+          [t("Historique local"), () => showHistory(tab.name), Boolean(tab.state && !tab.draft)],
+          [t("Fermer les autres onglets"), action(other), Boolean(other.length)],
+          [t("Fermer les onglets à droite"), action(right), Boolean(right.length)],
+          [t("Réouvrir le dernier onglet fermé"), reopenClosed, Boolean(closedTabs.length)],
+        ];
+        tabMenu.open(node.firstElementChild, t("Actions de l’onglet"), actions, event);
+      };
+      node.onkeydown = (event) => {
+        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) node.oncontextmenu(event);
+      };
       return node;
     }));
     for (const row of $("files").querySelectorAll(".tree-row")) {
       row.classList.toggle("active", row.dataset.path === activeFile);
     }
-    $("save").disabled = !tabs.get(activeFile)?.dirty || Boolean(tabs.get(activeFile)?.conflict);
+    const tab = tabs.get(activeFile);
+    $("save").disabled = !(tab?.dirty || tab?.draft) || Boolean(tab?.conflict);
     splitView.sync();
+  }
+
+  async function makeTab(name, title, text, version, draft = false) {
+    editorModule ??= await import("./editor.js");
+    const tab = { name, title, version, draft, dirty: false };
+    tab.update = (update) => {
+      tab.state = update.state;
+      if (update.selectionSet) layoutChanged();
+      if (update.docChanged) {
+        if (!tab.draft) {
+          lsp.changed(tab.name);
+          splitView.update(tab, update);
+        }
+        const dirty = !update.state.doc.eq(tab.cleanDoc);
+        if (tab.dirty !== dirty) {
+          tab.dirty = dirty;
+          renderFileTabs();
+        }
+      }
+      if (editor && update.view === editor && update.transactions.length) renderEditorStatus();
+    };
+    tab.state = await editorModule.createState(tab.title, text, tab.update);
+    tab.cleanDoc = tab.state.doc;
+    return tab;
+  }
+
+  async function newDraft() {
+    const ticket = beginNavigation();
+    const number = ++draftNumber;
+    const name = "draft:" + number;
+    const tab = await makeTab(name, t("Sans titre", "Untitled") + " " + number, "", undefined, true);
+    tabs.set(name, tab);
+    if (ticket === navigation) selectFile(name);
+    else renderFileTabs();
   }
 
   async function loadFile(name) {
     if (!tabs.has(name)) {
-      const [file, module] = await Promise.all([api("file" + query({ name })), import("./editor.js")]);
-      editorModule = module;
-      const tab = { name, title: basename(name), version: file.version };
-      tab.update = (update) => {
-        tab.state = update.state;
-        if (update.selectionSet) layoutChanged();
-        if (update.docChanged) {
-          lsp.changed(tab.name);
-          splitView.update(tab, update);
-          const dirty = !update.state.doc.eq(tab.cleanDoc);
-          if (tab.dirty !== dirty) {
-            tab.dirty = dirty;
-            renderFileTabs();
-          }
-        }
-      };
-      tab.state = await module.createState(tab.title, file.text, tab.update);
-      tab.cleanDoc = tab.state.doc;
+      const file = await api("file" + query({ name }));
+      const tab = await makeTab(name, basename(name), file.text, file.version);
       if (!tabs.has(name)) {
         tabs.set(name, tab);
         watchFiles();
@@ -219,80 +412,120 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     return tabs.get(name);
   }
 
-  async function openFile(name) {
-    await loadFile(name);
+  async function openFile(name, ticket = beginNavigation()) {
+    if (imageFile(name)) {
+      if (!tabs.has(name)) tabs.set(name, { name, title: basename(name), image: true });
+    } else await loadFile(name);
+    if (ticket !== navigation) {
+      renderFileTabs();
+      return false;
+    }
     selectFile(name);
+    return true;
   }
 
-  async function openReference({ name, absolute, line, column }) {
+  async function openReference({ name, from, line, column }, ticket = beginNavigation()) {
     try {
-      const file = absolute ? await api("resolve-file", { name }) : name;
-      await openFile(file);
-      if (line && editor) editorModule.reveal(editor, line, column);
+      const target = await api("file/open-reference", { name, from, line, column });
+      if (target && ticket === navigation) await revealReference({ ...target, line, column }, ticket);
     } catch (error) {
-      report(error);
+      if (ticket === navigation) report(error);
     }
   }
 
+  async function revealReference({ name, line, column }, ticket = beginNavigation()) {
+    const selected = await openFile(name, ticket);
+    if (selected && name === activeFile && line && editor) editorModule.reveal(editor, line, column);
+  }
+
   async function openDiff(name, layer, untracked) {
+    const ticket = beginNavigation();
     const id = `diff:${layer}:${name}`;
     const diff = await api("diff" + query({ name, layer, ...(untracked ? { untracked: 1 } : {}) }));
     const notebookDiff = isNotebook(name) ? await api("notebook/diff", { name, layer }).catch(() => null) : null;
+    if (ticket !== navigation) return;
     tabs.set(id, { name, layer, untracked, notebookDiff, title: `${basename(name)} · ${layer === "index" ? "index" : "diff"}`, diff });
     selectFile(id);
   }
 
   function renderDiff(diff) {
     const tab = tabs.get(activeFile);
-    const lines = (diff || "Aucun changement à afficher.").split("\n", 6001);
     const fragment = document.createDocumentFragment();
-    let oldLine;
-    let newLine;
-    let hunkIndex = 0;
-    for (const line of lines.slice(0, 6000)) {
-      if (line.startsWith("diff --git ")) {
-        oldLine = newLine = undefined;
-        const destination = line.lastIndexOf(" b/");
-        fragment.append(element("span", destination === -1 ? line.slice(11) : line.slice(destination + 3), "diff-file"));
-        continue;
+    const revisions = tab?.revisions || [{ diff: diff || "Aucun changement à afficher." }];
+    let remaining = 6000;
+    for (const [revisionIndex, revision] of revisions.entries()) {
+      if (remaining <= 0) break;
+      const lines = revision.diff.split("\n", remaining + 1);
+      if (tab?.revisions) {
+        fragment.append(element("span", t("Tour", "Turn") + " " + (revision.number ?? revisionIndex + 1), "diff-file diff-turn"));
       }
-      const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
-      if (hunk) {
-        oldLine = Number(hunk[1]);
-        newLine = Number(hunk[2]);
-        const row = element("span", line, "hunk diff-meta diff-hunk");
-        const index = hunkIndex++;
-        if (tab?.blockActions) row.append(...tab.blockActions(index, Math.max(1, newLine), Math.max(1, newLine + Number(hunk[3] ?? 1) - 1)));
-        if (tab?.layer && !tab.untracked) {
-          const apply = button(tab.layer === "index" ? t("Retirer ce bloc", "Unstage hunk") : t("Indexer ce bloc", "Stage hunk"), async () => {
-            apply.disabled = true;
-            try {
-              const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(diff));
-              const digest = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
-              await api("git/hunk", { name: tab.name, layer: tab.layer, index, digest });
-              tab.diff = await api("diff" + query({ name: tab.name, layer: tab.layer }));
-              if (tabs.get(activeFile) === tab) renderDiff(tab.diff);
-              await refreshGit();
-            } catch (error) { report(error); }
-            finally { apply.disabled = false; }
-          }, "outline");
-          row.append(apply);
+      let oldLine;
+      let newLine;
+      let hunkIndex = 0;
+      let path = tab?.name;
+      let pendingBlock;
+      function finishBlock() {
+        if (!pendingBlock) return;
+        const { row, index, patch } = pendingBlock;
+        const content = patch.join("\n").slice(0, 12_000);
+        const card = element("section", "", "diff-comment");
+        const key = JSON.stringify([activeFile, revision.id, tab?.gitReview ? null : index, path, content]);
+        row.append(comments.card(key, path, content, card));
+        fragment.append(card);
+        pendingBlock = undefined;
+      }
+      for (const line of lines.slice(0, remaining)) {
+        if (line.startsWith("diff --git ")) {
+          finishBlock();
+          oldLine = newLine = undefined;
+          const destination = line.lastIndexOf(" b/");
+          path = destination === -1 ? line.slice(11) : line.slice(destination + 3);
+          fragment.append(element("span", path, "diff-file"));
+          continue;
         }
+        const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+        if (hunk) {
+          finishBlock();
+          oldLine = Number(hunk[1]);
+          newLine = Number(hunk[2]);
+          const row = element("span", line, "hunk diff-meta diff-hunk");
+          const index = hunkIndex++;
+          if (tab?.revisions || tab?.blockActions || tab?.gitReview) pendingBlock = { row, index, patch: [line] };
+          if (tab?.blockActions) row.append(...tab.blockActions(index, Math.max(1, newLine), Math.max(1, newLine + Number(hunk[3] ?? 1) - 1)));
+          if (tab?.layer && !tab.untracked) {
+            const apply = button(tab.layer === "index" ? t("Retirer ce bloc", "Unstage hunk") : t("Indexer ce bloc", "Stage hunk"), async () => {
+              apply.disabled = true;
+              try {
+                const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(diff));
+                const digest = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+                await api("git/hunk", { name: tab.name, layer: tab.layer, index, digest });
+                tab.diff = await api("diff" + query({ name: tab.name, layer: tab.layer }));
+                if (tabs.get(activeFile) === tab) renderDiff(tab.diff);
+                await refreshGit();
+              } catch (error) { report(error); }
+              finally { apply.disabled = false; }
+            }, "outline");
+            row.append(apply);
+          }
+          fragment.append(row);
+          continue;
+        }
+        if (oldLine === undefined || ![" ", "+", "-"].includes(line[0])) {
+          if (line) fragment.append(element("span", line, "diff-meta"));
+          continue;
+        }
+        const change = { "+": "added", "-": "removed" }[line[0]] || "";
+        if (pendingBlock && pendingBlock.patch.length < 140) pendingBlock.patch.push(line.slice(0, 1600));
+        const row = element("span", "", "diff-line " + change);
+        if (change !== "added") row.dataset.old = oldLine++;
+        if (change !== "removed") row.dataset.new = newLine++;
+        row.append(element("code", line || " "));
         fragment.append(row);
-        continue;
       }
-      if (oldLine === undefined || ![" ", "+", "-"].includes(line[0])) {
-        if (line) fragment.append(element("span", line, "diff-meta"));
-        continue;
-      }
-      const change = { "+": "added", "-": "removed" }[line[0]] || "";
-      const row = element("span", "", "diff-line " + change);
-      if (change !== "added") row.dataset.old = oldLine++;
-      if (change !== "removed") row.dataset.new = newLine++;
-      row.append(element("code", line || " "));
-      fragment.append(row);
+      finishBlock();
+      remaining -= lines.length;
     }
-    if (lines.length > 6000) fragment.append(element("span", "Aperçu limité à 6 000 lignes.", "diff-meta"));
+    if (remaining < 0) fragment.append(element("span", "Aperçu limité à 6 000 lignes.", "diff-meta"));
     $("diff").replaceChildren(fragment);
   }
 
@@ -313,14 +546,28 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
       const text = tabs.get(tab.markdown)?.state?.doc.toString() || "";
       const { markdown } = await import("./markdown.js");
       if (activeFile !== id || tabs.get(id) !== tab) return;
-      const review = /^revue-\d{4}-\d{2}-\d{2}(?:-\d+)?\.md$/.test(tab.name);
-      preview.replaceChildren(markdown(text, review ? workspace().root : undefined, review ? openReference : undefined));
+      preview.replaceChildren(markdown(text, workspace()?.root, (reference) => openReference({ ...reference, from: tab.name })));
     } catch (error) {
       if (activeFile === id) preview.textContent = error.message;
     }
   }
 
+  async function renderImage(tab) {
+    const host = $("image-preview");
+    const data = tab.data || (await api("image/preview", { name: tab.name })).data;
+    if (tabs.get(activeFile) !== tab) return;
+    const image = element("img");
+    image.alt = tab.title;
+    image.src = data;
+    host.replaceChildren(image);
+  }
+
   function selectFile(id, focus = true) {
+    beginNavigation();
+    showFile(id, focus);
+  }
+
+  function showFile(id, focus = true) {
     const old = tabs.get(activeFile);
     if (editor && old && id !== activeFile) old.scroll = editor.scrollDOM.scrollTop;
     activeFile = id;
@@ -335,9 +582,16 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     }
     $("editor-empty").hidden = Boolean(tab);
     $("line-wrap").hidden = !tab;
-    $("code").hidden = $("encoding").hidden = !code;
+    $("code").hidden = !code;
     $("save").hidden = !tab?.state;
-    $("diff").hidden = !tab || code || notebookView || Boolean(tab.markdown);
+    $("git-blame").hidden = true;
+    const explain = $("turn-explain");
+    explain.hidden = !tab?.explain || !workspace()?.trusted;
+    explain.onclick = tab?.explain ? () => tab.explain().catch(report) : null;
+    $("image-preview").hidden = !tab?.image;
+    $("image-preview").replaceChildren();
+    $("diff").hidden = !tab || code || notebookView || Boolean(tab.markdown || tab.image);
+    if (!tab?.gitReview) gitReview.render(null);
     $("notebook-toggle").hidden = !notebook;
     $("notebook-toggle").ariaLabel = $("notebook-toggle").title = notebookView
       ? (tab.notebookDiff ? t("Afficher le diff JSON", "Show JSON diff") : t("Afficher le JSON du notebook", "Show notebook JSON"))
@@ -347,19 +601,23 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     $("markdown-open").hidden = !code || !isMarkdown(tab.name);
     $("breadcrumb").hidden = !tab;
     if (tab) {
-      $("breadcrumb").textContent = tab.name;
-      if (notebookView) {
+      $("breadcrumb").textContent = tab.draft ? tab.title : tab.name;
+      if (tab.image) {
+        renderImage(tab).catch((error) => {
+          if (tabs.get(activeFile) === tab) $("image-preview").textContent = error.message;
+        });
+      } else if (notebookView) {
         import("./notebook.js").then(({ notebookPanel }) => {
           if (tabs.get(activeFile) !== tab || tab.rawNotebook) return;
           notebooks ??= notebookPanel({ api, trusted: () => workspace()?.trusted, root: () => workspace()?.root,
-            commit: commitNotebook });
+            commit: commitNotebook, openReference });
           notebooks.view(tab);
         }).catch(report);
       } else if (code) {
         editor = editorModule.mount(tab.state, $("code"), {
           searchProject,
-          annotate: (state, offset) => reviewPanel.annotate(tab.name, state, offset),
-          codeAction: (kind, context) => {
+          annotate: tab.draft ? undefined : (state, offset) => reviewPanel.annotate(tab.name, state, offset),
+          codeAction: tab.draft ? undefined : (kind, context) => {
             if (workspace()?.trusted) quickAction(kind, context, id, tab.name);
             else status("Les actions IA nécessitent un dossier de confiance.", true);
           },
@@ -368,19 +626,27 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
           lsp: languageFor(tab.name) ? (action, offset, view) => lsp.query(tab.name, action, offset, view) : undefined,
           wrap,
         });
-        lsp.attach(tab.name, editor, editorModule);
-        editorModule.markReview(editor, reviewPanel.forFile(tab.name));
+        if (!tab.draft) {
+          lsp.attach(tab.name, editor, editorModule);
+          editorModule.markReview(editor, reviewPanel.forFile(tab.name));
+        }
         gitMarks();
         if (tab.scroll) editor.scrollDOM.scrollTop = tab.scroll;
         if (focus) editor.focus();
       } else {
-        if (tab.markdown) renderMarkdown(id, tab);
+        if (tab.gitReview) gitReview.render(tab, (patch) => {
+          if (tabs.get(activeFile) !== tab) return;
+          $("diff").hidden = patch === null;
+          if (patch !== null) renderDiff(patch);
+        });
+        else if (tab.markdown) renderMarkdown(id, tab);
         else renderDiff(tab.diff);
       }
     }
     $("editor-body").scrollTop = 0;
     renderFileTabs();
     renderConflict();
+    renderEditorStatus();
     layoutChanged();
     reviewPanel.render();
   }
@@ -393,20 +659,44 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     }
   };
 
-  async function closeFile(id) {
-    if ((tabs.get(id)?.dirty || notebooks?.hasDraft(id)) &&
-        !(await confirmAction("Fermer ce fichier avec des modifications non enregistrées ?"))) return;
-    if (tabs.get(id)?.state) {
-      if (isNotebook(id)) notebooks?.close(id);
-      lsp.close(id);
+  async function closeFiles(ids) {
+    const candidates = ids.map((id) => [id, tabs.get(id)]);
+    if (candidates.some(([, tab]) => hasEdits(tab)) &&
+        !await confirmAction(t("Fermer les onglets sélectionnés et abandonner les modifications non enregistrées ?"))) return;
+    let watch = false;
+    for (const [id, tab] of candidates) {
+      if (!tab || tabs.get(id) !== tab) continue;
+      if (tab.state && !tab.draft) {
+        closedTabs.push({ name: id, pinned: tab.pinned, ...cursorOf(tab.state) });
+        if (closedTabs.length > 20) closedTabs.shift();
+        if (isNotebook(id)) notebooks?.close(id);
+        lsp.close(id);
+        watch = true;
+      }
       tabs.delete(id);
-      watchFiles();
+      tabs.delete("markdown:" + id);
     }
-    else tabs.delete(id);
-    tabs.delete("markdown:" + id);
-    if (activeFile === id || activeFile === "markdown:" + id) selectFile(Array.from(tabs.keys()).at(-1));
+    if (watch) watchFiles();
+    if (!tabs.has(activeFile)) selectFile(tabOrder().at(-1)?.[0]);
     else renderFileTabs();
     layoutChanged();
+  }
+
+  async function reopenClosed() {
+    const entry = closedTabs.pop();
+    if (!entry) return;
+    const ticket = beginNavigation();
+    try {
+      const tab = await loadFile(entry.name);
+      if (ticket === navigation) {
+        tab.pinned = entry.pinned;
+        tab.state = tab.state.update({ selection: { anchor: positionAt(tab.state, entry) } }).state;
+        selectFile(entry.name);
+      } else renderFileTabs();
+    } catch (error) {
+      closedTabs.push(entry);
+      report(error);
+    }
   }
 
   async function commitNotebook(tab, text, persist = false) {
@@ -420,21 +710,26 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     if (persist) return save(tab);
   }
 
-  async function save(tab = tabs.get(activeFile)) {
-    if (!tab || tab.conflict) return false;
+  async function save(tab = tabs.get(activeFile), overwrite) {
+    if (!tab) return false;
+    if (tab.draft) return createEntry("file", tab).catch((error) => { report(error); return false; });
     while (tab.saving) await tab.saving;
-    if (!tab.dirty) return true;
-    if (tab.conflict) return false;
+    if (tabs.get(tab.name) !== tab || tab.conflict !== overwrite) return false;
+    if (!tab.dirty && !overwrite) return true;
+    const version = overwrite?.file?.version || tab.version;
+    tab.diskRevision = (tab.diskRevision || 0) + 1;
     const document = tab.state.doc;
     const text = tab.state.sliceDoc();
     tab.saving = (async () => {
       try {
-      const result = await api("save", { name: tab.name, text, version: tab.version });
-      tab.version = result.version;
-      tab.cleanDoc = document;
-      tab.dirty = !tab.state.doc.eq(document);
-      renderFileTabs();
-      status(`${tab.name} enregistré`);
+        const result = await api("save", { name: tab.name, text, version });
+        tab.version = result.version;
+        tab.conflict = undefined;
+        tab.cleanDoc = document;
+        tab.dirty = !tab.state.doc.eq(document);
+        renderFileTabs();
+        renderConflict();
+        status(`${tab.name} enregistré`);
         refreshGit().catch(report);
         return true;
       } catch (error) {
@@ -450,28 +745,29 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
 
   const reviewPanel = reviewNotes({
     root: () => workspace()?.root,
-    canAnnotate: () => Boolean(editor),
+    canAnnotate: () => Boolean(editor && !tabs.get(activeFile)?.draft),
     sendReview,
     mark() {
       if (editor) editorModule.markReview(editor, reviewPanel.forFile(tabs.get(activeFile).name));
       splitView.mark();
     },
     async reveal(note) {
-      await openFile(note.name);
+      if (!await openFile(note.name) || activeFile !== note.name) return;
       if (!editor && isNotebook(note.name)) { tabs.get(note.name).rawNotebook = true; selectFile(note.name); }
       if (editor) editorModule.reveal(editor, reviewLine(editor.state.doc, note), 1);
     },
     async saveReport(date, text) {
+      const ticket = beginNavigation();
       const { name } = await api("review/export", { date, text });
       status(name + " créé");
-      await openFile(name);
+      await openFile(name, ticket);
       await refreshFiles();
       await refreshGit();
     },
     report,
   });
   $("review-add").onclick = () => {
-    if (editor) reviewPanel.annotate(tabs.get(activeFile).name, editor.state);
+    if (editor && !tabs.get(activeFile)?.draft) reviewPanel.annotate(tabs.get(activeFile).name, editor.state);
   };
   const splitView = fileSplit({
     async load(name) {
@@ -483,42 +779,93 @@ export function workspaceFiles({ api, workspace, quickAction, searchProject, sem
     tabs, current: () => activeFile, annotate: reviewPanel.annotate, notes: reviewPanel.forFile, report,
     wrapped: () => wrap,
   });
-  return { tabs, get activeFile() { return activeFile; }, renderFileTabs, refreshFiles, openFile, openReference, openDiff, renderDiff, openMarkdownPreview, isMarkdown, selectFile, save, reviewPanel, diskChanged, gitMarks,
+  return { tabs, get activeFile() { return activeFile; }, renderFileTabs, refreshFiles, openFile, openReference, revealReference, openDiff, renderDiff, openMarkdownPreview, isMarkdown, selectFile, save, reviewPanel, diskChanged, gitMarks,
+    beginNavigation, reopenClosed,
+    previewClipboardImage(data) {
+      const id = "clipboard:image";
+      tabs.set(id, { name: id, title: t("Image du presse-papiers"), image: true, data });
+      selectFile(id);
+    },
+    navigationIsCurrent(ticket) { return ticket === navigation; },
+    openLocalDiff(id, title, diff, ticket) {
+      if (ticket !== navigation) return;
+      tabs.set(id, { name: title, title, diff });
+      selectFile(id, false);
+    },
+    openGitReview(source, ticket) {
+      if (ticket !== navigation) return;
+      const id = "git:review:" + source.context + ":" + source.digest;
+      if (!tabs.has(id)) {
+        const entries = reviewFiles(source.diff);
+        const { diff, ...metadata } = source;
+        tabs.set(id, { name: source.context, title: source.context.split(" · ", 1)[0].slice(0, 36),
+          gitReview: true, source: metadata, files: entries, selected: entries[0]?.index, mode: "guided", summaries: new Map(), error: {} });
+      }
+      selectFile(id);
+    },
+    openCodexDiff(thread, revisions) {
+      const id = "codex:diff:" + thread;
+      tabs.set(id, { name: "Diff Codex", title: "Diff Codex · " + revisions.length, revisions });
+      selectFile(id);
+    },
+    createEntry, newDraft,
     notebookEvent(event) { notebooks?.event(event); },
     notebookStateChanged() { notebooks?.stateChanged(); },
     notebookRunning() { return notebooks?.running() || false; },
     notebookHasDraft(name) { return notebooks?.hasDraft(name) || false; },
     snapshotLayout() {
-      const savedTabs = [...tabs.values()].filter((tab) => tab.state).map((tab) => ({
-        name: tab.name, ...cursorOf(tab.state), scroll: tab.name === activeFile && editor ? editor.scrollDOM.scrollTop : tab.scroll,
-      }));
-      return { tabs: savedTabs, active: tabs.get(activeFile)?.name, split: splitView.snapshotLayout() };
+      const savedTabs = tabOrder().map(([, tab]) => tab)
+        .filter((tab) => !tab.draft && (tab.state || (tab.image && !tab.data)))
+        .slice(0, 100)
+        .map((tab) => ({
+          name: tab.name, pinned: Boolean(tab.pinned),
+          ...(tab.state ? cursorOf(tab.state) : {}),
+          rawNotebook: tab.rawNotebook === true,
+          scroll: tab.name === activeFile && editor ? editor.scrollDOM.scrollTop : tab.scroll,
+        }));
+      return { tabs: savedTabs, active: savedTabs.some(({ name }) => name === activeFile) ? activeFile : tabs.get(activeFile)?.markdown,
+        split: splitView.snapshotLayout() };
     },
     async restoreLayout(layout) {
       if (!Array.isArray(layout?.tabs)) return;
+      const ticket = beginNavigation();
       for (const saved of layout.tabs.slice(0, 100)) {
-        if (typeof saved.name !== "string") continue;
+        if (typeof saved?.name !== "string" || !saved.name || tabs.has(saved.name)) continue;
         try {
+          if (imageFile(saved.name)) {
+            tabs.set(saved.name, { name: saved.name, title: basename(saved.name), image: true, pinned: saved.pinned === true });
+            continue;
+          }
           const tab = await loadFile(saved.name);
+          if (ticket !== navigation) {
+            renderFileTabs();
+            return;
+          }
+          tab.pinned = saved.pinned === true;
+          if (isNotebook(saved.name)) tab.rawNotebook = saved.rawNotebook === true;
           const line = Number.isSafeInteger(saved.line) ? saved.line : 1;
           const column = Number.isSafeInteger(saved.column) ? saved.column : 1;
           tab.state = tab.state.update({ selection: { anchor: positionAt(tab.state, { line, column }) } }).state;
           if (saved.scroll > 0) tab.scroll = saved.scroll;
         } catch { /* The file can have moved since the last window. */ }
       }
-      selectFile(tabs.has(layout.active) ? layout.active : [...tabs.keys()].at(-1), false);
+      if (ticket !== navigation) return;
+      showFile(tabs.has(layout.active) ? layout.active : [...tabs.keys()].at(-1), false);
       await splitView.restoreLayout(layout.split);
     },
-    openReview(turn, name, diff, blockActions) {
+    openReview(turn, name, diff, blockActions, ticket, explain) {
       const id = "turn:" + turn + ":" + name;
-      tabs.set(id, { name, title: basename(name) + " · Revue", diff, blockActions });
-      selectFile(id, false);
+      if (ticket === undefined ? !tabs.has(id) : ticket !== navigation) return;
+      tabs.set(id, { name, title: basename(name) + " · Revue", diff, blockActions, explain });
+      if (ticket !== undefined) selectFile(id, false);
+      else if (activeFile === id) showFile(id, false);
     },
     reveal(line, column) { if (editor) editorModule.reveal(editor, line, column); },
     apply(id, context, replacement) {
       const tab = tabs.get(id);
       if (!tab?.state?.doc.eq(context.doc)) return false;
-      if (activeFile !== id) selectFile(id);
+      if (isNotebook(tab.name)) tab.rawNotebook = true;
+      if (activeFile !== id || !editor) selectFile(id);
       const insert = editor.state.toText(replacement.replaceAll("\n", editor.state.lineBreak));
       editor.dispatch({ changes: { from: context.from, to: context.to, insert }, selection: { anchor: context.from + insert.length }, scrollIntoView: true, userEvent: "input" });
       editor.focus();

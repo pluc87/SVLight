@@ -72,36 +72,152 @@ fn branches(root: &Path) -> Result<Vec<String>> {
     .collect())
 }
 
-fn command(jobs: &CommandJobs, root: &Path, args: &[&str]) -> Result<String> {
-    let mut command = git_command(root)?;
-    command.current_dir(root).stdin(Stdio::null()).args(args);
-    let output = jobs.output(&mut command).map_err(detail)?;
+pub(crate) fn command(jobs: &CommandJobs, root: &Path, args: &[&str]) -> Result<String> {
+    let output = command_output(jobs, root, args)?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn push_current(root: &Path, jobs: &CommandJobs) -> Result<String> {
-    let branch = git(root, &["symbolic-ref", "--short", "HEAD"])?;
+fn command_output(jobs: &CommandJobs, root: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let mut command = git_command(root)?;
+    command.current_dir(root).stdin(Stdio::null()).args(args);
+    let timeout = if matches!(args.first(), Some(&("push" | "pull"))) {
+        300
+    } else {
+        45
+    };
+    jobs.output_with_timeout(
+        &mut command,
+        if args.first() == Some(&"blame") {
+            4 * 1024 * 1024
+        } else {
+            64 * 1024
+        },
+        std::time::Duration::from_secs(timeout),
+    )
+    .map_err(detail)
+}
+
+pub(crate) fn ancestor(jobs: &CommandJobs, root: &Path, old: &str, new: &str) -> Result<bool> {
+    let output = command_output(jobs, root, &["merge-base", "--is-ancestor", old, new])?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err("Impossible de comparer les commits Git.".into()),
+    }
+}
+
+pub(crate) fn clean(jobs: &CommandJobs, root: &Path) -> Result<()> {
+    if !command(
+        jobs,
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?
+    .is_empty()
+    {
+        return Err("L’arbre de travail et l’index doivent être propres.".into());
+    }
+    for reference in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+    ] {
+        if command_output(jobs, root, &["rev-parse", "--verify", "--quiet", reference])?
+            .status
+            .success()
+        {
+            return Err("Termine l’opération Git déjà en cours.".into());
+        }
+    }
+    Ok(())
+}
+
+struct PushTarget {
+    remote: String,
+    reference: String,
+    head: String,
+    previous: Option<String>,
+}
+
+fn push_target(root: &Path, jobs: &CommandJobs) -> Result<PushTarget> {
+    let branch = command(jobs, root, &["symbolic-ref", "--short", "HEAD"])?;
     let branch = branch.trim();
-    let upstream = git(
+    let reference = format!("refs/heads/{branch}");
+    let upstream = command(
+        jobs,
         root,
         &[
             "for-each-ref",
-            "--format=%(upstream:remotename)%09%(upstream:remoteref)",
-            &format!("refs/heads/{branch}"),
+            "--format=%(upstream:remotename)%09%(upstream:remoteref)%09%(upstream)",
+            &reference,
         ],
     )?;
-    let upstream = upstream.trim();
-    if let Some((remote, reference)) = upstream.split_once('\t')
-        && !remote.starts_with('-')
-        && reference.starts_with("refs/heads/")
-    {
+    let mut fields = upstream.trim_end_matches(['\r', '\n']).split('\t');
+    let (remote, reference, tracking) = match (fields.next(), fields.next(), fields.next()) {
+        (Some(remote), Some(target), Some(tracking))
+            if !remote.is_empty()
+                && !remote.starts_with('-')
+                && target.starts_with("refs/heads/") =>
+        {
+            (remote.to_owned(), target.to_owned(), tracking.to_owned())
+        }
+        _ => (
+            "origin".into(),
+            reference,
+            format!("refs/remotes/origin/{branch}"),
+        ),
+    };
+    let head = command(jobs, root, &["rev-parse", "--verify", "HEAD"])?;
+    let previous = command_output(jobs, root, &["rev-parse", "--verify", "--quiet", &tracking])?;
+    let previous = previous
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&previous.stdout).trim().to_owned());
+    Ok(PushTarget {
+        remote,
+        reference,
+        head: head.trim().into(),
+        previous,
+    })
+}
+
+fn push_current(root: &Path, body: &Value, jobs: &CommandJobs) -> Result<String> {
+    let target = push_target(root, jobs)?;
+    let forced = body["force"] == true;
+    if forced {
+        let previous = target
+            .previous
+            .as_deref()
+            .ok_or("Aucune version distante suivie pour cette branche.")?;
+        if body["confirmed"] != true
+            || body["previous"] != previous
+            || body["head"] != target.head
+            || body["remote"] != target.remote
+            || body["reference"] != target.reference
+        {
+            return Err(
+                "La destination ou les commits ont changé. Vérifie le push à nouveau.".into(),
+            );
+        }
+        let lease = format!("--force-with-lease={}:{previous}", target.reference);
         return command(
             jobs,
             root,
-            &["push", "--", remote, &format!("HEAD:{reference}")],
+            &[
+                "push",
+                &lease,
+                "--",
+                &target.remote,
+                &format!("{}:{}", target.head, target.reference),
+            ],
         );
     }
     command(
@@ -111,10 +227,44 @@ fn push_current(root: &Path, jobs: &CommandJobs) -> Result<String> {
             "push",
             "--set-upstream",
             "--",
-            "origin",
-            &format!("HEAD:refs/heads/{branch}"),
+            &target.remote,
+            &format!("HEAD:{}", target.reference),
         ],
     )
+}
+
+fn blame_lines(output: &str) -> Vec<Value> {
+    let mut id = "";
+    let mut line_number = None;
+    let mut author = "";
+    let mut summary = "";
+    let mut result = Vec::new();
+    for entry in output.lines() {
+        if entry.starts_with('\t') {
+            if let Some(line) = line_number.take() {
+                result.push(json!({"line":line,"id":id,"author":author,"summary":summary}));
+                if result.len() >= 2000 {
+                    break;
+                }
+            }
+        } else if let Some(value) = entry.strip_prefix("author ") {
+            author = value;
+        } else if let Some(value) = entry.strip_prefix("summary ") {
+            summary = value;
+        } else {
+            let mut fields = entry.split_whitespace();
+            if let Some(hash) = fields.next()
+                && matches!(hash.len(), 40 | 64)
+                && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                id = hash;
+                line_number = fields.nth(1).and_then(|value| value.parse::<u32>().ok());
+                author = "";
+                summary = "";
+            }
+        }
+    }
+    result
 }
 
 pub fn request(
@@ -128,6 +278,72 @@ pub fn request(
     }
     let root = &workspace.root;
     match route {
+        "git/commits" => crate::git_review::history(root, jobs),
+        "git/blame" => {
+            let name = git_name(body)?;
+            workspace.local_path(name)?;
+            let output = command(jobs, root, &["blame", "--line-porcelain", "--", name])?;
+            Ok(json!(blame_lines(&output)))
+        }
+        "git/cherry-pick" | "git/revert" => {
+            let id = required(body, "id")?;
+            if !matches!(id.len(), 40 | 64) || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("Identifiant de commit complet requis.".into());
+            }
+            let operation = if route == "git/revert" {
+                "revert"
+            } else {
+                "cherry-pick"
+            };
+            command(jobs, root, &[operation, "--no-edit", id]).map(Value::String)
+        }
+        "git/stash/list" => {
+            let output = command(
+                jobs,
+                root,
+                &["stash", "list", "-30", "--format=%gd%x1f%H%x1f%gs"],
+            )?;
+            Ok(json!(
+                output
+                    .lines()
+                    .filter_map(|line| {
+                        let mut parts = line.splitn(3, '\u{1f}');
+                        Some(json!({"name":parts.next()?,"id":parts.next()?,"title":parts.next()?}))
+                    })
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "git/stash/push" => {
+            let text = body["text"].as_str().unwrap_or_default();
+            if text.len() > 400 || text.chars().any(char::is_control) {
+                return Err("Message du stash invalide.".into());
+            }
+            let mut args = vec!["stash", "push"];
+            if body["untracked"] == true {
+                args.push("--include-untracked");
+            }
+            if !text.trim().is_empty() {
+                args.extend(["--message", text]);
+            }
+            command(jobs, root, &args).map(Value::String)
+        }
+        "git/stash/pop" => {
+            let name = required(body, "name")?;
+            if name
+                .strip_prefix("stash@{")
+                .and_then(|n| n.strip_suffix('}'))
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_none()
+            {
+                return Err("Entrée de stash invalide.".into());
+            }
+            let id = command(jobs, root, &["rev-parse", "--verify", name])?;
+            if id.trim() != required(body, "id")? {
+                return Err("La liste des stashes a changé.".into());
+            }
+            command(jobs, root, &["stash", "pop", name]).map(Value::String)
+        }
+        "git/review" => crate::git_review::review(root, jobs, body),
         "git/branches" => Ok(json!(branches(root)?)),
         "git/switch" => {
             let branch = required(body, "branch")?;
@@ -137,7 +353,25 @@ pub fn request(
             command(jobs, root, &["switch", "--no-guess", "--", branch]).map(Value::String)
         }
         "git/pull" => command(jobs, root, &["pull", "--ff-only"]).map(Value::String),
-        "git/push" => push_current(root, jobs).map(Value::String),
+        "git/merge/finish" => {
+            command(jobs, root, &["rev-parse", "--verify", "MERGE_HEAD"])?;
+            if !command(jobs, root, &["ls-files", "--unmerged", "-z"])?.is_empty() {
+                return Err(
+                    "Résous et indexe tous les conflits avant de terminer la fusion.".into(),
+                );
+            }
+            command(jobs, root, &["commit", "--no-edit"]).map(Value::String)
+        }
+        "git/push/info" => {
+            let target = push_target(root, jobs)?;
+            let rewritten = match &target.previous {
+                Some(previous) => !ancestor(jobs, root, previous, &target.head)?,
+                None => false,
+            };
+            Ok(json!({"rewritten": rewritten, "previous": target.previous,
+                "head": target.head, "remote": target.remote, "reference": target.reference}))
+        }
+        "git/push" => push_current(root, body, jobs).map(Value::String),
         "git/staged" => {
             let diff = git(
                 root,
@@ -201,6 +435,102 @@ pub fn request(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn force_push_requires_confirmation_and_an_explicit_lease() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        let remote = fixture.path().join("remote.git");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&remote).unwrap();
+        git(&remote, &["init", "--bare", "-b", "main"]).unwrap();
+        git(&root, &["init", "-b", "main"]).unwrap();
+        git(&root, &["config", "user.name", "Fixture"]).unwrap();
+        git(&root, &["config", "user.email", "fixture@example.invalid"]).unwrap();
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        )
+        .unwrap();
+        git(&root, &["commit", "--allow-empty", "-m", "Before"]).unwrap();
+        let jobs = CommandJobs::default();
+        let project = Workspace::open(&root, fixture.path()).unwrap();
+        request(&project, "git/push", &Value::Null, &jobs).unwrap();
+        git(
+            &root,
+            &["commit", "--amend", "--allow-empty", "-m", "After"],
+        )
+        .unwrap();
+        assert!(request(&project, "git/push", &Value::Null, &jobs).is_err());
+        let mut target = request(&project, "git/push/info", &Value::Null, &jobs).unwrap();
+        assert_eq!(target["rewritten"], true);
+        target["force"] = json!(true);
+        assert!(request(&project, "git/push", &target, &jobs).is_err());
+        target["confirmed"] = json!(true);
+        request(&project, "git/push", &target, &jobs).unwrap();
+        assert_eq!(
+            git(&remote, &["rev-parse", "HEAD"]).unwrap().trim(),
+            target["head"]
+        );
+        assert!(request(&project, "git/push", &target, &jobs).is_err());
+    }
+
+    #[test]
+    fn runs_commit_actions_blame_and_stash_in_a_real_repository() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-b", "main"]).unwrap();
+        git(&root, &["config", "user.name", "Fixture"]).unwrap();
+        git(&root, &["config", "user.email", "fixture@example.invalid"]).unwrap();
+        fs::write(root.join("note.txt"), "first\n").unwrap();
+        git(&root, &["add", "--", "note.txt"]).unwrap();
+        git(&root, &["commit", "-m", "Initial"]).unwrap();
+        let first = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(root.join("note.txt"), "second\n").unwrap();
+        git(&root, &["commit", "-am", "Second"]).unwrap();
+        let second = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        git(&root, &["switch", "-c", "fixture", first.trim()]).unwrap();
+
+        let workspace = Workspace::open(&root, fixture.path()).unwrap();
+        let jobs = CommandJobs::default();
+        request(
+            &workspace,
+            "git/cherry-pick",
+            &json!({"id":second.trim()}),
+            &jobs,
+        )
+        .unwrap();
+        let rows = request(&workspace, "git/blame", &json!({"name":"note.txt"}), &jobs).unwrap();
+        assert_eq!(rows[0]["line"], 1);
+        assert_eq!(rows[0]["author"], "Fixture");
+        assert_eq!(rows[0]["summary"], "Second");
+        let head = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        request(&workspace, "git/revert", &json!({"id":head.trim()}), &jobs).unwrap();
+        assert_eq!(workspace.read("note.txt").unwrap().0.trim(), "first");
+
+        fs::write(root.join("note.txt"), "working\n").unwrap();
+        request(
+            &workspace,
+            "git/stash/push",
+            &json!({"text":"fixture"}),
+            &jobs,
+        )
+        .unwrap();
+        let stashes = request(&workspace, "git/stash/list", &Value::Null, &jobs).unwrap();
+        assert_eq!(stashes[0]["name"], "stash@{0}");
+        assert!(
+            request(
+                &workspace,
+                "git/stash/pop",
+                &json!({"name":"stash@{0}","id":"stale"}),
+                &jobs
+            )
+            .is_err()
+        );
+        request(&workspace, "git/stash/pop", &stashes[0], &jobs).unwrap();
+        assert_eq!(workspace.read("note.txt").unwrap().0.trim(), "working");
+    }
 
     #[test]
     fn splits_two_hunks_and_keeps_the_git_header() {

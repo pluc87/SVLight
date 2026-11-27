@@ -1,16 +1,23 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod acp;
+mod agent_worktree;
 mod codex;
 mod editor_action;
 mod file_watch;
+mod git_conflicts;
+mod git_review;
 mod git_workflow;
+mod image_preview;
 mod ipc;
+mod local_history;
 mod lsp;
 mod notebook;
 mod platform;
 mod process_job;
 mod profile;
+mod project_replace;
+mod project_tasks;
 mod runtime_routes;
 mod terminal;
 mod turn_review;
@@ -42,6 +49,9 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Default)]
 struct WindowState {
     workspace: Option<Workspace>,
+    initial_reference: Option<Value>,
+    initial_agent: Option<String>,
+    task_running: Arc<Mutex<()>>,
     file_watch: Option<file_watch::FileWatch>,
     turn_reviews: Arc<Mutex<turn_review::TurnReviews>>,
     git_jobs: Arc<process_job::CommandJobs>,
@@ -87,6 +97,7 @@ struct Desktop {
     active_threads: Arc<Mutex<HashSet<String>>>,
     active_acp_sessions: Arc<Mutex<HashSet<String>>>,
     turn_activity: turn_review::TurnActivity,
+    editor_writes: Mutex<()>,
 }
 
 impl Desktop {
@@ -157,7 +168,14 @@ impl Desktop {
         Ok(Value::Bool(trusted))
     }
 
-    fn create_window(&self, app: &AppHandle, initial: Option<Workspace>) -> Result<()> {
+    fn create_window(
+        &self,
+        app: &AppHandle,
+        initial: Option<Workspace>,
+        reference: Option<Value>,
+        profile: Profile,
+        initial_agent: Option<String>,
+    ) -> Result<()> {
         let index = self.next_window.fetch_add(1, Ordering::Relaxed);
         let label = if index == 0 {
             "main".into()
@@ -167,6 +185,9 @@ impl Desktop {
         let title = window_title(initial.as_ref(), &label);
         let state = WindowState {
             workspace: initial.map(|workspace| workspace.for_window(&label)),
+            initial_reference: reference,
+            initial_agent,
+            profile,
             ..Default::default()
         };
         self.windows
@@ -230,8 +251,11 @@ impl Desktop {
                 return Ok(Value::Null);
             }
             "window/new" => {
-                let workspace = window_state.lock().unwrap().workspace.clone();
-                self.create_window(window.app_handle(), workspace)?;
+                let state = window_state.lock().unwrap();
+                let workspace = state.workspace.clone();
+                let profile = state.profile.clone();
+                drop(state);
+                self.create_window(window.app_handle(), workspace, None, profile, None)?;
                 return Ok(Value::Null);
             }
             "workspace/recent" => {
@@ -268,7 +292,20 @@ impl Desktop {
                     };
                     selected.into_path().map_err(detail)?
                 };
-                let workspace = Workspace::open(&path, &self.data)?.for_window(window.label());
+                let mut workspace = Workspace::open(&path, &self.data)?;
+                let jobs = window_state.lock().unwrap().git_jobs.clone();
+                if let Some(repository) = workspace.parent_repository(&self.data, &jobs)
+                    && window.dialog().message(format!(
+                        "Ouvrir la racine de ce dépôt Git ?\n\n{}\n\nAnnuler garde le dossier sélectionné.",
+                        repository.root.display()
+                    ))
+                    .title("Dossier dans un dépôt Git")
+                    .buttons(MessageDialogButtons::OkCancel)
+                    .blocking_show()
+                {
+                    workspace = repository;
+                }
+                let workspace = workspace.for_window(window.label());
                 let mut state = window_state.lock().unwrap();
                 if state.closed {
                     return Err("Fenêtre fermée.".into());
@@ -289,17 +326,40 @@ impl Desktop {
             return Err("Fenêtre fermée.".into());
         }
         if route == "info" {
-            return Ok(state
+            let reference = state.initial_reference.take();
+            let agent = state.initial_agent.take();
+            let mut info = state
                 .workspace
                 .as_ref()
-                .map_or(Value::Null, |workspace| self.workspace_info(workspace)));
+                .map_or(Value::Null, |workspace| self.workspace_info(workspace));
+            if let Some(reference) = reference {
+                info["initialReference"] = reference;
+            }
+            if let Some(agent) = agent {
+                info["initialAgent"] = Value::String(agent);
+            }
+            return Ok(info);
         }
         if route == "profile/list" {
             return Ok(
                 serde_json::json!({ "active": state.profile.id, "names": Profile::list(&self.data) }),
             );
         }
+        if matches!(route, "profile/shortcuts/read" | "profile/shortcuts/save") {
+            ipc::authorize(route, false)?;
+            let profile = state.profile.clone();
+            drop(state);
+            return profile.shortcuts(
+                &self.data,
+                (route == "profile/shortcuts/save").then_some(&body["bindings"]),
+            );
+        }
         if route == "profile/select" {
+            let trusted = state
+                .workspace
+                .as_ref()
+                .is_none_or(|workspace| workspace.trusted(&self.data));
+            ipc::authorize(route, trusted)?;
             let profile =
                 Profile::select(&self.data, required(body, "id")?, body["create"] == true)?;
             if profile.id != state.profile.id {
@@ -319,14 +379,106 @@ impl Desktop {
         }
         let trusted = workspace.trusted(&self.data);
         ipc::authorize(route, trusted)?;
+        if route == "file/open-reference" {
+            drop(state);
+            let file = workspace
+                .reference_path(required(body, "name")?, body["from"].as_str(), trusted)
+                .map_err(|error| {
+                    if trusted {
+                        error
+                    } else {
+                        "Le fichier du lien est indisponible dans ce dossier.".into()
+                    }
+                })?;
+            if let Ok(name) = workspace.reference_name(&file) {
+                return Ok(serde_json::json!({ "name": name }));
+            }
+            let approved = window
+                .dialog()
+                .message(format!(
+                    "Ouvrir ce fichier hors du dossier courant dans une nouvelle fenêtre ?\n\n{}",
+                    file.display()
+                ))
+                .title("Ouvrir le fichier")
+                .buttons(MessageDialogButtons::OkCancel)
+                .blocking_show();
+            if approved {
+                let parent = file.parent().ok_or("Dossier du fichier introuvable.")?;
+                let destination = Workspace::open(parent, &self.data)?;
+                let name = destination.reference_name(&file)?;
+                let reference = serde_json::json!({
+                    "name": name, "line": body["line"].as_u64(), "column": body["column"].as_u64()
+                });
+                self.create_window(
+                    window.app_handle(),
+                    Some(destination),
+                    Some(reference),
+                    Profile::default(),
+                    None,
+                )?;
+            }
+            return Ok(Value::Null);
+        }
         if route == "files/quick" {
             drop(state);
             return workspace.quick_files(trusted);
         }
+        if route.starts_with("tasks/") {
+            let jobs = state.git_jobs.clone();
+            let running = state.task_running.clone();
+            drop(state);
+            let _task = if route == "tasks/run" {
+                Some(
+                    running
+                        .try_lock()
+                        .map_err(|_| "Une tâche est déjà en cours.")?,
+                )
+            } else {
+                None
+            };
+            return project_tasks::request(&workspace, route, body, &jobs);
+        }
         if route.starts_with("git/") {
             let jobs = state.git_jobs.clone();
             drop(state);
-            return git_workflow::request(&workspace, route, body, &jobs);
+            if !workspace.git_enabled {
+                return Err("Ce dossier ne contient pas de dépôt Git.".into());
+            }
+            return match route {
+                "git/worktree/create" | "git/worktree/open" => {
+                    let destination =
+                        agent_worktree::open(&workspace, &self.data, &jobs, route, body)?;
+                    if !workspace.trusted(&self.data) {
+                        return Err("Le dossier source n’est plus fiable.".into());
+                    }
+                    let agent = if route == "git/worktree/create" {
+                        let trusted = destination.trusted(&self.data)
+                            || self.change_trust(&window, &destination, true)? == Value::Bool(true);
+                        trusted.then(|| body["agent"].as_str().unwrap_or_default().to_owned())
+                    } else {
+                        None
+                    };
+                    self.create_window(
+                        window.app_handle(),
+                        Some(destination),
+                        None,
+                        profile,
+                        agent,
+                    )?;
+                    Ok(Value::Null)
+                }
+                "git/worktree/list" | "git/worktree/review" | "git/worktree/merge" => {
+                    agent_worktree::request(&workspace, &self.data, &jobs, route, body)
+                }
+                "git/conflicts" | "git/conflict" | "git/conflict/resolve" => {
+                    let _write = self.editor_writes.lock().unwrap();
+                    if route == "git/conflict/resolve" {
+                        self.turn_activity.editor_saved(&workspace.root);
+                    }
+                    git_conflicts::request(&workspace, route, body, &jobs)
+                }
+                _ => git_workflow::request(&workspace, route, body, &jobs),
+            };
         }
         if route.starts_with("review-turn/") {
             let reviews = state.turn_reviews.clone();
@@ -346,10 +498,14 @@ impl Desktop {
                 return Err("Chemin de notebook invalide.".into());
             }
             if route == "notebook/environment" {
+                drop(state);
                 let path = workspace.local_path(name)?;
                 let cwd = path.parent().ok_or("Dossier du notebook indisponible.")?;
+                let environments: Vec<_> = notebook::project_environments(cwd, &workspace.root)
+                    .map(|(name, path)| serde_json::json!({"name":name,"path":path}))
+                    .collect();
                 return Ok(
-                    serde_json::json!({ "available": notebook::project_python(cwd, &workspace.root).is_some() }),
+                    serde_json::json!({"available":!environments.is_empty(),"environments":environments}),
                 );
             }
             if route == "notebook/stop" {
@@ -361,6 +517,9 @@ impl Desktop {
             state
                 .notebooks
                 .retain(|_, client| client.alive.load(Ordering::Acquire));
+            let environment = body["environment"]
+                .as_str()
+                .or((body["project"] == true).then_some("project"));
             if route == "notebook/run" && !state.notebooks.contains_key(name) {
                 if state.notebooks.len() >= 3 {
                     return Err(
@@ -375,7 +534,7 @@ impl Desktop {
                     &workspace.root,
                     name.to_owned(),
                     required(body, "kernel")?,
-                    body["project"] == true,
+                    environment,
                 )?;
                 state.notebooks.insert(name.to_owned(), client);
             }
@@ -389,13 +548,21 @@ impl Desktop {
                 return client.interrupt();
             }
             if client.kernel != required(body, "kernel")?
-                || client.project != (body["project"] == true)
+                || client.environment.as_deref() != environment
             {
                 return Err("Le noyau du document a changé. Arrête le noyau actif avant de relancer une cellule.".into());
             }
             return client.run(body);
         }
         if route.starts_with("lsp/") {
+            if route == "lsp/environment" {
+                drop(state);
+                let environments: Vec<_> =
+                    notebook::project_environments(&workspace.root, &workspace.root)
+                        .map(|(name, path)| serde_json::json!({"name":name,"path":path}))
+                        .collect();
+                return Ok(serde_json::json!(environments));
+            }
             let language = required(body, "language")?;
             state
                 .language_servers
@@ -410,7 +577,12 @@ impl Desktop {
                 if state.language_servers.contains_key(language) {
                     return Ok(Value::Null);
                 }
-                let server = lsp::LanguageServer::spawn(window, &workspace.root, language)?;
+                let server = lsp::LanguageServer::spawn(
+                    window,
+                    &workspace,
+                    language,
+                    body["environment"].as_str(),
+                )?;
                 state
                     .language_servers
                     .insert(language.to_owned(), server.clone());
@@ -442,7 +614,11 @@ impl Desktop {
             workspace = workspace.for_window(&format!("{}.profile-{}", window.label(), profile.id));
         }
         if ipc::workspace_operation(route) {
-            if route == "save" {
+            if matches!(
+                route,
+                "save" | "files/create" | "history/restore" | "replace/apply"
+            ) {
+                let _write = self.editor_writes.lock().unwrap();
                 let result = workspace.request(route, params, body);
                 if result.is_ok() {
                     self.turn_activity.editor_saved(&workspace.root);
@@ -693,10 +869,11 @@ fn main() {
                 active_threads: Arc::default(),
                 active_acp_sessions: Arc::default(),
                 turn_activity: Default::default(),
+                editor_writes: Mutex::default(),
             });
             app.manage(desktop.clone());
             desktop
-                .create_window(app.handle(), initial)
+                .create_window(app.handle(), initial, None, Profile::default(), None)
                 .map_err(std::io::Error::other)?;
             Ok(())
         })

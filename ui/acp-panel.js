@@ -1,8 +1,12 @@
 import { formatAgentReply } from "./agent-links.js";
 import { createSessionStrip, setAgentToggle, setHistoryVisible } from "./session-strip.js";
 import { cachedSessions, rememberSessions } from "./session-cache.js";
+import { approvalCard } from "./approval-card.js";
+import { agentConnection } from "./agent-connection.js";
+import { agentClipboard } from "./agent-clipboard.js";
+import { agentImages } from "./agent-images.js";
 
-export function createAcpPanel({ key, name, api, report, root, sessionScope, canUseTerminal, openReference, changed, turnFinished, modelsChanged, withMentions, reviews }) {
+export function createAcpPanel({ key, name, api, report, root, sessionScope, canUseTerminal, openReference, changed, turnFinished, modelsChanged, withMentions, reviews, previewImage }) {
   const $ = (id) => document.getElementById(key + "-" + id);
   const call = (action, params) => api(key + "/" + action, params);
   const list = $("conversation");
@@ -20,6 +24,18 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
   let pendingContext = "";
   let preferredSession;
   let relayReply;
+  let pendingPrompt;
+  const connection = agentConnection({
+    start: (id) => call("start", { connection: id }),
+    toggle: $("toggle"),
+    disconnected() {
+      preferredSession = sessions.current || preferredSession;
+      const interrupted = Boolean(pendingPrompt || relayReply);
+      $("prompt").value = [pendingPrompt, $("prompt").value].filter(Boolean).join("\n\n");
+      stop();
+      return interrupted;
+    },
+  });
 
   function addContext(text) {
     if (!connected || working) {
@@ -49,12 +65,20 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     },
   });
 
+  agentClipboard({ bar: $("toggle").parentElement, log: list, prompt: $("prompt"), name,
+    scope: () => sessions.current });
+
+  let supportsImages = false;
+  const images = agentImages({ prompt: $("prompt"), scope: () => sessions.current,
+    available: () => supportsImages && connected && !working, previewImage });
+
   function showHistory(visible) {
     setHistoryVisible($("history"), $("history-button"), list, $("form"), visible, enabled && connected);
     if (!visible) historyRevision++;
   }
 
   function render(status = working ? "En cours…" : "Prêt") {
+    images.update();
     setAgentToggle($("toggle"), name, enabled);
     for (const id of ["new", "history-button", "sessions"]) $(id).hidden = !enabled;
     $("terminal-mode").hidden = enabled || key === "claude" || !canUseTerminal();
@@ -68,6 +92,11 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     }
     sessions.setBusy(working);
     changed();
+  }
+
+  function clearApprovals() {
+    $("approvals").replaceChildren();
+    $("approvals").hidden = true;
   }
 
   function reset() {
@@ -87,6 +116,7 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
   function block(text, kind) {
     const node = document.createElement("div");
     node.className = "message " + kind;
+    node.tabIndex = 0;
     node.textContent = text || "";
     $("empty").hidden = true;
     list.append(node);
@@ -120,13 +150,21 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
       const label = document.createElement("label");
       label.textContent = labels[category];
       const change = async (value) => {
+        const generation = epoch;
         working = true;
         render("Réglage…");
         try {
           const response = await call("config", { id: option.id, value });
-          options(response.configOptions);
-        } catch (error) { report(error); }
-        finally { working = false; render(); flushContext(); }
+          if (generation === epoch) options(response.configOptions);
+        } catch (error) {
+          if (generation === epoch) report(error);
+        } finally {
+          if (generation === epoch) {
+            working = false;
+            render();
+            flushContext();
+          }
+        }
       };
       const active = entries.find((entry) => entry.value === option.currentValue);
       if (category === "model") modelsChanged(key, entries);
@@ -178,6 +216,7 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
       return;
     }
     const generation = epoch;
+    clearApprovals();
     reset();
     working = true;
     connected = false;
@@ -199,6 +238,8 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
         emptyPrompt = "";
       }
       options(response.configOptions || []);
+      preferredSession = undefined;
+      connection.ready();
       flush();
       showHistory(false);
     } catch (error) {
@@ -215,14 +256,15 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     }
   }
 
-  async function send(text, relay = false) {
-    if (!connected || working || !text.trim()) {
+  async function send(text, relay = false, image, fromComposer = false) {
+    if (!connected || working || (!text.trim() && !image)) {
       if (relay) throw Error("Ce fil est occupé ou indisponible.");
       return;
     }
     const generation = epoch;
     flush();
     working = true;
+    if (!relay) pendingPrompt = text;
     if (relay) {
       relayReply = { text: "", last: undefined };
       if (key !== "vibe") block(text, "user");
@@ -231,14 +273,15 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     const sessionId = sessions.current;
     let ticket;
     try {
-      const input = relay ? text : await withMentions(text);
+      const input = fromComposer ? await withMentions(text) : text;
       ticket = await reviews().start(key);
       if (generation !== epoch) throw Error("Cet agent a été arrêté.");
-      const response = await call("prompt", { text: input, expectedSessionId: sessionId });
+      const response = await call("prompt", { text: input, expectedSessionId: sessionId, image });
       if (generation !== epoch) {
         if (relay) throw Error("Cet agent a été arrêté.");
         return;
       }
+      if (image) images.clear(image);
       flush();
       turnFinished();
       if (relay) {
@@ -249,11 +292,15 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
       }
     } catch (error) {
       if (relay) throw error;
-      if (generation === epoch) block(error.message, "error");
+      if (generation === epoch) {
+        $("prompt").value = [text, $("prompt").value].filter(Boolean).join("\n\n");
+        block(error.message, "error");
+      }
     } finally {
       if (ticket) reviews().finish(ticket, sessionId);
       if (generation === epoch) {
-        relayReply = undefined;
+        relayReply = pendingPrompt = undefined;
+        clearApprovals();
         working = false;
         render();
         flushContext();
@@ -304,21 +351,30 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     } catch (error) { if (revision === historyRevision) results.textContent = error.message; }
   }
 
+  async function startConversation() {
+    const result = await connection.start();
+    if (!result) return;
+    supportsImages = result.images === true;
+    enabled = true;
+    const generation = epoch;
+    const saved = preferredSession;
+    const reopen = async () => {
+      if (saved) await open("load", { id: saved });
+      else await open("connect");
+      if (generation !== epoch) return;
+      if (connected) $("prompt").focus();
+      else connection.unavailable(reopen);
+    };
+    await reopen();
+  }
+
   $("toggle").onclick = async () => {
     $("toggle").disabled = true;
     try {
       if (enabled) {
         await call("stop");
         stop();
-      } else {
-        await call("start");
-        enabled = true;
-        const saved = preferredSession;
-        preferredSession = undefined;
-        if (saved) await open("load", { id: saved });
-        if (!connected) await open("connect");
-        $("prompt").focus();
-      }
+      } else await startConversation();
     } catch (error) { report(error); }
     finally { $("toggle").disabled = false; }
   };
@@ -327,13 +383,24 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     $("settings").open = false;
     send("/compact");
   };
-  $("cancel").onclick = () => call("cancel").catch(report);
+  $("cancel").onclick = async () => {
+    const generation = epoch;
+    try {
+      await call("cancel");
+      if (generation === epoch) clearApprovals();
+    } catch (error) { report(error); }
+  };
   $("form").onsubmit = (event) => {
     event.preventDefault();
     const prompt = $("prompt");
-    if (working || !prompt.value.trim()) return;
+    const image = images.data();
+    if (!connected || working || (!prompt.value.trim() && !image)) return;
     const text = prompt.value;
     prompt.value = "";
+    submitPrompt(text, image, true);
+  };
+
+  function submitPrompt(text, image, fromComposer = false) {
     sessions.name(sessions.current, text);
     $("settings").open = false;
     if (key !== "vibe") {
@@ -341,8 +408,8 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
       flush();
       block(text, "user");
     }
-    send(text);
-  };
+    return send(text, false, image, fromComposer);
+  }
   $("prompt").onkeydown = (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
@@ -359,8 +426,9 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
 
   function stop() {
     epoch++;
+    connection.clear();
     enabled = connected = working = false;
-    relayReply = undefined;
+    relayReply = pendingPrompt = undefined;
     if (emptySession) {
       emptyPrompt = $("prompt").value;
       sessions.remove(emptySession);
@@ -370,21 +438,37 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     flush();
     $("settings").open = false;
     showHistory(false);
-    for (const buttons of list.querySelectorAll(".approval-actions")) buttons.replaceChildren("Demande terminée");
+    clearApprovals();
     render("Arrêté");
   }
 
   return {
+    matches: connection.matches,
     get running() { return enabled; },
+    async sendPrompt(text) {
+      if ($("toggle").disabled || working) throw Error(t("Cet agent est occupé ou indisponible."));
+      if (!enabled) {
+        $("toggle").disabled = true;
+        try { await startConversation(); }
+        finally { $("toggle").disabled = false; }
+      }
+      if (!connected || working) throw Error(t("Cet agent est occupé ou indisponible."));
+      showHistory(false);
+      await submitPrompt(text);
+    },
     prefer(id) { preferredSession = id; },
     get current() { return connected ? sessions.current : undefined; },
     get title() { return sessions.title; },
     get busy() { return working || $("toggle").disabled; },
     async deliver(id, title, text, canStart, stillActive) {
+      if (connection.needsResume) throw Error("Reprends d’abord la conversation de cet agent.");
+      if ($("toggle").disabled) throw Error("Cet agent est occupé.");
       if (!enabled && canStart) {
         $("toggle").disabled = true;
         try {
-          await call("start");
+          const result = await connection.start();
+          if (!result) throw Error("Cet agent a été arrêté.");
+          supportsImages = result.images === true;
           enabled = true;
         } finally {
           $("toggle").disabled = false;
@@ -405,9 +489,14 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     },
     addContext,
     stop,
-    handle({ type, payload }) {
+    handle({ type, payload, connection: owner }) {
+      if (type === key + "-disconnected") {
+        connection.lost();
+        return;
+      }
       if (!enabled) return;
       if (type === key + "-text") {
+        if (typeof payload?.text !== "string") return;
         if (relayReply && payload.role === "agent_message_chunk") {
           if (relayReply.last != null && payload.messageId !== relayReply.last) relayReply.text += "\n";
           relayReply.last = payload.messageId;
@@ -419,7 +508,8 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
             node: block("", payload.role === "user_message_chunk" ? "user" : "assistant") };
           draft.node.append(document.createTextNode(""));
         }
-        draft.node.firstChild.appendData(payload.text);
+        const content = draft.node.firstChild;
+        content.appendData(payload.text.slice(0, Math.max(0, 64_000 - content.length)));
         scroll();
       } else if (type === key + "-activity") {
         flush();
@@ -429,15 +519,11 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
         $("compact").hidden = !connected || !commandList.some((command) => command.name === "compact");
       } else if (type === key + "-options") {
         options(payload);
-      } else if (type === key + "-disconnected") {
-        stop();
-        block(payload, "error");
       } else if (type === key + "-permission") {
         flush();
         const title = payload.title || name + " demande une autorisation";
-        const node = block(payload.context && payload.context !== title ? title + "\n" + payload.context : title, "tool");
-        const actions = document.createElement("div");
-        actions.className = "approval-actions";
+        const card = approvalCard($("approvals"), title, payload.context === title ? "" : payload.context);
+        const { actions } = card;
         const labels = {
           allow_once: "Autoriser une fois", allow_always: "Toujours autoriser",
           reject_once: "Refuser", reject_always: "Toujours refuser",
@@ -448,13 +534,21 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
           const button = document.createElement("button");
           button.type = "button";
           button.textContent = label;
+          button.classList.toggle("primary", label === labels.allow_once);
           button.onclick = async () => {
-            try { await call("approve", { id: payload.id, option }); actions.textContent = "Demande traitée"; }
-            catch (error) { report(error); }
+            for (const control of actions.children) control.disabled = true;
+            try {
+              await call("approve", { id: payload.id, option, connection: owner });
+              if (connection.id !== owner) return;
+              block(label + " · " + title, "tool");
+              card.close();
+            } catch (error) {
+              report(error);
+              for (const control of actions.children) control.disabled = false;
+            }
           };
           actions.append(button);
         }
-        node.append(actions);
       }
     },
   };

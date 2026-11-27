@@ -1,5 +1,6 @@
 use crate::{
-    Result, checked_executable, cli_for_workspace, detail, emit, process_job::ProcessJob,
+    Result, checked_executable, cli_for_workspace, detail, emit,
+    process_job::{CommandJobs, ProcessJob},
     scoped_command, scoped_path,
 };
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -9,6 +10,7 @@ use std::path::Path;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 use tauri::WebviewWindow;
 
@@ -31,25 +33,28 @@ pub fn open_install_page(agent: &str) -> Result<()> {
 pub struct Terminal {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
+    write_state: mpsc::Sender<()>,
     job: Arc<ProcessJob>,
     pub alive: Arc<AtomicBool>,
 }
 
 impl Terminal {
-    pub fn start(
-        app: WebviewWindow,
+    pub fn prepare(
         root: &Path,
         profile: &crate::profile::Profile,
-        id: String,
         body: &Value,
-        on_exit: impl FnOnce() + Send + 'static,
-    ) -> Result<Self> {
+        jobs: &CommandJobs,
+    ) -> Result<CommandBuilder> {
         let kind = crate::required(body, "kind")?;
         let mut program = match kind {
             "shell" => crate::platform::shell()?,
-            "claude" | "vibe" | "opencode" | "zcode" => {
-                agent_command(kind, root, body["resume"] == true, body["detailed"] == true)?
-            }
+            "claude" | "vibe" | "opencode" | "zcode" => agent_command(
+                kind,
+                root,
+                body["resume"] == true,
+                body["detailed"] == true,
+                jobs,
+            )?,
             _ => return Err("Terminal inconnu.".into()),
         };
         program.cwd(root);
@@ -61,7 +66,16 @@ impl Terminal {
         program.env("TERM", "xterm-256color");
         program.env("PATH", scoped_path(root));
         crate::platform::apply_pty_policy(&mut program);
+        Ok(program)
+    }
 
+    pub fn start(
+        app: WebviewWindow,
+        id: String,
+        body: &Value,
+        program: CommandBuilder,
+        on_exit: impl FnOnce() + Send + 'static,
+    ) -> Result<Self> {
         let pair = native_pty_system().openpty(size(body)).map_err(detail)?;
         let mut output = pair.master.try_clone_reader().map_err(detail)?;
         let writer = pair.master.take_writer().map_err(detail)?;
@@ -71,16 +85,33 @@ impl Terminal {
             ProcessJob::for_pty(child.as_mut())
                 .map_err(|error| format!("Isolation du terminal : {error}"))?,
         );
+        let (write_state, writes) = mpsc::channel();
+        let write_job = job.clone();
+        std::thread::spawn(move || {
+            while writes.recv().is_ok() {
+                match writes.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(()) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        write_job.stop();
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
         let child_job = job.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let running = alive.clone();
         let output_app = app.clone();
         let output_id = id.clone();
-        let reader = std::thread::spawn(move || {
+        let (drained, reader_done) = mpsc::channel();
+        let keep_reading = Arc::new(AtomicBool::new(true));
+        let reader_open = keep_reading.clone();
+        std::thread::spawn(move || {
             let mut buffer = [0; 8192];
             let mut pending = Vec::with_capacity(buffer.len() + 3);
             while let Ok(count) = output.read(&mut buffer) {
-                if count == 0 {
+                if count == 0 || !reader_open.load(Ordering::Acquire) {
                     break;
                 }
                 pending.extend_from_slice(&buffer[..count]);
@@ -97,13 +128,15 @@ impl Terminal {
                     pending.drain(..end);
                 }
             }
+            let _ = drained.send(());
         });
         std::thread::spawn(move || {
             let exit_code = child.wait().map(|status| status.exit_code()).unwrap_or(1);
             child_job.stop();
             running.store(false, Ordering::Release);
             on_exit();
-            let _ = reader.join();
+            let _ = reader_done.recv_timeout(std::time::Duration::from_secs(1));
+            keep_reading.store(false, Ordering::Release);
             emit(
                 &app,
                 json!({ "type": "terminal-exit", "id": id, "exitCode": exit_code }),
@@ -112,6 +145,7 @@ impl Terminal {
         Ok(Self {
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
+            write_state,
             job,
             alive,
         })
@@ -122,10 +156,16 @@ impl Terminal {
             return Err("Saisie trop longue pour le terminal.".into());
         }
         let mut writer = self.writer.lock().unwrap();
-        writer
+        if !self.alive.load(Ordering::Acquire) || self.write_state.send(()).is_err() {
+            return Err("Le terminal est arrêté.".into());
+        }
+        let result = writer
             .write_all(text.as_bytes())
-            .and_then(|_| writer.flush())
-            .map_err(detail)
+            .and_then(|_| writer.flush());
+        if self.write_state.send(()).is_err() {
+            return Err("Le terminal ne lit plus les saisies.".into());
+        }
+        result.map_err(detail)
     }
 
     pub fn resize(&self, body: &Value) -> Result<()> {
@@ -160,7 +200,13 @@ fn size(body: &Value) -> PtySize {
     }
 }
 
-fn agent_command(name: &str, root: &Path, resume: bool, detailed: bool) -> Result<CommandBuilder> {
+fn agent_command(
+    name: &str,
+    root: &Path,
+    resume: bool,
+    detailed: bool,
+    jobs: &CommandJobs,
+) -> Result<CommandBuilder> {
     let key = format!("VSLIGHT_{}", name.to_uppercase());
     let path = if let Some(explicit) = std::env::var_os(&key) {
         checked_executable(explicit, Some(root))
@@ -170,7 +216,7 @@ fn agent_command(name: &str, root: &Path, resume: bool, detailed: bool) -> Resul
             format!("{name} est introuvable. Installe sa CLI ou indique son chemin dans {key}.")
         })?
     };
-    let standalone = name == "opencode" && opencode_major(&path, root)? >= 2;
+    let standalone = name == "opencode" && opencode_major(&path, root, jobs)? >= 2;
     let mut agent = crate::platform::pty_program(path)?;
     if standalone {
         agent.arg("--standalone");
@@ -192,11 +238,18 @@ fn agent_command(name: &str, root: &Path, resume: bool, detailed: bool) -> Resul
     Ok(agent)
 }
 
-fn opencode_major(path: &Path, root: &Path) -> Result<u32> {
-    let output = scoped_command(path, root)
-        .arg("--version")
-        .output()
-        .map_err(detail)?;
+fn opencode_major(path: &Path, root: &Path, jobs: &CommandJobs) -> Result<u32> {
+    let mut command = scoped_command(path, root);
+    command.arg("--version").stdin(std::process::Stdio::null());
+    let output = jobs
+        .output_with_timeout(&mut command, 4096, std::time::Duration::from_secs(5))
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                "Délai dépassé pour la détection de la version OpenCode.".into()
+            } else {
+                detail(error)
+            }
+        })?;
     if !output.status.success() {
         return Err("Impossible de détecter la version d’OpenCode.".into());
     }

@@ -21,7 +21,6 @@
       <button data-panel="git" type="button" title="Git" aria-label="Git" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="5" r="2"/><circle cx="7" cy="19" r="2"/><circle cx="17" cy="7" r="2"/><path d="M7 7v10m0-2a10 10 0 0 0 10-6"/></svg><span id="git-count"></span></button>
       <button id="rail-agents" type="button" title="Masquer le panneau agents (Ctrl+Alt+B)" aria-label="Agents" aria-controls="agent-panel" aria-expanded="true" aria-keyshortcuts="Control+Alt+B"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4zM8 10h8m-8 3h5"/></svg></button>
       <button id="toggle-terminal" type="button" title="Terminal" aria-label="Terminal" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></button>
-      <button id="rail-subagents" type="button" title="Sous-agents" aria-label="Sous-agents" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5m-6 3v-3h12v3"/><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/></svg></button>
       <div class="rail-menu rail-bottom">
         <button id="open-workspace" type="button" title="Ouvrir un dossier" aria-label="Ouvrir un dossier" aria-controls="workspace-menu" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V6h7l2 2h9v3M3 18l4-7h15l-4 7z"/></svg></button>
         <div id="workspace-menu" class="rail-card" hidden>
@@ -54,12 +53,20 @@
           <p id="profile-version" class="settings-wide" aria-live="polite"></p>
           <button id="profile-login" class="outline settings-wide" type="button">Se connecter…</button>
           <button id="agent-install" class="outline settings-wide" type="button">Installation officielle…</button>
+          <label>Thème <select id="appearance-theme"><option value="dark">Sombre</option><option value="light">Clair</option></select></label>
+          <label>Accent <select id="appearance-accent"><option value="mint">Menthe</option><option value="blue">Bleu</option><option value="violet">Violet</option><option value="amber">Ambre</option></select></label>
+          <label class="quiet-toggle settings-wide"><input id="appearance-secrets" type="checkbox"> Masquer les secrets détectés dans l’éditeur</label>
+          <button id="shortcuts-open" class="outline settings-wide" type="button">Raccourcis clavier…</button>
         </div>
       </details>
     </nav>
     <aside class="sidebar" aria-label="Projet">
       <div class="bar" data-tauri-drag-region>
         <span id="sidebar-heading" data-tauri-drag-region>Fichiers</span>
+        <span id="file-create-actions">
+          <button id="new-file" class="icon" type="button" title="Nouveau fichier" aria-label="Nouveau fichier" disabled><span class="new-entry-icon" aria-hidden="true">+</span></button>
+          <button id="new-folder" class="icon" type="button" title="Nouveau dossier" aria-label="Nouveau dossier" disabled><span class="new-entry-icon folder" aria-hidden="true">+</span></button>
+        </span>
         <button id="refresh" class="icon" title="Actualiser" aria-label="Actualiser">↻</button>
       </div>
       <div id="files" class="sidebar-body"></div>
@@ -69,15 +76,41 @@
           <label class="quiet-toggle"><input id="project-search-case" type="checkbox"> Respecter la casse</label>
           <button class="primary" type="submit">Rechercher</button>
         </form>
+        <form id="project-replace-form" class="commit-form">
+          <input id="project-replace-input" placeholder="Texte de remplacement" aria-label="Texte de remplacement" maxlength="4096">
+          <button class="outline" type="submit">Prévisualiser le remplacement</button>
+        </form>
+        <div id="project-replace-results" aria-live="polite"></div>
         <div id="project-search-results" aria-live="polite"></div>
       </div>
+      <div id="problems" class="sidebar-body" hidden>
+        <button id="tasks-open" class="outline" type="button">Tâches du projet</button>
+        <div id="problem-list"></div>
+      </div>
+      <div id="file-history" class="sidebar-body" hidden></div>
       <div id="git" class="sidebar-body" hidden>
         <div id="git-toolbar" hidden>
           <select id="git-branch" aria-label="Branche Git"></select>
+          <button id="git-review-open" class="outline" type="button" title="Examiner un commit ou une PR" aria-label="Examiner un commit ou une PR">Revue Git…</button>
           <button id="git-pull" class="outline" type="button" title="Pull en avance rapide uniquement">Pull</button>
           <button id="git-push" class="outline" type="button" title="Push de la branche active">Push</button>
+          <button id="git-worktrees-toggle" class="outline" type="button" aria-controls="git-worktrees" aria-expanded="false">Worktrees</button>
+          <button id="git-stash-toggle" class="outline" type="button" aria-controls="git-stashes" aria-expanded="false">Stash</button>
           <button id="turn-review-toggle" class="outline" type="button" aria-controls="turn-review" hidden>Revue</button>
         </div>
+        <section id="git-worktrees" hidden>
+          <button id="git-worktree-launch" class="outline" type="button">Lancer dans un worktree</button>
+          <div id="git-worktree-list"></div>
+        </section>
+        <section id="git-conflicts" hidden></section>
+        <section id="git-stashes" hidden>
+          <form id="git-stash-form" class="commit-form">
+            <input id="git-stash-message" placeholder="Message du stash" aria-label="Message du stash" maxlength="300">
+            <label class="quiet-toggle"><input id="git-stash-untracked" type="checkbox"> Inclure les fichiers non suivis</label>
+            <button class="outline" type="submit">Mettre de côté</button>
+          </form>
+          <div id="git-stash-list" aria-live="polite"></div>
+        </section>
         <form id="commit-form" class="commit-form">
           <input id="commit-message" placeholder="Message de commit" aria-label="Message de commit" required>
           <div id="commit-actions">
@@ -89,6 +122,7 @@
           <span class="group-label">Modifications observées pendant le tour</span>
           <select id="turn-reviews" aria-label="Tour à examiner"></select>
           <div id="turn-review-warning" role="status"></div>
+          <div id="turn-review-history" hidden></div>
           <div id="turn-review-skipped" role="status"></div>
           <div id="turn-review-files"></div>
         </section>
@@ -97,13 +131,14 @@
     </aside>
     <div class="resize vertical" data-resize="sidebar" role="separator" aria-label="Largeur de la sidebar" aria-orientation="vertical" tabindex="0"></div>
     <section class="editor" aria-label="Éditeur">
-      <div class="bar" data-tauri-drag-region>
-        <div id="file-tabs" class="tabs" aria-label="Fichiers ouverts" data-tauri-drag-region></div>
+      <div class="bar">
+        <div id="file-tabs" class="tabs" aria-label="Fichiers ouverts"></div>
         <button id="save" class="icon save" title="Enregistrer (Ctrl+S)" hidden>Enregistrer</button>
+        <button id="turn-explain" class="outline" type="button" hidden>Expliquer ce diff</button>
+        <button id="git-blame" class="outline" type="button" aria-pressed="false" hidden>Blame</button>
         <button id="markdown-open" class="icon" type="button" title="Aperçu Markdown (Ctrl+Maj+V)" aria-label="Aperçu Markdown" hidden>◫</button>
         <button id="review-toggle" class="icon" type="button" title="Notes de revue" aria-label="Notes de revue" aria-controls="review-notes" aria-expanded="false" disabled>✎<span id="review-count" aria-hidden="true"></span></button>
         <button id="split-toggle" class="icon" type="button" title="Scinder l’affichage" aria-label="Scinder l’affichage" aria-controls="split-reader" aria-expanded="false" disabled>◧</button>
-        <button id="line-wrap" class="icon" type="button" title="Retour à la ligne (Alt+Z)" aria-label="Retour à la ligne" aria-pressed="false" hidden>↵</button>
         <button id="notebook-toggle" class="icon" type="button" title="Afficher le JSON du notebook" aria-label="Afficher le JSON du notebook" hidden>{ }</button>
         <button id="agents-show" class="outline" type="button" title="Afficher les agents (Ctrl+Alt+B)" aria-controls="agent-panel" hidden>Afficher les agents</button>
         <details id="editor-action-settings">
@@ -133,6 +168,8 @@
         <span id="disk-conflict-text"></span>
         <button id="disk-compare" class="outline" type="button">Comparer</button>
         <button id="disk-reload" class="outline" type="button">Recharger</button>
+        <button id="disk-keep" class="outline" type="button" hidden>Garder ma version</button>
+        <button id="disk-save-as" class="outline" type="button" hidden>Enregistrer sous</button>
       </div>
       <div id="editor-panes">
         <div id="editor-body" class="editor-body">
@@ -142,16 +179,19 @@
             <p>Sélectionne un fichier dans l’arborescence ou un changement dans Git.</p>
           </div>
           <div id="code" hidden></div>
-          <pre id="diff" hidden></pre>
+          <section id="git-review-summary" class="git-review-summary" aria-label="Synthèse de la revue" hidden></section>
+          <div id="diff" hidden></div>
           <section id="notebook-pane" aria-label="Notebook Jupyter" hidden>
-            <header><strong id="notebook-title"></strong><span id="notebook-state" role="status"></span>
-              <select id="notebook-environment" aria-label="Environnement du noyau" hidden></select>
+            <header><strong id="notebook-title"></strong>
+              <button id="notebook-add-code" class="outline" type="button">+ Code</button>
+              <button id="notebook-add-markdown" class="outline" type="button">+ Markdown</button>
               <button id="notebook-interrupt" class="outline" type="button">Interrompre</button>
               <button id="notebook-stop" class="outline" type="button">Arrêter le noyau</button>
             </header>
             <div id="notebook-cells"></div>
           </section>
           <article id="markdown-preview" aria-label="Aperçu Markdown" hidden></article>
+        <figure id="image-preview" class="image-preview" hidden></figure>
         </div>
         <div id="split-divider" class="resize vertical" role="separator" aria-label="Largeur des deux fichiers" aria-orientation="vertical" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50" tabindex="0" hidden></div>
         <section id="split-reader" aria-label="Fichier à droite" hidden>
@@ -235,10 +275,6 @@
           <div id="thread-group-members"></div>
         </div>
       </section>
-      <section id="subagent-panel" class="agent-overlay" aria-label="Sous-agents" hidden>
-        <div class="overlay-heading"><strong>Sous-agents du fil</strong><button type="button" data-close-overlay aria-label="Fermer les sous-agents">×</button></div>
-        <div id="subagent-list" aria-live="polite"></div>
-      </section>
       <div class="bar" data-tauri-drag-region>
         <div id="agent-tabs" class="tabs" aria-label="Choix de l’agent" data-tauri-drag-region>
           <button data-agent="claude" aria-label="Claude Code" type="button"><img src="/assets/claude.png" alt="" draggable="false"></button>
@@ -248,13 +284,18 @@
           <button data-agent="zcode" aria-label="ZCode" type="button">Z</button>
         </div>
         <button id="agents-hide" class="icon" type="button" title="Masquer le panneau agents" aria-label="Masquer le panneau agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14m2-11 3 4-3 4"/></svg></button>
+        <button id="agents-split" class="icon" type="button" title="Afficher deux agents" aria-label="Afficher deux agents" aria-expanded="false">◫</button>
+        <select id="agents-secondary" aria-label="Agent à droite" hidden></select>
         <button id="agent-threads" type="button" title="Fils liés" aria-label="Fils liés" aria-controls="linked-threads" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 15 6-6m-8 4-2 2a3 3 0 0 0 4 4l4-4m-2-6 4-4a3 3 0 0 1 4 4l-2 2"/></svg></button>
       </div>
+      <div id="agent-views">
       <div id="codex" class="agent-body">
         <div class="session-bar">
           <button id="toggle-codex" class="session-icon" type="button" title="Démarrer Codex" aria-label="Démarrer Codex">▶</button>
           <button id="codex-history-button" class="session-icon" type="button" title="Historique Codex" aria-label="Historique Codex" aria-controls="codex-history" aria-expanded="false" hidden>◷</button>
           <button id="new-codex" class="session-icon" type="button" title="Nouveau fil Codex" aria-label="Nouveau fil Codex" hidden>+</button>
+          <button id="compact-codex" class="session-icon" type="button" title="Compacter le contexte Codex" aria-label="Compacter le contexte Codex" hidden>Compacter</button>
+          <button id="codex-diff-button" class="session-icon" type="button" title="Voir le diff de Codex" aria-label="Voir le diff de Codex" hidden>Diff</button>
           <div id="codex-sessions" class="session-tabs" role="group" aria-label="Fils Codex ouverts" hidden></div>
         </div>
         <section class="inline-history" id="codex-history" aria-label="Historique Codex du dossier" hidden>
@@ -274,6 +315,7 @@
             <p>Codex démarre à ta demande dans cette fenêtre.</p>
           </div>
         </div>
+        <section id="codex-approvals" class="pending-approvals" aria-label="Autorisations en attente" aria-live="polite" hidden></section>
         <form id="prompt-form" class="composer" hidden>
           <textarea id="prompt" rows="2" placeholder="Écrire à Codex…" aria-label="Message à Codex" required></textarea>
           <div class="composer-actions">
@@ -281,6 +323,8 @@
             <select id="codex-reviewer" class="permission-mode" title="Mode d’autorisation Codex" aria-label="Autorisations Codex">
               <option value="user">Me demander</option>
               <option value="auto_review">Smart Allow</option>
+              <option value="read-only">Lecture seule</option>
+              <option value="workspace-write">Écriture locale sans demande</option>
             </select>
             <details id="codex-options" class="agent-settings">
               <summary id="codex-options-summary">Réglages</summary>
@@ -292,7 +336,6 @@
                   <select id="codex-effort" hidden></select>
                 </label>
                 <div class="settings-actions">
-                  <button id="compact-codex" class="outline" type="button">Compacter</button>
                   <label class="quiet-toggle"><input id="codex-activity" type="checkbox"> Détails</label>
                 </div>
               </div>
@@ -307,6 +350,7 @@
           <button id="vibe-toggle" class="session-icon" type="button" title="Démarrer Vibe" aria-label="Démarrer Vibe">▶</button>
           <button id="vibe-history-button" class="session-icon" type="button" title="Historique Vibe" aria-label="Historique Vibe" aria-controls="vibe-history" aria-expanded="false" hidden>◷</button>
           <button id="vibe-new" class="session-icon" type="button" title="Nouveau fil Vibe" aria-label="Nouveau fil Vibe" hidden>+</button>
+          <button id="vibe-compact" class="session-icon" type="button" hidden>Compacter</button>
           <button id="vibe-terminal-mode" type="button">Terminal Vibe</button>
           <div id="vibe-sessions" class="session-tabs" role="group" aria-label="Fils Vibe ouverts" hidden></div>
         </div>
@@ -317,6 +361,7 @@
         <div id="vibe-conversation" class="conversation" role="log" aria-label="Conversation Vibe">
           <div id="vibe-empty" class="empty"><h2>Mistral Vibe</h2></div>
         </div>
+        <section id="vibe-approvals" class="pending-approvals" aria-label="Autorisations en attente" aria-live="polite" hidden></section>
         <form id="vibe-form" class="composer" hidden>
           <textarea id="vibe-prompt" rows="2" placeholder="Écrire à Vibe…" aria-label="Message à Vibe" required></textarea>
           <div class="composer-actions">
@@ -327,7 +372,6 @@
               <div class="settings-card">
                 <div id="vibe-config-options" class="settings-wide acp-config-options"></div>
                 <div class="settings-actions">
-                  <button id="vibe-compact" class="outline" type="button" hidden>Compacter</button>
                   <label class="quiet-toggle"><input id="vibe-details" type="checkbox"> Détails</label>
                 </div>
               </div>
@@ -338,6 +382,7 @@
         </form>
       </div>
       <div id="agent-terminal" class="agent-body" hidden>
+        <div id="terminal-agent-usage" class="session-bar"></div>
         <button id="agent-chat-mode" type="button" class="outline mode-return" hidden>Conversation</button>
         <div id="terminal-agent-controls" class="agent-controls" hidden>
           <div id="terminal-agent-actions"></div>
@@ -351,6 +396,7 @@
           <button id="resume-agent" class="outline" type="button" hidden>Reprendre une session</button>
           <label id="agent-detail-setting" class="quiet-toggle" hidden><input id="agent-detailed" type="checkbox"> Vue détaillée</label>
         </div>
+      </div>
       </div>
     </section>
     <div class="resize horizontal" data-resize="terminal" role="separator" aria-label="Hauteur du terminal" tabindex="0"></div>
@@ -368,12 +414,79 @@
     </section>
   </main>
   <footer class="statusbar">
-    <button id="workspace-trust" type="button" title="Gérer la confiance du dossier" hidden></button>
-    <button id="branch" title="Afficher Git" type="button">Git</button>
-    <output id="status" aria-live="polite"></output>
-    <button id="lsp-toggle" type="button" aria-pressed="false" hidden>LSP</button>
-    <span id="encoding" hidden>UTF-8</span>
+    <div class="status-start">
+      <button id="workspace-trust" type="button" title="Gérer la confiance du dossier" hidden></button>
+      <button id="branch" title="Afficher Git" type="button">Git</button>
+      <output id="status" aria-live="polite"></output>
+    </div>
+    <button id="command-open" type="button" title="Palette de commandes (Ctrl+Maj+P)" aria-label="Palette de commandes">› <span>Commandes</span></button>
+    <div class="status-context">
+      <button id="status-diagnostics" type="button" aria-label="Afficher les problèmes" hidden></button>
+      <button id="status-position" type="button" aria-label="Aller à la ligne" title="Aller à la ligne" hidden></button>
+      <span id="status-language" hidden></span>
+      <select id="status-python-env" aria-label="Environnement Python pour Pyright" hidden></select>
+      <span id="status-cell" hidden></span>
+      <select id="notebook-environment" aria-label="Environnement du noyau" hidden></select>
+      <span id="notebook-state" role="status" hidden></span>
+      <button id="lsp-toggle" type="button" aria-pressed="false" hidden>LSP</button>
+      <button id="line-wrap" type="button" title="Retour à la ligne (Alt+Z)" aria-label="Retour à la ligne" aria-pressed="false" hidden>↵</button>
+    </div>
   </footer>
+  <dialog class="result-dialog" id="git-review-picker" aria-labelledby="git-review-title">
+    <header class="dialog-bar"><h2 id="git-review-title">Examiner un commit ou une PR</h2></header>
+    <form id="git-review-form">
+      <label>Commits récents <select id="git-review-commit"></select></label>
+      <label>SHA du commit <input id="git-review-sha" pattern="[a-fA-F0-9]{7,64}" maxlength="64"></label>
+      <label>Numéro de PR GitHub <input id="git-review-pr" inputmode="numeric" pattern="[0-9]+" maxlength="10"></label>
+      <div class="entry-actions" id="git-commit-actions">
+        <button id="git-copy-sha" class="outline" type="button">Copier le SHA</button>
+        <button id="git-cherry-pick" class="outline" type="button">Cherry-pick</button>
+        <button id="git-revert-commit" class="outline" type="button">Revert</button>
+      </div>
+      <output id="git-review-error" role="status"></output>
+      <div class="entry-actions">
+        <button id="git-review-cancel" class="outline" type="button">Annuler</button>
+        <button class="primary" type="submit">Voir dans l’éditeur</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="result-dialog" id="shortcuts-dialog" aria-labelledby="shortcuts-title">
+    <form id="shortcuts-form">
+      <strong id="shortcuts-title">Raccourcis clavier</strong>
+      <div id="shortcuts-bindings"></div>
+      <output id="shortcuts-error" role="status"></output>
+      <div class="entry-actions">
+        <button id="shortcuts-reset" class="outline" type="button">Rétablir les valeurs par défaut</button>
+        <button id="shortcuts-cancel" class="outline" type="button">Annuler</button>
+        <button id="shortcuts-submit" class="primary" type="submit">Enregistrer</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="result-dialog" id="entry-dialog" aria-labelledby="entry-title">
+    <form id="entry-form">
+      <label id="entry-title" for="entry-name"></label>
+      <input id="entry-name" required maxlength="512" autocomplete="off" spellcheck="false">
+      <output id="entry-error" role="status"></output>
+      <div class="entry-actions">
+        <button id="entry-cancel" class="outline" type="button">Annuler</button>
+        <button id="entry-submit" class="primary" type="submit">Créer</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="result-dialog" id="command-palette" aria-label="Palette de commandes">
+    <header>
+      <input id="command-query" type="search" aria-label="Rechercher une commande" placeholder="Rechercher une commande" autocomplete="off" spellcheck="false">
+      <button id="command-close" type="button" aria-label="Fermer">×</button>
+    </header>
+    <div id="command-list" class="dialog-results"></div>
+  </dialog>
+  <dialog class="result-dialog" id="agent-usage" aria-labelledby="agent-usage-title">
+    <header class="dialog-bar">
+      <h2 id="agent-usage-title">Utilisation</h2>
+      <form method="dialog"><button class="outline" type="submit">Fermer</button></form>
+    </header>
+    <div id="agent-usage-result" class="dialog-results" aria-live="polite"></div>
+  </dialog>
   <dialog class="result-dialog" id="symbol-results" aria-labelledby="symbol-title">
     <header class="dialog-bar"><h2 id="symbol-title"></h2><form method="dialog"><button class="outline">Fermer</button></form></header>
     <div id="symbol-locations" class="dialog-results"></div>

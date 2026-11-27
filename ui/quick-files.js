@@ -65,7 +65,7 @@ export function quickFiles({ api, open, canOpen, recent, read }) {
   }
 
   function show(handler) {
-    if (!canOpen() || dialog.open) return;
+    if (!canOpen() || document.querySelector("dialog[open]")) return;
     insert = handler;
     input.value = "";
     input.placeholder = handler ? t("Mentionner un fichier", "Mention a file") : t("Ouvrir un fichier", "Open a file");

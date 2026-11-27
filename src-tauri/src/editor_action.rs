@@ -10,24 +10,54 @@ use std::sync::{
 use tempfile::TempDir;
 
 use crate::{
-    Result, codex, detail, managed_cli, process_job::ProcessJob, profile::Profile, required,
+    Result, detail, managed_cli, process_job::ProcessJob, profile::Profile, required,
     scoped_command,
 };
 
-const SCHEMA: &str = r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#;
+pub const SCHEMA: &str = r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#;
 const MAX_OUTPUT: u64 = 3 * 1024 * 1024;
 const OPENCODE_POLICY: &str = r#"{"permissions":[{"action":"*","resource":"*","effect":"deny"}],"policies":[{"action":"tool.use","resource":"*","effect":"deny"}]}"#;
 
 pub struct EditorAction {
-    job: ProcessJob,
+    job: Option<ProcessJob>,
     cancelled: AtomicBool,
 }
 
 impl EditorAction {
+    pub fn shared() -> Self {
+        Self {
+            job: None,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
     pub fn stop(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.job.stop();
+        if let Some(job) = &self.job {
+            job.stop();
+        }
     }
+}
+
+pub fn validate(body: &Value) -> Result<(&str, &str)> {
+    let prompt = required(body, "prompt")?;
+    if prompt.trim().is_empty() || prompt.len() > 100_000 {
+        return Err("Le contexte de cette action dépasse la taille autorisée.".into());
+    }
+    let model = required(body, "model")?;
+    if model.len() > 140
+        || model.starts_with('-')
+        || !model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._/:#".contains(&byte))
+    {
+        return Err("Identifiant de modèle invalide.".into());
+    }
+    Ok((prompt, model))
 }
 
 pub struct EditorRun {
@@ -40,22 +70,9 @@ pub struct EditorRun {
 
 impl EditorRun {
     pub fn start(root: &Path, data: &Path, profile: &Profile, body: &Value) -> Result<Self> {
-        let prompt = required(body, "prompt")?;
-        if prompt.trim().is_empty() || prompt.len() > 100_000 {
-            return Err("Le contexte de cette action dépasse la taille autorisée.".into());
-        }
-        let tool = body["agent"].as_str().unwrap_or("codex");
-        let model = required(body, "model")?;
-        if model.len() > 140
-            || model.starts_with('-')
-            || !model
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-._/:#".contains(&byte))
-        {
-            return Err("Identifiant de modèle invalide.".into());
-        }
+        let (prompt, model) = validate(body)?;
+        let tool = required(body, "agent")?;
         let executable = match tool {
-            "codex" => codex::executable(Some(root))?,
             "claude" | "vibe" | "opencode" => managed_cli(tool, Some(root))?,
             _ => return Err("Agent inconnu.".into()),
         };
@@ -63,23 +80,6 @@ impl EditorRun {
         let mut process = scoped_command(executable, root);
         profile.configure(&mut process, tool);
         match tool {
-            "codex" => {
-                let schema = scratch.path().join("schema.json");
-                fs::write(&schema, SCHEMA).map_err(detail)?;
-                process
-                    .args([
-                        "--ask-for-approval",
-                        "never",
-                        "exec",
-                        "--ephemeral",
-                        "--sandbox",
-                        "read-only",
-                        "--skip-git-repo-check",
-                        "--json",
-                        "--output-schema",
-                    ])
-                    .arg(schema);
-            }
             "claude" => {
                 process.args([
                     "--print",
@@ -126,9 +126,6 @@ impl EditorRun {
         if !model.is_empty() {
             process.arg("--model").arg(model);
         }
-        if tool == "codex" {
-            process.arg("-");
-        }
         let mut child = process
             .current_dir(scratch.path())
             .stdin(Stdio::piped())
@@ -139,7 +136,7 @@ impl EditorRun {
         let job = ProcessJob::for_child(&mut child).map_err(detail)?;
         Ok(Self {
             action: Arc::new(EditorAction {
-                job,
+                job: Some(job),
                 cancelled: AtomicBool::new(false),
             }),
             child,
@@ -165,8 +162,10 @@ impl EditorRun {
             let prompt = &self.prompt;
             let write = scope.spawn(move || input.write_all(prompt));
             let read = stdout.take(MAX_OUTPUT + 1).read_to_end(&mut output);
-            if read.is_err() || output.len() as u64 > MAX_OUTPUT {
-                self.action.job.stop();
+            if (read.is_err() || output.len() as u64 > MAX_OUTPUT)
+                && let Some(job) = &self.action.job
+            {
+                job.stop();
             }
             (
                 write
@@ -259,6 +258,10 @@ fn decode_response(tool: &str, output: &[u8]) -> Result<String> {
             .next_back(),
     }
     .ok_or("L’agent n’a pas renvoyé de réponse exploitable.")?;
+    decode_answer(&raw)
+}
+
+pub fn decode_answer(raw: &str) -> Result<String> {
     let raw = raw.trim();
     let unwrapped = raw
         .strip_prefix("```json")

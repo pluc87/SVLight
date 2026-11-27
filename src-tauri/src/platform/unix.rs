@@ -6,6 +6,26 @@ use std::process::Command;
 use crate::{Result, detail};
 use portable_pty::CommandBuilder;
 
+pub fn private_directory(path: &Path, create: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if create {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .or_else(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })?;
+    }
+    if !std::fs::symlink_metadata(path)?.file_type().is_dir() {
+        return Err(std::io::Error::other("Dossier de profil invalide."));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
 pub fn home_directory() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }

@@ -11,7 +11,7 @@ const liveChrome = [
   "#split-file", "#profiles-menu", "#agent-tabs", "#agent-chat-mode",
   "#close-agent", "#resume-agent", "#terminal-agent-actions",
   "#thread-run", "#thread-views", "#thread-member-hint", "#thread-existing",
-  "#thread-group-members", "#thread-messages", "#subagent-list",
+  "#thread-group-members", "#thread-messages",
   "#review-list", "#editor-action-form", "#editor-action-result",
   ...["codex", "vibe", "claude", "opencode"].flatMap((agent) => [
     agent === "codex" ? "#toggle-codex" : "#" + agent + "-toggle",
@@ -29,11 +29,11 @@ const opaqueContent = [
   ".message", ".history-row", ".session-tab > :first-child", "#editor-action-tabs",
   ".editor-answer", ".editor-question", ".review-location", ".review-preview",
   "#thread-group", ".linked-member > :first-child", ".linked-note-title",
-  ".linked-note-body", "#subagent-list details", "[data-i18n-content]",
+  ".linked-note-body", ".subagent-panel details", "[data-i18n-content]",
 ].join(",");
 
 const userOption = "option[value]:not([value=''])";
-const staticOptions = "#profiles-agent, #editor-action-agent, #codex-reviewer, #ui-language";
+const staticOptions = "#profiles-agent, #editor-action-agent, #codex-reviewer, #ui-language, #appearance-theme, #appearance-accent";
 const agentName = "(Codex|Vibe|Mistral Vibe|Claude Code|OpenCode|ZCode)";
 const agentLabels = [
   ["Démarrer " + agentName, "Start $1"],
@@ -84,7 +84,7 @@ function translatedValue(source, element, attribute = "") {
       if (!pattern.test(label)) return false;
       result = label.replace(pattern, replacement);
       return true;
-    })) return source.replace(label, result);
+    })) return source.replace(label, () => result);
     if (element.matches("#agent-tabs [data-agent]") && attribute === "title") {
       result = label.replace(/ · (Actif|Arrêté)$/, (_, state) => " · " + t(state));
     } else if (element.matches("[data-thread-view='members']")) {
@@ -107,7 +107,7 @@ function translatedValue(source, element, attribute = "") {
       result = label.replace(/^Profil : /, "Profile: ");
     }
   }
-  return result === label ? source : source.replace(label, result);
+  return result === label ? source : source.replace(label, () => result);
 }
 
 function translateProperty(node, element, name, value, apply) {

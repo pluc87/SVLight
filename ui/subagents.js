@@ -1,33 +1,74 @@
-export function subagents({ current, panel, list }) {
+import { button, element } from "./dom.js";
+import { t } from "./i18n.js";
+
+export function subagents({ current }) {
   const threads = new Map();
+  const views = new Map();
   let frame;
+  const statusLabels = {
+    pending: "En attente", in_progress: "En cours", running: "En cours",
+    completed: "Terminé", failed: "Échec", unknown: "État inconnu",
+  };
   const key = (agent, id) => JSON.stringify([agent, id]);
 
   function render() {
-    if (panel.hidden || frame) return;
+    if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = undefined;
-      if (panel.hidden) return;
-      const selected = current();
-      const records = selected && threads.get(key(selected.agent, selected.id));
-      const expanded = new Set([...list.querySelectorAll("details[open]")].map((node) => node.dataset.child));
-      if (!records?.size) {
-        list.textContent = selected ? "Aucun sous-agent signalé dans ce fil." : "Sélectionne un fil de conversation.";
-        return;
-      }
-      list.replaceChildren(...[...records.values()].map((record) => {
-        const details = document.createElement("details");
-        details.dataset.child = record.id;
-        details.open = expanded.has(record.id);
-        const summary = document.createElement("summary");
-        summary.textContent = [record.title || record.id, record.model, record.status].filter(Boolean).join(" · ");
-        const context = document.createElement("pre");
-        context.textContent = [record.description, record.text, record.result].filter(Boolean).join("\n\n")
-          || "Cet agent n’a transmis aucun extrait pour le moment.";
-        details.append(summary, context);
-        return details;
-      }));
+      for (const [agent, view] of views) renderView(agent, view);
     });
+  }
+
+  function renderView(agent, { panel, list, toggle }) {
+    const id = current(agent);
+    const records = id && threads.get(key(agent, id));
+    toggle.hidden = !id;
+    toggle.textContent = records?.size ? "♧ " + records.size : "♧";
+    toggle.title = toggle.ariaLabel = t("Sous-agents du fil", "Conversation subagents");
+    if (!id) panel.hidden = true;
+    toggle.setAttribute("aria-expanded", String(!panel.hidden));
+    if (panel.hidden) return;
+    const expanded = new Set([...list.querySelectorAll("details[open]")].map((node) => node.dataset.child));
+    if (!records?.size) {
+      list.textContent = t("Aucun sous-agent signalé dans ce fil.", "No subagents reported for this conversation.");
+      return;
+    }
+    list.replaceChildren(...[...records.values()].map((record) => {
+      const details = document.createElement("details");
+      details.dataset.child = record.id;
+      details.open = expanded.has(record.id);
+      const summary = document.createElement("summary");
+      const status = statusLabels[record.status];
+      summary.textContent = [record.title || record.id, record.model, status ? t(status) : record.status].filter(Boolean).join(" · ");
+      const context = document.createElement("pre");
+      context.textContent = [record.description, record.text, record.result].filter(Boolean).join("\n\n")
+        || t("Cet agent n’a transmis aucun extrait pour le moment.", "No excerpt reported by this agent yet.");
+      details.append(summary, context);
+      return details;
+    }));
+  }
+
+  function connect(agent, host) {
+    const panel = element("section", "", "agent-overlay subagent-panel");
+    const title = t("Sous-agents du fil", "Conversation subagents");
+    panel.ariaLabel = title;
+    panel.hidden = true;
+    const list = element("div");
+    const heading = element("div", "", "overlay-heading");
+    const toggle = button("♧", () => show(panel.hidden), "session-icon subagent-toggle", title);
+    toggle.hidden = true;
+    const close = button("×", () => { show(false); toggle.focus(); }, "icon", t("Fermer", "Close"));
+    function show(visible) {
+      panel.hidden = !visible;
+      renderView(agent, views.get(agent));
+      if (visible) close.focus();
+    }
+    heading.append(element("strong", title), close);
+    panel.append(heading, list);
+    panel.onkeydown = (event) => { if (event.key === "Escape") close.click(); };
+    host.querySelector(".session-bar").append(toggle);
+    host.append(panel);
+    views.set(agent, { panel, list, toggle });
   }
 
   function update(agent, entry) {
@@ -57,5 +98,14 @@ export function subagents({ current, panel, list }) {
       }
     }
   }
-  return { render, update, codex };
+  function disconnect(agent) {
+    const records = threads.get(key(agent, current(agent)));
+    for (const record of records?.values() || []) {
+      if (["pending", "in_progress", "running", "requires_action"].includes(record.status)) record.status = "unknown";
+    }
+    render();
+  }
+
+  document.addEventListener("vslight:languagechange", render);
+  return { render, update, codex, connect, disconnect };
 }

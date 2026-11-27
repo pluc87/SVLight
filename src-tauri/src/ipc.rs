@@ -5,6 +5,7 @@ pub fn workspace_operation(route: &str) -> bool {
         route,
         "files"
             | "files/watch"
+            | "files/create"
             | "files/quick"
             | "file"
             | "save"
@@ -12,6 +13,12 @@ pub fn workspace_operation(route: &str) -> bool {
             | "resolve-file"
             | "semantic-project"
             | "search"
+            | "history/list"
+            | "history/read"
+            | "image/preview"
+            | "history/restore"
+            | "replace/preview"
+            | "replace/apply"
             | "git"
             | "diff"
             | "stage"
@@ -25,27 +32,38 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
         route,
         "files"
             | "files/watch"
+            | "files/create"
             | "files/quick"
             | "file"
             | "save"
             | "review/export"
             | "resolve-file"
+            | "file/open-reference"
+            | "profile/shortcuts/read"
+            | "profile/shortcuts/save"
+            | "history/list"
+            | "history/read"
+            | "image/preview"
+            | "replace/preview"
+            | "replace/apply"
             | "semantic-project"
             | "search"
-            | "profile/identity"
-            | "profile/login"
-            | "profile/version"
     );
     let privileged = workspace_operation(route)
         || match route.split_once('/') {
+            Some(("profile", action)) => {
+                matches!(action, "select" | "identity" | "login" | "version")
+            }
             Some(("codex", action)) => matches!(
                 action,
                 "start"
                     | "stop"
                     | "prompt"
+                    | "steer"
                     | "interrupt"
                     | "approve"
                     | "models"
+                    | "usage"
                     | "sessions"
                     | "open"
                     | "history"
@@ -66,12 +84,40 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
                     | "approve"
             ),
             Some(("editor", action)) => matches!(action, "act" | "cancel" | "models"),
+            Some(("tasks", action)) => matches!(action, "list" | "run"),
             Some(("git", action)) => matches!(
                 action,
-                "branches" | "switch" | "pull" | "push" | "staged" | "gutter" | "hunk"
+                "branches"
+                    | "switch"
+                    | "pull"
+                    | "push"
+                    | "push/info"
+                    | "staged"
+                    | "gutter"
+                    | "hunk"
+                    | "commits"
+                    | "review"
+                    | "worktree/create"
+                    | "worktree/open"
+                    | "worktree/list"
+                    | "worktree/review"
+                    | "worktree/merge"
+                    | "conflicts"
+                    | "conflict"
+                    | "conflict/resolve"
+                    | "merge/finish"
+                    | "blame"
+                    | "cherry-pick"
+                    | "revert"
+                    | "stash/list"
+                    | "stash/push"
+                    | "stash/pop"
             ),
             Some(("review-turn", action)) => {
-                matches!(action, "start" | "finish" | "list" | "diff" | "decide")
+                matches!(
+                    action,
+                    "start" | "finish" | "list" | "diff" | "decide" | "restore-head"
+                )
             }
             Some(("terminal", action)) => {
                 matches!(action, "start" | "close" | "input" | "resize" | "elevated")
@@ -81,7 +127,10 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
                 "diff" | "environment" | "run" | "interrupt" | "stop"
             ),
             Some(("lsp", action)) => {
-                matches!(action, "start" | "stop" | "sync" | "query" | "close-file")
+                matches!(
+                    action,
+                    "start" | "stop" | "sync" | "query" | "close-file" | "environment"
+                )
             }
             _ => false,
         };
@@ -105,21 +154,55 @@ mod tests {
             "file",
             "save",
             "files/watch",
+            "files/create",
+            "history/list",
+            "history/read",
+            "image/preview",
+            "profile/shortcuts/read",
+            "profile/shortcuts/save",
+            "replace/preview",
+            "replace/apply",
+            "file/open-reference",
             "files/quick",
             "semantic-project",
             "search",
-            "profile/identity",
         ] {
             assert!(authorize(route, false).is_ok(), "{route}");
         }
         for route in [
+            "profile/select",
+            "history/restore",
+            "profile/identity",
+            "profile/login",
+            "profile/version",
             "git",
             "diff",
             "commit",
             "stage",
             "git/hunk",
             "git/push",
+            "git/push/info",
+            "git/worktree/create",
+            "git/worktree/open",
+            "git/worktree/list",
+            "git/worktree/review",
+            "git/worktree/merge",
+            "git/conflicts",
+            "git/conflict",
+            "git/conflict/resolve",
+            "git/merge/finish",
+            "tasks/list",
+            "tasks/run",
+            "git/commits",
+            "git/review",
+            "git/blame",
+            "git/cherry-pick",
+            "git/revert",
+            "git/stash/list",
+            "git/stash/push",
+            "git/stash/pop",
             "review-turn/decide",
+            "review-turn/restore-head",
             "terminal/start",
             "terminal/input",
             "terminal/elevated",
@@ -128,7 +211,10 @@ mod tests {
             "notebook/run",
             "notebook/diff",
             "lsp/start",
+            "lsp/environment",
             "codex/start",
+            "codex/usage",
+            "codex/steer",
             "claude/start",
             "vibe/prompt",
             "opencode/approve",

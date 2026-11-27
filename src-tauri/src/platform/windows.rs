@@ -116,6 +116,22 @@ pub fn shell() -> Result<CommandBuilder> {
     Ok(command)
 }
 
+pub fn private_directory(path: &Path, create: bool) -> std::io::Result<()> {
+    if create {
+        std::fs::create_dir(path).or_else(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })?;
+    }
+    if !std::fs::symlink_metadata(path)?.file_type().is_dir() {
+        return Err(std::io::Error::other("Dossier de profil invalide."));
+    }
+    Ok(())
+}
+
 pub fn pty_program(path: PathBuf) -> Result<CommandBuilder> {
     let extension = path
         .extension()

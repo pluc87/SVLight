@@ -9,40 +9,65 @@ use std::process::Stdio;
 use crate::{Result, cli_for_workspace, detail, required, scoped_command};
 
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
+const FILE_NOT_FOUND: &str = "Fichier introuvable.";
+const PRIVATE_PATHS: [&str; 4] = [".git", ".vslight-state", ".npm-cache", ".cargo-cache"];
 
 #[derive(Clone)]
 pub struct Workspace {
     pub root: PathBuf,
     pub git_enabled: bool,
     pub thread_file: PathBuf,
+    pub(crate) history_dir: PathBuf,
 }
 
 impl Workspace {
     pub fn open(path: &Path, data: &Path) -> Result<Self> {
-        let mut root = dunce::canonicalize(path).map_err(detail)?;
+        let root = dunce::canonicalize(path).map_err(detail)?;
         if !root.is_dir() {
             return Err("Choisis un dossier de travail.".into());
         }
-        let repository = root
-            .ancestors()
-            .find(|directory| {
-                fs::symlink_metadata(directory.join(".git"))
-                    .is_ok_and(|entry| entry.file_type().is_dir() || entry.file_type().is_file())
-            })
-            .map(Path::to_path_buf);
-        let git_enabled = repository.is_some();
-        if let Some(repository) = repository {
-            root = repository;
-        }
+        let git_enabled = fs::symlink_metadata(root.join(".git"))
+            .is_ok_and(|entry| entry.file_type().is_dir() || entry.file_type().is_file());
         let thread_file = data.join(format!(
             "{}.thread",
             version(root.as_os_str().as_encoded_bytes())
         ));
+        let history_dir = data
+            .join("local-history")
+            .join(version(root.as_os_str().as_encoded_bytes()));
         Ok(Self {
             root,
             git_enabled,
             thread_file,
+            history_dir,
         })
+    }
+
+    pub fn parent_repository(
+        &self,
+        data: &Path,
+        jobs: &crate::process_job::CommandJobs,
+    ) -> Option<Self> {
+        if self.git_enabled {
+            return None;
+        }
+        let home =
+            crate::platform::home_directory().and_then(|path| dunce::canonicalize(path).ok());
+        for parent in self.root.ancestors().skip(1) {
+            if parent.parent().is_none() || home.as_deref() == Some(parent) {
+                break;
+            }
+            let candidate = Workspace::open(parent, data).ok()?;
+            if !candidate.git_enabled {
+                continue;
+            }
+            let top =
+                crate::git_workflow::command(jobs, &self.root, &["rev-parse", "--show-toplevel"])
+                    .ok()?;
+            let actual = dunce::canonicalize(top.trim_end_matches(['\r', '\n'])).ok()?;
+            return (actual == candidate.root).then_some(candidate);
+        }
+        None
     }
 
     pub fn info(&self) -> Value {
@@ -79,7 +104,7 @@ impl Workspace {
         ) {
             return Err("Chemin invalide.".into());
         }
-        let path = dunce::canonicalize(self.root.join(relative)).map_err(detail)?;
+        let path = dunce::canonicalize(self.root.join(relative)).map_err(file_error)?;
         self.relative(&path)?;
         Ok(path)
     }
@@ -89,13 +114,85 @@ impl Workspace {
             .strip_prefix(&self.root)
             .map_err(|_| "Chemin hors du dossier de travail.")?;
         if inside.iter().any(|part| {
-            [".git", ".vslight-state", ".npm-cache", ".cargo-cache"]
+            PRIVATE_PATHS
                 .iter()
                 .any(|reserved| part.eq_ignore_ascii_case(reserved))
         }) {
             return Err("Chemin hors du dossier de travail.".into());
         }
         Ok(inside)
+    }
+
+    pub fn reference_path(
+        &self,
+        name: &str,
+        from: Option<&str>,
+        allow_external: bool,
+    ) -> Result<PathBuf> {
+        let path = Path::new(name);
+        if name.is_empty()
+            || name.len() > 8192
+            || name.starts_with("//")
+            || name.contains('\\')
+            || name.chars().any(char::is_control)
+            || path.components().any(|part| match part {
+                Component::Normal(part) => {
+                    part.to_string_lossy().contains(':')
+                        || PRIVATE_PATHS
+                            .iter()
+                            .any(|reserved| part.eq_ignore_ascii_case(reserved))
+                }
+                Component::Prefix(_) | Component::RootDir => !path.is_absolute(),
+                _ => false,
+            })
+        {
+            return Err("Lien de fichier invalide.".into());
+        }
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(source) = from {
+            self.local_path(source)?
+                .parent()
+                .ok_or("Dossier source introuvable.")?
+                .join(path)
+        } else {
+            self.root.join(path)
+        };
+        if !allow_external {
+            let relative = self.relative(&candidate)?;
+            let mut depth = 0usize;
+            for component in relative.components() {
+                match component {
+                    Component::Normal(_) => depth += 1,
+                    Component::ParentDir => {
+                        depth = depth
+                            .checked_sub(1)
+                            .ok_or("Lien hors du dossier de travail.")?
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let file =
+            dunce::canonicalize(candidate).map_err(|_| "Le fichier du lien est introuvable.")?;
+        if !allow_external {
+            self.relative(&file)?;
+        }
+        if !file.is_file()
+            || file.components().any(|part| match part {
+                Component::Normal(part) => PRIVATE_PATHS
+                    .iter()
+                    .any(|reserved| part.eq_ignore_ascii_case(reserved)),
+                _ => false,
+            })
+        {
+            return Err("Ce lien ne désigne pas un fichier que SVLight peut ouvrir.".into());
+        }
+        Ok(file)
+    }
+
+    pub fn reference_name(&self, path: &Path) -> Result<String> {
+        Ok(self.relative(path)?.to_string_lossy().replace('\\', "/"))
     }
 
     pub fn watch_path(&self, name: &str) -> Result<(PathBuf, PathBuf)> {
@@ -108,6 +205,9 @@ impl Workspace {
         let parent = self.local_path(parent)?;
         let file = parent.join(leaf);
         self.relative(&file)?;
+        if fs::symlink_metadata(&file).is_ok_and(|entry| entry.file_type().is_symlink()) {
+            self.relative(&dunce::canonicalize(&file).map_err(file_error)?)?;
+        }
         if name.contains(':')
             || !path
                 .components()
@@ -218,7 +318,7 @@ impl Workspace {
         Ok(json!({ "files": names, "truncated": visited >= LIMIT || names.len() >= LIMIT }))
     }
 
-    fn save(&self, body: &Value) -> Result<Value> {
+    pub(crate) fn save(&self, body: &Value) -> Result<Value> {
         let path = self.local_path(required(body, "name")?)?;
         let text = required(body, "text")?;
         if text.len() as u64 > file_limit(&path) {
@@ -232,14 +332,68 @@ impl Workspace {
             .set_permissions(path.metadata().map_err(detail)?.permissions())
             .map_err(detail)?;
         temporary.write_all(text.as_bytes()).map_err(detail)?;
-        if read_text(&path)?.1 != required(body, "version")? {
+        let (previous, previous_version) = read_text(&path)?;
+        let expected = required(body, "version")?;
+        if previous_version != expected {
             return Err(
                 "Le fichier a changé sur disque. Utilise Comparer pour reprendre tes modifications."
                     .into(),
             );
         }
-        temporary.persist(&path).map_err(detail)?;
+        if previous != text {
+            crate::local_history::record(self, &self.reference_name(&path)?, &previous)?;
+            if read_text(&path)?.1 != expected {
+                return Err("Le fichier a changé pendant l’enregistrement.".into());
+            }
+            temporary.persist(&path).map_err(detail)?;
+        }
         Ok(json!({ "version": version(text.as_bytes()) }))
+    }
+
+    fn create_entry(&self, body: &Value) -> Result<Value> {
+        let name = required(body, "name")?;
+        if name.contains('\\') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err("Chemin invalide.".into());
+        }
+        let (parent, path) = self.watch_path(name)?;
+        let leaf = path
+            .file_name()
+            .and_then(|part| part.to_str())
+            .ok_or("Nom invalide.")?;
+        if leaf.ends_with(['.', ' '])
+            || leaf
+                .chars()
+                .any(|ch| ch.is_control() || "<>\"|?*".contains(ch))
+        {
+            return Err("Nom de fichier ou de dossier invalide.".into());
+        }
+        let result = match required(body, "kind")? {
+            "directory" => fs::create_dir(path),
+            "file" => {
+                let text = required(body, "text")?;
+                if text.len() as u64 > file_limit(&path) {
+                    return Err("Fichier trop volumineux pour l’éditeur.".into());
+                }
+                let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(detail)?;
+                temporary.write_all(text.as_bytes()).map_err(detail)?;
+                temporary
+                    .persist_noclobber(path)
+                    .map(|_| ())
+                    .map_err(|error| error.error)
+            }
+            _ => return Err("Type d’entrée inconnu.".into()),
+        };
+        result.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                "Ce nom est déjà utilisé.".into()
+            } else {
+                detail(error)
+            }
+        })?;
+        Ok(json!({
+            "name": name,
+            "version": body["text"].as_str().map(|text| version(text.as_bytes())),
+        }))
     }
 
     fn export_review(&self, body: &Value) -> Result<Value> {
@@ -281,12 +435,16 @@ impl Workspace {
     }
 
     pub fn request(&self, route: &str, params: &Value, body: &Value) -> Result<Value> {
+        if !self.git_enabled && matches!(route, "diff" | "stage" | "unstage" | "commit") {
+            return Err("Ce dossier ne contient pas de dépôt Git.".into());
+        }
         match route {
             "files" => self.files(params["name"].as_str().unwrap_or_default()),
-            "file" => {
-                let (text, version) = self.read(required(params, "name")?)?;
-                Ok(json!({ "text": text, "version": version }))
-            }
+            "file" => match self.read(required(params, "name")?) {
+                Ok((text, version)) => Ok(json!({ "text": text, "version": version })),
+                Err(error) if params["disk"] == "1" && error == FILE_NOT_FOUND => Ok(Value::Null),
+                Err(error) => Err(error),
+            },
             "resolve-file" => {
                 let path = Path::new(required(body, "name")?);
                 if !crate::platform::same_volume(path, &self.root) {
@@ -302,6 +460,14 @@ impl Workspace {
                 Ok(json!(relative.to_string_lossy().replace('\\', "/")))
             }
             "save" => self.save(body),
+            "history/list" | "history/read" | "history/restore" => {
+                crate::local_history::request(self, route, body)
+            }
+            "replace/preview" | "replace/apply" => {
+                crate::project_replace::request(self, route, body)
+            }
+            "files/create" => self.create_entry(body),
+            "image/preview" => crate::image_preview::request(self, body),
             "review/export" => self.export_review(body),
             "search" => self.search(body),
             "semantic-project" => self.semantic_project(required(body, "name")?),
@@ -435,7 +601,14 @@ impl Workspace {
                 }))
             })
             .collect();
-        Ok(json!({ "enabled": true, "branch": branch, "changes": changes }))
+        let merge_in_progress = git(
+            &self.root,
+            &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+        )
+        .is_ok();
+        Ok(
+            json!({ "enabled": true, "branch": branch, "changes": changes, "mergeInProgress": merge_in_progress }),
+        )
     }
 
     fn semantic_project(&self, source: &str) -> Result<Value> {
@@ -668,9 +841,17 @@ pub(crate) fn version(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn file_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        FILE_NOT_FOUND.into()
+    } else {
+        detail(error)
+    }
+}
+
 fn read_text(path: &Path) -> Result<(String, String)> {
     let limit = file_limit(path);
-    let file = fs::File::open(path).map_err(detail)?;
+    let file = fs::File::open(path).map_err(file_error)?;
     let metadata = file.metadata().map_err(detail)?;
     if !metadata.is_file() || metadata.len() > limit {
         return Err("Fichier trop volumineux pour l’éditeur.".into());
@@ -688,7 +869,7 @@ fn read_text(path: &Path) -> Result<(String, String)> {
     Ok((text, version))
 }
 
-fn file_limit(path: &Path) -> u64 {
+pub(crate) fn file_limit(path: &Path) -> u64 {
     if path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -726,6 +907,34 @@ pub(crate) fn git_command(root: &Path) -> Result<std::process::Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_the_selected_directory_inside_a_parent_repository() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repository");
+        let selected = root.join("notes");
+        fs::create_dir_all(&selected).unwrap();
+        git(&root, &["init", "-b", "main"]).unwrap();
+        let repository = Workspace::open(&root, fixture.path()).unwrap();
+        let workspace = Workspace::open(&selected, fixture.path()).unwrap();
+
+        assert_eq!(workspace.root, dunce::canonicalize(selected).unwrap());
+        assert!(repository.git_enabled);
+        assert!(!workspace.git_enabled);
+        let suggested = workspace
+            .parent_repository(fixture.path(), &crate::process_job::CommandJobs::default())
+            .unwrap();
+        assert_eq!(suggested.root, repository.root);
+        assert_ne!(
+            workspace.trust_file(fixture.path()),
+            repository.trust_file(fixture.path())
+        );
+        assert!(
+            workspace
+                .request("commit", &Value::Null, &json!({"text":"test"}))
+                .is_err()
+        );
+    }
 
     #[test]
     fn rejects_paths_outside_the_workspace_and_private_state() {
@@ -784,5 +993,70 @@ mod tests {
                 .is_err()
         );
         assert_eq!(workspace.read("main.ts").unwrap().0, "hello");
+    }
+
+    #[test]
+    fn creates_entries_inside_the_workspace_without_overwriting() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let workspace = Workspace::open(&root, fixture.path()).unwrap();
+        workspace
+            .create_entry(&json!({ "kind": "directory", "name": "notes" }))
+            .unwrap();
+        let new_file = |name, text| json!({ "kind": "file", "name": name, "text": text });
+        workspace
+            .create_entry(&new_file("notes/main.md", "original"))
+            .unwrap();
+        assert!(
+            workspace
+                .create_entry(&new_file("notes/main.md", "other"))
+                .is_err()
+        );
+        assert_eq!(workspace.read("notes/main.md").unwrap().0, "original");
+        for name in [
+            "../outside.md",
+            ".git",
+            "notes/.vslight-state",
+            "notes/main.md:stream",
+        ] {
+            assert!(
+                workspace.create_entry(&new_file(name, "")).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_links_relative_to_the_source_file_or_workspace() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("workspace");
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("guide.md"), "").unwrap();
+        fs::write(root.join("config.txt"), "").unwrap();
+        let other = fixture.path().join("external.md");
+        fs::write(&other, "").unwrap();
+        let workspace = Workspace::open(&root, fixture.path()).unwrap();
+        let internal = workspace
+            .reference_path("../config.txt", Some("docs/guide.md"), false)
+            .unwrap();
+        assert_eq!(workspace.reference_name(&internal).unwrap(), "config.txt");
+        assert!(
+            workspace
+                .reference_path("../external.md", None, false)
+                .is_err()
+        );
+        let external = workspace
+            .reference_path("../external.md", None, true)
+            .unwrap();
+        assert_eq!(external, dunce::canonicalize(other).unwrap());
+        assert!(workspace.reference_name(&external).is_err());
+        assert!(
+            workspace
+                .reference_path(".git/config", None, false)
+                .is_err()
+        );
+        assert!(workspace.reference_path("missing.md", None, false).is_err());
     }
 }

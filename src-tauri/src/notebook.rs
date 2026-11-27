@@ -27,25 +27,32 @@ struct PendingCell {
     outputs: Vec<Value>,
 }
 
-pub fn project_python(cwd: &Path, root: &Path) -> Option<PathBuf> {
+pub fn project_environments<'a>(
+    cwd: &'a Path,
+    root: &'a Path,
+) -> impl Iterator<Item = (String, PathBuf)> + 'a {
     cwd.ancestors()
-        .take_while(|path| path.starts_with(root))
-        .find_map(|directory| {
-            let venv = directory.join(".venv");
+        .take_while(move |path| path.starts_with(root))
+        .flat_map(|directory| [".venv", "venv", "env"].map(|name| directory.join(name)))
+        .filter_map(move |venv| {
+            if !dunce::canonicalize(&venv).ok()?.starts_with(root) {
+                return None;
+            }
             let executable = platform::venv_python(&venv);
+            let name = venv.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
             (venv.join("pyvenv.cfg").is_file() && platform::executable(&executable))
-                .then_some(executable)
+                .then_some((name, executable))
         })
 }
 
 pub struct Notebook {
     pub kernel: String,
-    pub project: bool,
+    pub environment: Option<String>,
     pub alive: AtomicBool,
     ended: AtomicBool,
     input: Mutex<Option<ChildStdin>>,
     pending: Mutex<Option<PendingCell>>,
-    job: ProcessJob,
+    job: Arc<ProcessJob>,
 }
 
 impl Notebook {
@@ -55,7 +62,7 @@ impl Notebook {
         root: &Path,
         name: String,
         kernel: &str,
-        project: bool,
+        environment: Option<&str>,
     ) -> Result<Arc<Self>> {
         if kernel.len() > 80
             || kernel.is_empty()
@@ -65,8 +72,11 @@ impl Notebook {
         {
             return Err("Nom de noyau Jupyter invalide.".into());
         }
-        let executable = if project {
-            project_python(cwd, root).ok_or("Aucun Python trouvé dans le .venv du projet.")?
+        let executable = if let Some(name) = environment {
+            project_environments(cwd, root)
+                .find(|(id, _)| name == "project" || id == name)
+                .map(|(_, executable)| executable)
+                .ok_or("L’environnement Python sélectionné est introuvable.")?
         } else if let Some(path) = std::env::var_os("SVLIGHT_PYTHON") {
             checked_executable(path, Some(root))
                 .ok_or("Le chemin configuré dans SVLIGHT_PYTHON est invalide.")?
@@ -75,6 +85,7 @@ impl Notebook {
                 .or_else(|| cli_for_workspace("python3", Some(root)))
                 .ok_or("Python est introuvable. Configure SVLIGHT_PYTHON pour lancer un noyau Jupyter.")?
         };
+        let project = environment.is_some();
         let mut child = scoped_command(executable, root)
             .args([
                 "-P",
@@ -92,11 +103,11 @@ impl Notebook {
             .stderr(Stdio::null())
             .spawn()
             .map_err(detail)?;
-        let job = ProcessJob::for_child(&mut child).map_err(detail)?;
+        let job = Arc::new(ProcessJob::for_child(&mut child).map_err(detail)?);
         let output = child.stdout.take().ok_or("Sortie Jupyter indisponible.")?;
         let service = Arc::new(Self {
             kernel: kernel.into(),
-            project,
+            environment: environment.map(str::to_owned),
             alive: AtomicBool::new(true),
             ended: AtomicBool::new(false),
             input: Mutex::new(child.stdin.take()),
@@ -179,11 +190,12 @@ impl Notebook {
     fn send(&self, message: Value) -> Result<()> {
         let mut input = self.input.lock().unwrap();
         let stream = input.as_mut().ok_or("Le noyau Jupyter est arrêté.")?;
-        serde_json::to_writer(&mut *stream, &message).map_err(detail)?;
-        stream
-            .write_all(b"\n")
-            .and_then(|_| stream.flush())
-            .map_err(detail)
+        let mut packet = serde_json::to_vec(&message).map_err(detail)?;
+        packet.push(b'\n');
+        crate::process_job::with_deadline(&self.job, Duration::from_secs(5), || {
+            stream.write_all(&packet).and_then(|_| stream.flush())
+        })
+        .map_err(detail)
     }
 
     pub fn run(&self, body: &Value) -> Result<Value> {
@@ -211,11 +223,39 @@ impl Notebook {
             self.pending.lock().unwrap().take();
             return Err(error);
         }
-        rx.recv().map_err(detail)?
+        match rx.recv_timeout(Duration::from_secs(30 * 60)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.job.stop();
+                Err("Le noyau Jupyter a été arrêté après 30 minutes sans fin d’exécution.".into())
+            }
+            Err(error) => Err(detail(error)),
+        }
     }
 
-    pub fn interrupt(&self) -> Result<Value> {
+    pub fn interrupt(self: &Arc<Self>) -> Result<Value> {
+        let id = self
+            .pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|cell| cell.id.clone());
         self.send(json!({"method":"interrupt"}))?;
+        if let Some(id) = id {
+            let client = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(5));
+                if client
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|cell| cell.id == id)
+                {
+                    client.job.stop();
+                }
+            });
+        }
         Ok(Value::Null)
     }
 

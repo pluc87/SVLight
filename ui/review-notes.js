@@ -1,4 +1,5 @@
-const $ = (id) => document.getElementById(id);
+import { $, button, confirmAction } from "./dom.js";
+import { t } from "./i18n.js";
 const excerptWidth = 240;
 const excerptLimit = 14;
 
@@ -106,7 +107,8 @@ export function reviewNotes({ root, reveal, saveReport, mark, canAnnotate, repor
       change.textContent = "Modifier";
       change.setAttribute("aria-label", "Modifier la note " + position(note));
       change.onclick = () => edit(note);
-      row.append(link, preview, change);
+      row.append(link, preview, change, button("×", () => remove(note), "review-delete",
+        t("Supprimer la note", "Delete note") + " · " + position(note)));
       if (note.thread && sendReview) {
         const send = document.createElement("button");
         send.type = "button";
@@ -174,15 +176,15 @@ export function reviewNotes({ root, reveal, saveReport, mark, canAnnotate, repor
       render();
     } catch (error) { report(error); }
   };
-  $("review-delete").onclick = async () => {
-    const current = editing;
-    if (!current?.id) return;
+  async function remove(note) {
+    if (!note?.id || !await confirmAction(t("Supprimer cette note de revue ?", "Delete this review note?"))) return;
     try {
-      await save((entries) => entries.filter(({ id }) => id !== current.id));
-      if (editing === current) editing = undefined;
+      await save((entries) => entries.filter(({ id }) => id !== note.id));
+      if (editing?.id === note.id) editing = undefined;
       render();
     } catch (error) { report(error); }
-  };
+  }
+  $("review-delete").onclick = () => remove(editing);
   $("review-export").onclick = async () => {
     if (!notes.length || exporting) return;
     exporting = true;

@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use crate::{
     Result, detail,
-    git_workflow::hunks,
+    git_workflow::{ancestor, clean, command, hunks},
     process_job::CommandJobs,
     required,
     workspace::{Workspace, git, git_command},
@@ -56,6 +56,14 @@ impl TurnActivity {
         flags.load(Ordering::Relaxed)
     }
 
+    fn has_active(&self, root: &Path) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(root)
+            .is_some_and(|active| active.iter().any(|flag| flag.strong_count() > 0))
+    }
+
     pub fn editor_saved(&self, root: &Path) {
         if let Some(active) = self.0.lock().unwrap().get(root) {
             for flag in active.iter().filter_map(Weak::upgrade) {
@@ -80,6 +88,7 @@ enum BaselineFile {
 
 struct Baseline {
     head: String,
+    branch: String,
     dirty: HashMap<String, BaselineFile>,
     flags: Arc<AtomicU8>,
 }
@@ -91,6 +100,8 @@ pub struct TurnReviews {
 }
 
 struct Review {
+    history: Value,
+    branch: String,
     files: HashMap<String, Change>,
     skipped: usize,
     flags: u8,
@@ -183,12 +194,12 @@ fn base(workspace: &Workspace, commit: &str, name: &str, jobs: &CommandJobs) -> 
     }
     let mut command = git_command(&workspace.root)?;
     let output = jobs
-        .output(command.current_dir(&workspace.root).args([
-            "cat-file",
-            "--filters",
-            &format!("--path={name}"),
-            &spec,
-        ]))
+        .output_limited(
+            command
+                .current_dir(&workspace.root)
+                .args(["cat-file", "blob", &spec]),
+            MAX_BYTES + 1,
+        )
         .map_err(detail)?;
     if !output.status.success() || output.stdout.len() > MAX_BYTES {
         return Err("Contenu de référence indisponible.".into());
@@ -245,6 +256,16 @@ fn patch(
                 new: block_range(fields.next()?)?,
                 decision: None,
             })
+        })
+        .collect();
+    let name: String = name
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                '�'
+            } else {
+                character
+            }
         })
         .collect();
     let text = format!(
@@ -333,6 +354,35 @@ fn restore(
     }
 }
 
+fn history_change(
+    workspace: &Workspace,
+    jobs: &CommandJobs,
+    baseline: &Baseline,
+    current: &str,
+) -> Result<Value> {
+    if baseline.head.is_empty() || current.is_empty() || baseline.head == current {
+        return Ok(Value::Null);
+    }
+    let root = &workspace.root;
+    let commits = |from: &str, to: &str| {
+        command(
+            jobs,
+            root,
+            &["log", "-20", "--format=%h %s", &format!("{from}..{to}")],
+        )
+    };
+    let rewritten = !ancestor(jobs, root, &baseline.head, current)?;
+    let branch = command(jobs, root, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_default();
+    Ok(json!({
+        "before": baseline.head,
+        "after": current,
+        "removed": commits(current, &baseline.head)?,
+        "added": commits(&baseline.head, current)?,
+        "rewritten": rewritten,
+        "restorable": !baseline.branch.is_empty() && branch.trim() == baseline.branch,
+    }))
+}
+
 impl TurnReviews {
     pub fn request(
         &mut self,
@@ -343,12 +393,18 @@ impl TurnReviews {
         activity: &TurnActivity,
     ) -> Result<Value> {
         let id = required(body, "id")?;
-        if id.len() > 64 || id.is_empty() {
+        if id.len() > 64
+            || id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
             return Err("Tour invalide.".into());
         }
         if !workspace.git_enabled {
             return Ok(Value::Null);
         }
+        let backup = format!("refs/svlight/turn-{id}");
         match route {
             "review-turn/start" => {
                 if self.pending.len() >= 8 || self.pending.contains_key(id) {
@@ -357,6 +413,11 @@ impl TurnReviews {
                 let mut dirty = HashMap::new();
                 let mut bytes = 0;
                 let flags = activity.begin(&workspace.root);
+                let start = head(workspace);
+                let branch = command(jobs, &workspace.root, &["symbolic-ref", "--quiet", "HEAD"])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
                 let names = paths(workspace)?;
                 for (index, name) in names.into_iter().enumerate() {
                     let saved = if index < MAX_FILES
@@ -370,10 +431,14 @@ impl TurnReviews {
                     };
                     dirty.insert(name, saved);
                 }
+                if !start.is_empty() {
+                    command(jobs, &workspace.root, &["update-ref", &backup, &start, ""])?;
+                }
                 self.pending.insert(
                     id.into(),
                     Baseline {
-                        head: head(workspace),
+                        head: start,
+                        branch,
                         dirty,
                         flags,
                     },
@@ -413,6 +478,8 @@ impl TurnReviews {
                     names.extend(changed.split_terminator('\0').map(str::to_owned));
                 }
                 let mut review = Review {
+                    history: history_change(workspace, jobs, &baseline, &current_head)?,
+                    branch: baseline.branch,
                     files: HashMap::new(),
                     skipped: 0,
                     flags,
@@ -466,18 +533,51 @@ impl TurnReviews {
                 }
                 self.request(workspace, "review-turn/list", body, jobs, activity)
             }
-            "review-turn/list" | "review-turn/diff" | "review-turn/decide" => {
+            "review-turn/list"
+            | "review-turn/diff"
+            | "review-turn/decide"
+            | "review-turn/restore-head" => {
                 let (_, review) = self
                     .completed
                     .iter_mut()
                     .find(|(key, _)| key == id)
                     .ok_or("Cette revue a expiré.")?;
+                if route == "review-turn/restore-head" {
+                    if body["confirmed"] != true
+                        || review.history["restorable"] != true
+                        || activity.has_active(&workspace.root)
+                    {
+                        return Err(
+                            "Confirme la restauration et attends la fin des tours actifs.".into(),
+                        );
+                    }
+                    let root = &workspace.root;
+                    clean(jobs, root)?;
+                    let branch = command(jobs, root, &["symbolic-ref", "--quiet", "HEAD"])?;
+                    let reference = command(jobs, root, &["rev-parse", "--verify", &backup])?;
+                    if review.history["before"] != reference.trim()
+                        || review.history["after"] != head(workspace)
+                        || review.branch != branch.trim()
+                    {
+                        return Err(
+                            "La branche, le HEAD ou la sauvegarde a changé depuis le tour.".into(),
+                        );
+                    }
+                    let recovery = format!("refs/svlight/restored-{id}");
+                    let previous = review.history["after"]
+                        .as_str()
+                        .ok_or("Commit après le tour indisponible.")?;
+                    command(jobs, root, &["update-ref", &recovery, previous])?;
+                    command(jobs, root, &["reset", "--keep", reference.trim()])?;
+                    review.history["restorable"] = Value::Bool(false);
+                    return Ok(Value::Null);
+                }
                 if route == "review-turn/list" {
                     let mut names: Vec<_> = review.files.keys().collect();
                     names.sort_unstable();
                     return Ok(
                         json!({"files":names.into_iter().map(|name| review.files[name].info(name, false)).collect::<Vec<_>>(),
-                            "skipped":review.skipped, "overlap": review.flags & OVERLAP != 0, "editorWrite": review.flags & EDITOR_WRITE != 0}),
+                            "history":review.history, "skipped":review.skipped, "overlap": review.flags & OVERLAP != 0, "editorWrite": review.flags & EDITOR_WRITE != 0}),
                     );
                 }
                 let name = required(body, "name")?;
@@ -489,8 +589,10 @@ impl TurnReviews {
                     return Ok(change.info(name, true));
                 }
                 let accept = body["accept"].as_bool().ok_or("Décision invalide.")?;
-                if !accept && review.flags != 0 && body["allowMixed"] != true {
-                    return Err("Confirme l’annulation d’un changement qui peut provenir d’une autre source.".into());
+                if !accept && body["confirmUnattributed"] != true {
+                    return Err(
+                        "Confirme l’annulation de ce changement dont l’auteur est inconnu.".into(),
+                    );
                 }
                 if let Some(index) = body["block"].as_u64() {
                     let index = index as usize;
@@ -527,6 +629,82 @@ impl TurnReviews {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn protects_and_restores_rewritten_history_only_from_a_clean_tree() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-b", "main"]).unwrap();
+        git(&root, &["config", "user.name", "Fixture"]).unwrap();
+        git(&root, &["config", "user.email", "fixture@example.invalid"]).unwrap();
+        git(&root, &["commit", "--allow-empty", "-m", "Before"]).unwrap();
+        let workspace = Workspace::open(&root, fixture.path()).unwrap();
+        let jobs = CommandJobs::default();
+        let activity = TurnActivity::default();
+        let mut reviews = TurnReviews::default();
+        let before = head(&workspace);
+        let body = json!({"id":"rewrite","confirmed":true});
+        reviews
+            .request(&workspace, "review-turn/start", &body, &jobs, &activity)
+            .unwrap();
+        assert_eq!(
+            git(&root, &["rev-parse", "refs/svlight/turn-rewrite"])
+                .unwrap()
+                .trim(),
+            before
+        );
+        git(
+            &root,
+            &["commit", "--amend", "--allow-empty", "-m", "After"],
+        )
+        .unwrap();
+        let result = reviews
+            .request(&workspace, "review-turn/finish", &body, &jobs, &activity)
+            .unwrap();
+        assert_eq!(result["history"]["rewritten"], true);
+        assert!(
+            result["history"]["removed"]
+                .as_str()
+                .unwrap()
+                .contains("Before")
+        );
+        assert!(
+            result["history"]["added"]
+                .as_str()
+                .unwrap()
+                .contains("After")
+        );
+        fs::write(root.join("untracked.txt"), "keep").unwrap();
+        assert!(
+            reviews
+                .request(
+                    &workspace,
+                    "review-turn/restore-head",
+                    &body,
+                    &jobs,
+                    &activity
+                )
+                .is_err()
+        );
+        fs::remove_file(root.join("untracked.txt")).unwrap();
+        let after = head(&workspace);
+        reviews
+            .request(
+                &workspace,
+                "review-turn/restore-head",
+                &body,
+                &jobs,
+                &activity,
+            )
+            .unwrap();
+        assert_eq!(head(&workspace), before);
+        assert_eq!(
+            git(&root, &["rev-parse", "refs/svlight/restored-rewrite"])
+                .unwrap()
+                .trim(),
+            after
+        );
+    }
     use super::*;
 
     #[test]

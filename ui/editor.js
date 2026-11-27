@@ -1,16 +1,58 @@
 import { autocompletion, closeBrackets, closeBracketsKeymap, completeAnyWord, completionKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment } from "@codemirror/commands";
 import { bracketMatching, ensureSyntaxTree, foldGutter, foldKeymap, HighlightStyle, indentOnInput, language as activeLanguage, LanguageDescription, syntaxHighlighting } from "@codemirror/language";
-import { linter, lintGutter, lintKeymap } from "@codemirror/lint";
+import { forEachDiagnostic, linter, lintGutter, lintKeymap, openLintPanel } from "@codemirror/lint";
 import { languageFor } from "./language-services.js";
-import { gotoLine, highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
+import { gotoLine, highlightSelectionMatches, search, searchKeymap, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
 import { Compartment, EditorState, RangeSet, StateEffect, StateField, Text } from "@codemirror/state";
-import { EditorView, GutterMarker, crosshairCursor, drawSelection, highlightActiveLine, highlightActiveLineGutter, hoverTooltip, keymap, lineNumberMarkers, lineNumbers, rectangularSelection } from "@codemirror/view";
+import { EditorView, GutterMarker, crosshairCursor, drawSelection, gutter, highlightActiveLine, highlightActiveLineGutter, hoverTooltip, keymap, lineNumberMarkers, lineNumbers, rectangularSelection } from "@codemirror/view";
 import { languages } from "@codemirror/language-data";
 import { tags } from "@lezer/highlight";
 import { codeActionHandlers, editorMenu, focusReplace, navigateSymbol, projectSearchHandlers, reviewHandlers, semanticNavigationHandlers } from "./editor-menu.js";
 import { symbolOutline } from "./editor-symbols.js";
 import { reviewLine } from "./review-notes.js";
+import { secretMask } from "./secret-mask.js";
+import { secretsEnabled } from "./appearance.js";
+import { shortcut } from "./shortcuts.js";
+
+const shortcutKeys = new Compartment();
+function personalizedKeys() {
+  return keymap.of([
+    { key: shortcut("occurrence"), run: selectNextOccurrence, preventDefault: true },
+    { key: shortcut("allOccurrences"), run: selectSelectionMatches, preventDefault: true },
+    { key: shortcut("gotoLine"), run: gotoLine, preventDefault: true },
+  ]);
+}
+
+export function refreshShortcuts(view) {
+  view.dispatch({ effects: shortcutKeys.reconfigure(personalizedKeys()) });
+}
+
+const setBlame = StateEffect.define();
+const blameMarkers = StateField.define({
+  create: () => RangeSet.empty,
+  update(markers, transaction) {
+    const effect = transaction.effects.find((entry) => entry.is(setBlame));
+    if (effect) return effect.value;
+    return transaction.docChanged ? RangeSet.empty : markers;
+  },
+});
+class BlameMarker extends GutterMarker {
+  constructor(value) { super(); this.value = value; }
+  toDOM() {
+    const node = document.createElement("span");
+    const { author, id, summary } = this.value;
+    node.textContent = "·";
+    node.title = [author, id.slice(0, 9), summary].filter(Boolean).join(" · ");
+    return node;
+  }
+}
+
+export function markBlame(view, values) {
+  const rows = values.filter((row) => Number.isInteger(row.line) && row.line > 0 && row.line <= view.state.doc.lines)
+    .map((row) => new BlameMarker(row).range(view.state.doc.line(row.line).from));
+  view.dispatch({ effects: setBlame.of(RangeSet.of(rows, true)) });
+}
 
 class ReviewMarker extends GutterMarker {
   elementClass = "cm-reviewed-line";
@@ -83,8 +125,10 @@ function lspFeatures(query) {
       .map((item) => {
         const text = item.textEdit?.newText ?? item.insertText ?? item.label;
         const range = item.textEdit?.range ?? item.textEdit?.insert;
+        const original = context.state.doc;
         return { label: item.label, detail: item.detail?.slice?.(0, 100),
           apply(view, _, from, to) {
+            if (range && view.state.doc !== original) return;
             const start = lspOffset(view.state.doc, range?.start) ?? from;
             const end = lspOffset(view.state.doc, range?.end) ?? to;
             if (start <= end && typeof text === "string") {
@@ -119,9 +163,9 @@ export function setLineWrap(view, enabled) {
 }
 
 const theme = EditorView.theme({
-  "&": { color: "#dbe6e5", backgroundColor: "#14191b", fontSize: "13px" },
+  "&": { color: "var(--text)", backgroundColor: "var(--bg)", fontSize: "13px" },
   ".cm-scroller": { fontFamily: "Consolas, monospace", lineHeight: "1.6" },
-  ".cm-gutters": { backgroundColor: "#171d1f", color: "#829698", border: "none" },
+  ".cm-gutters": { backgroundColor: "var(--panel)", color: "var(--muted)", border: "none" },
   ".cm-activeLine": { backgroundColor: "#20282b" },
   ".cm-activeLineGutter": { backgroundColor: "#263134" },
   ".cm-cursor": { borderLeftColor: "#9de6db" },
@@ -136,20 +180,20 @@ const theme = EditorView.theme({
 }, { dark: true });
 
 const colors = HighlightStyle.define([
-  { tag: [tags.keyword, tags.modifier, tags.operatorKeyword, tags.definitionKeyword], color: "#d9baff" },
-  { tag: [tags.string, tags.special(tags.string), tags.regexp, tags.escape], color: "#b8d9a7" },
-  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: "#f5c78f" },
-  { tag: [tags.comment, tags.docComment], color: "#92aaab", fontStyle: "italic" },
-  { tag: [tags.typeName, tags.className, tags.namespace], color: "#f0d6a4" },
-  { tag: [tags.variableName, tags.name], color: "#dbe6e5" },
-  { tag: [tags.propertyName, tags.tagName, tags.attributeName], color: "#adcbf3" },
-  { tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.definition(tags.variableName)], color: "#97ded6" },
-  { tag: [tags.operator, tags.punctuation], color: "#c1cdd3" },
-  { tag: [tags.heading, tags.heading1, tags.heading2, tags.heading3, tags.heading4, tags.heading5, tags.heading6], color: "#a9e3df", fontWeight: "bold" },
+  { tag: [tags.keyword, tags.modifier, tags.operatorKeyword, tags.definitionKeyword], color: "var(--syntax-keyword)" },
+  { tag: [tags.string, tags.special(tags.string), tags.regexp, tags.escape], color: "var(--syntax-string)" },
+  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: "var(--syntax-number)" },
+  { tag: [tags.comment, tags.docComment], color: "var(--muted)", fontStyle: "italic" },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: "var(--syntax-number)" },
+  { tag: [tags.variableName, tags.name], color: "var(--text)" },
+  { tag: [tags.propertyName, tags.tagName, tags.attributeName], color: "var(--syntax-property)" },
+  { tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.definition(tags.variableName)], color: "var(--accent)" },
+  { tag: [tags.operator, tags.punctuation], color: "var(--muted)" },
+  { tag: [tags.heading, tags.heading1, tags.heading2, tags.heading3, tags.heading4, tags.heading5, tags.heading6], color: "var(--accent)", fontWeight: "bold" },
   { tag: tags.strong, fontWeight: "bold" },
   { tag: tags.emphasis, fontStyle: "italic" },
-  { tag: [tags.link, tags.url], color: "#adcbf3", textDecoration: "underline" },
-  { tag: tags.invalid, color: "#f5a6a1" },
+  { tag: [tags.link, tags.url], color: "var(--syntax-property)", textDecoration: "underline" },
+  { tag: tags.invalid, color: "var(--syntax-error)" },
 ]);
 
 const labels = EditorState.phrases.of({
@@ -160,6 +204,19 @@ const labels = EditorState.phrases.of({
 });
 
 const diagnosticLanguages = new Set(["javascript", "typescript", "python", "rust", "go", "json"]);
+export function languageLabel(title) {
+  if (/\.ipynb$/i.test(title)) return "JSON";
+  if (languageFor(title) === "terraform") return "Terraform";
+  if (languageFor(title) === "docker") return "Dockerfile";
+  return LanguageDescription.matchFilename(languages, title)?.name;
+}
+export function problems(view) {
+  const counts = new Map();
+  forEachDiagnostic(view.state, ({ severity }) => counts.set(severity, (counts.get(severity) || 0) + 1));
+  return [["error", "×"], ["warning", "⚠"], ["info", "ⓘ"], ["hint", "·"]]
+    .filter(([severity]) => counts.has(severity)).map(([severity, icon]) => [icon, counts.get(severity)]);
+}
+export { gotoLine as goToLine, openLintPanel as openProblems };
 function fallbackCompletion(context) {
   const sources = context.state.languageDataAt("autocomplete", context.pos);
   return sources.some((source) => source !== fallbackCompletion && !source.lsp) ? null : completeAnyWord(context);
@@ -192,11 +249,13 @@ const syntaxDiagnostics = [
 export async function createState(title, text, onUpdate) {
   const language = LanguageDescription.matchFilename(languages, title);
   const syntax = await language?.load().catch(() => null);
-  const lineSeparator = text.includes("\r\n") && !text.replaceAll("\r\n", "").includes("\n") ? "\r\n" : "\n";
+  const crlf = (text.match(/\r\n/g) || []).length;
+  const normalized = text.replaceAll("\r\n", "\n");
+  const lineFeed = (normalized.match(/\n/g) || []).length;
+  const lineSeparator = crlf > lineFeed - crlf ? "\r\n" : "\n";
   const languageName = syntax?.language.name;
   const outline = symbolOutline(languageName);
   const editorKeys = [
-    { key: "Mod-g", run: gotoLine, preventDefault: true },
     { key: "Mod-h", run: focusReplace, scope: "editor search-panel", preventDefault: true },
     { key: "Mod-/", run: toggleComment },
     { key: "F12", run: (view) => navigateSymbol(view, "definition") },
@@ -205,17 +264,19 @@ export async function createState(title, text, onUpdate) {
   ];
   if (outline) editorKeys.push({ key: "Shift-Mod-o", run: outline.open, preventDefault: true });
   return EditorState.create({
-    doc: lineSeparator === "\r\n" ? text : text.replaceAll("\r\n", "\n"),
+    doc: lineSeparator === "\r\n" ? normalized.replaceAll("\n", "\r\n") : normalized,
     extensions: [
       EditorState.lineSeparator.of(lineSeparator),
       EditorState.allowMultipleSelections.of(true),
-      lineNumbers(), reviewMarkers, gitMarkers, lspConfig.of([]), lspDiagnostics, lineWrap.of([]),
+      lineNumbers(), reviewMarkers, gitMarkers, blameMarkers, secretMask.extension,
+      gutter({ class: "cm-blame-gutter", markers: (view) => view.state.field(blameMarkers) }), lspConfig.of([]), lspDiagnostics, lineWrap.of([]),
       drawSelection(), highlightActiveLine(), highlightActiveLineGutter(),
       rectangularSelection(), crosshairCursor(), history({ minDepth: 40 }),
       indentOnInput(), bracketMatching(), closeBrackets(), foldGutter(),
       search({ top: true }), highlightSelectionMatches(),
       autocompletion({ maxRenderedOptions: 12 }),
       EditorState.languageData.of(() => [{ autocomplete: fallbackCompletion }]),
+      shortcutKeys.of(personalizedKeys()),
       keymap.of([
         ...editorKeys, ...closeBracketsKeymap, ...completionKeymap, ...searchKeymap, ...foldKeymap,
         ...historyKeymap, ...lintKeymap, ...defaultKeymap, indentWithTab,
@@ -228,8 +289,14 @@ export async function createState(title, text, onUpdate) {
   });
 }
 
+export function setSecretMask(view) {
+  secretMask.set(view, secretsEnabled());
+}
+
 export function mount(state, parent, { searchProject, semanticNavigation, codeAction, annotate, lsp, wrap } = {}) {
   const editor = new EditorView({ state, parent });
+  setSecretMask(editor);
+  refreshShortcuts(editor);
   if (codeAction) codeActionHandlers.set(editor, codeAction);
   if (annotate) reviewHandlers.set(editor, annotate);
   if (searchProject) projectSearchHandlers.set(editor, searchProject);
@@ -251,11 +318,12 @@ export function mountReader(source, parent, annotate, text) {
         EditorState.readOnly.of(true), EditorView.editable.of(false),
         EditorView.contentAttributes.of({ tabindex: "0", "aria-label": "Fichier à droite, lecture seule" }),
         theme, labels, syntaxHighlighting(colors), syntax?.extension || [],
-        lineNumbers(), reviewMarkers, lineWrap.of([]), drawSelection(), highlightActiveLineGutter(),
+        lineNumbers(), reviewMarkers, secretMask.extension, lineWrap.of([]), drawSelection(), highlightActiveLineGutter(),
         search({ top: true }), keymap.of(searchKeymap), editorMenu(undefined, false),
       ],
     }),
   });
+  setSecretMask(reader);
   if (annotate) reviewHandlers.set(reader, annotate);
   return reader;
 }

@@ -7,6 +7,9 @@ export function profileControls({ api, workspace, agentNames, agentRunning, sele
     activeProfile = active;
     $("profiles-select").replaceChildren(new Option("Compte par défaut", ""), ...names.map((name) => new Option(name, name)));
     $("profiles-select").value = active;
+    const restricted = workspace()?.trusted === false;
+    $("profiles-select").disabled = restricted;
+    for (const control of $("profiles-create").elements) control.disabled = restricted;
     $("profiles-menu").querySelector("summary").title = active ? "Profil : " + active : "Compte par défaut";
     for (const key of ["vibe", "opencode"]) $(key + "-terminal-mode").hidden = Boolean(active) || agentRunning(key);
   }
@@ -45,8 +48,9 @@ export function profileControls({ api, workspace, agentNames, agentRunning, sele
     version.textContent = "";
     label.textContent = agentNames[key] + " · " + (activeProfile || "Compte par défaut");
     $("profile-login").hidden = key === "zcode";
-    $("profile-login").disabled = !workspace() || agentRunning(key);
-    if (workspace()) api("profile/version", { agent: key }).then((info) => {
+    $("profile-login").disabled = !workspace()?.trusted || agentRunning(key);
+    if (!workspace()?.trusted) return;
+    api("profile/version", { agent: key }).then((info) => {
       if ($("profiles-menu").open && $("profiles-agent").value === key) {
         version.textContent = info.version + " · " + info.source;
         version.title = "Utilise le canal d’installation indiqué pour les mises à jour.";
@@ -55,7 +59,6 @@ export function profileControls({ api, workspace, agentNames, agentRunning, sele
       if ($("profiles-menu").open && $("profiles-agent").value === key) version.textContent = "Version indisponible";
     });
     try {
-      if (!workspace()) return;
       const account = await api("profile/identity", { agent: key });
       if (key !== $("profiles-agent").value || !$("profiles-menu").open) return;
       const identity = account?.email || (account?.connected === false ? "Non connecté"

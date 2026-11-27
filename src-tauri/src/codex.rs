@@ -1,14 +1,14 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::BufReader;
 use std::process::{ChildStdin, Stdio};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::WebviewWindow;
 
 use crate::{
@@ -18,16 +18,25 @@ use crate::{
 
 pub struct Codex {
     app: WebviewWindow,
-    job: ProcessJob,
+    pub connection: Option<String>,
+    job: Arc<ProcessJob>,
     input: Mutex<ChildStdin>,
     pending: Mutex<HashMap<u64, mpsc::SyncSender<Result<Value>>>>,
     approvals: Mutex<HashMap<String, Vec<String>>>,
+    editor_threads: Mutex<HashMap<String, EditorThread>>,
     sequence: AtomicU64,
+    initialized: AtomicBool,
     pub alive: AtomicBool,
     pub busy: AtomicBool,
     thread: Mutex<Option<ThreadSelection>>,
     active_threads: Arc<Mutex<HashSet<String>>>,
     turn: Mutex<Option<String>>,
+}
+
+struct EditorThread {
+    answer: Option<String>,
+    turn: Option<String>,
+    result: mpsc::SyncSender<Result<String>>,
 }
 
 enum ThreadSelection {
@@ -55,7 +64,7 @@ impl Codex {
         workspace: &Workspace,
         profile: &Profile,
         active_threads: Arc<Mutex<HashSet<String>>>,
-        interactive: bool,
+        connection: Option<String>,
     ) -> Result<Arc<Self>> {
         let mut launch = scoped_command(executable(Some(&workspace.root))?, &workspace.root);
         profile.configure(&mut launch, "codex");
@@ -73,11 +82,14 @@ impl Codex {
         let output = child.stdout.take().ok_or("Sortie Codex indisponible.")?;
         let instance = Arc::new(Self {
             app,
-            job,
+            connection,
+            job: Arc::new(job),
             input: Mutex::new(input),
             pending: Mutex::default(),
             approvals: Mutex::default(),
+            editor_threads: Mutex::default(),
             sequence: AtomicU64::new(0),
+            initialized: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(false),
             thread: Mutex::default(),
@@ -86,55 +98,81 @@ impl Codex {
         });
         let client = instance.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(output)
-                .lines()
-                .map_while(std::result::Result::ok)
+            let mut reader = BufReader::new(output);
+            let mut line = Vec::new();
+            while client.alive.load(Ordering::Acquire)
+                && matches!(
+                    crate::process_job::read_agent_line(&mut reader, &mut line),
+                    Ok(true)
+                )
             {
-                if !client.alive.load(Ordering::Acquire) {
-                    break;
-                }
-                if let Ok(message) = serde_json::from_str(&line) {
+                if let Ok(message) = serde_json::from_slice(&line) {
                     client.receive(message);
                 }
             }
-            if client.alive.swap(false, Ordering::AcqRel) && interactive {
-                emit(
-                    &client.app,
-                    json!({"type": "codex-disconnected", "text": "Le processus Codex s’est arrêté."}),
-                );
-            }
+            let disconnected = client.alive.swap(false, Ordering::AcqRel);
             client.busy.store(false, Ordering::Release);
             client.job.stop();
             let _ = child.wait();
             client.thread.lock().unwrap().take();
+            client.editor_threads.lock().unwrap().clear();
+            if disconnected {
+                client.event(json!({"type": "codex-disconnected"}));
+            }
             for (_, sender) in client.pending.lock().unwrap().drain() {
                 let _ = sender.send(Err("Le processus Codex s’est arrêté.".into()));
             }
         });
 
-        let handshake = instance.rpc("initialize", json!({
-            "clientInfo": { "name": "svlight", "title": "SVLight", "version": env!("CARGO_PKG_VERSION") }
-        })).and_then(|_| instance.send(&json!({"method": "initialized"})));
-        if let Err(error) = handshake {
-            instance.close();
-            return Err(error);
-        }
         Ok(instance)
     }
 
+    pub fn initialize(&self) -> Result<()> {
+        let handshake = self.rpc("initialize", json!({
+            "clientInfo": { "name": "svlight", "title": "SVLight", "version": env!("CARGO_PKG_VERSION") }
+        })).and_then(|_| self.send(&json!({"method": "initialized"})));
+        if let Err(error) = handshake {
+            self.close();
+            return Err(error);
+        }
+        if !self.alive.load(Ordering::Acquire) {
+            return Err("Le processus Codex s’est arrêté.".into());
+        }
+        self.initialized.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn require_ready(&self) -> Result<()> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err("Le processus Codex s’est arrêté.".into());
+        }
+        if !self.initialized.load(Ordering::Acquire) {
+            return Err("Attends la fin du démarrage de Codex.".into());
+        }
+        Ok(())
+    }
+
+    fn event(&self, mut event: Value) {
+        if let Some(connection) = &self.connection {
+            event["connection"] = json!(connection);
+            emit(&self.app, event);
+        }
+    }
+
     fn send(&self, message: &Value) -> Result<()> {
-        let mut input = self.input.lock().unwrap();
-        serde_json::to_writer(&mut *input, message).map_err(detail)?;
-        input
-            .write_all(b"\n")
-            .and_then(|_| input.flush())
-            .map_err(detail)
+        crate::process_job::write_agent_line(&self.job, &self.input, message).map_err(detail)
     }
 
     fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let (sender, receiver) = mpsc::sync_channel(1);
-        self.pending.lock().unwrap().insert(id, sender);
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if !self.alive.load(Ordering::Acquire) {
+                return Err("Le processus Codex s’est arrêté.".into());
+            }
+            pending.insert(id, sender);
+        }
         let result = self
             .send(&json!({"id": id, "method": method, "params": params}))
             .and_then(|_| {
@@ -147,7 +185,10 @@ impl Codex {
     }
 
     fn receive(&self, mut message: Value) {
-        let method_value = message["method"].take();
+        let Some(fields) = message.as_object_mut() else {
+            return;
+        };
+        let method_value = fields.remove("method").unwrap_or_default();
         let method = method_value.as_str().unwrap_or_default();
         if method.is_empty() {
             if let Some(id) = message["id"].as_u64()
@@ -162,8 +203,38 @@ impl Codex {
             return;
         }
 
+        if let Some(thread) = message["params"]["threadId"].as_str()
+            && self.editor_event(thread, method, &message)
+        {
+            return;
+        }
+        let turn_event = matches!(method, "turn/started" | "turn/completed");
+        if turn_event && !message["params"]["turn"].is_object() {
+            self.event(json!({"type": "codex-error", "text": "Codex a renvoyé un état de tour illisible."}));
+            self.job.stop();
+            return;
+        }
+        if !message["params"].is_object() {
+            if !message["id"].is_null() {
+                let _ = self.send(&json!({"id": message["id"], "error": {
+                    "code": -32602, "message": "Paramètres Codex invalides"
+                }}));
+            }
+            return;
+        }
+        let thread = self.thread_id();
+        if turn_event && message["params"]["threadId"].is_null() {
+            let turn = message["params"]["turn"]["id"].as_str();
+            if thread.is_none()
+                || turn.is_none()
+                || (method == "turn/completed" && self.turn.lock().unwrap().as_deref() != turn)
+            {
+                return;
+            }
+            message["params"]["threadId"] = json!(thread);
+        }
         if let Some(id) = message["params"]["threadId"].as_str()
-            && self.thread_id().as_deref() != Some(id)
+            && thread.as_deref() != Some(id)
         {
             if !message["id"].is_null() {
                 // A detached thread must not leave a permission request waiting.
@@ -188,6 +259,14 @@ impl Codex {
                 if let Some(offered) = message["params"]["availableDecisions"].as_array() {
                     decisions.retain(|decision| offered.iter().any(|value| value == decision));
                 }
+                if decisions.is_empty() {
+                    let reason = "Aucune option proposée par Codex n’est prise en charge.";
+                    let _ = self.send(&json!({"id": message["id"], "error": {
+                        "code": -32602, "message": reason
+                    }}));
+                    self.event(json!({"type": "codex-error", "text": reason}));
+                    return;
+                }
                 message["params"]["vslightDecisions"] = json!(decisions);
                 self.approvals
                     .lock()
@@ -197,10 +276,7 @@ impl Codex {
                 let _ = self.send(&json!({"id": message["id"], "error": {
                     "code": -32601, "message": "Interaction indisponible dans SVLight"
                 }}));
-                emit(
-                    &self.app,
-                    json!({"type": "codex-error", "text": format!("Interaction indisponible : {method}")}),
-                );
+                self.event(json!({"type": "codex-error", "text": format!("Interaction indisponible : {method}")}));
                 return;
             }
         }
@@ -264,13 +340,134 @@ impl Codex {
             _ => return,
         }
         message["method"] = method_value;
-        emit(&self.app, json!({"type": "codex", "message": message}));
+        self.event(json!({"type": "codex", "message": message}));
+    }
+
+    fn editor_event(&self, thread: &str, method: &str, message: &Value) -> bool {
+        let mut runs = self.editor_threads.lock().unwrap();
+        let Some(run) = runs.get_mut(thread) else {
+            return false;
+        };
+        let params = &message["params"];
+        if !message["id"].is_null() {
+            drop(runs);
+            let _ = self.send(&json!({"id":message["id"],"error":{"code":-32601,
+                "message":"Cette action de l’éditeur ne demande aucune autorisation."}}));
+            return true;
+        }
+        match method {
+            "turn/started" => run.turn = params["turn"]["id"].as_str().map(str::to_owned),
+            "item/completed" if params["item"]["type"] == "agentMessage" => {
+                run.answer = params["item"]["text"]
+                    .as_str()
+                    .filter(|text| text.len() <= 400_000)
+                    .map(str::to_owned);
+            }
+            "turn/completed" => {
+                let result = if params["turn"]["status"] == "completed" {
+                    run.answer
+                        .take()
+                        .ok_or_else(|| "Codex n’a pas renvoyé de réponse exploitable.".into())
+                } else {
+                    Err(params["turn"]["error"]["message"]
+                        .as_str()
+                        .unwrap_or("L’action Codex a été interrompue.")
+                        .into())
+                };
+                let _ = run.result.try_send(result);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub fn editor_action(
+        &self,
+        scratch: &std::path::Path,
+        request: &Value,
+        action: &crate::editor_action::EditorAction,
+    ) -> Result<Value> {
+        self.require_ready()?;
+        let (prompt, model) = crate::editor_action::validate(request)?;
+        if action.cancelled() {
+            return Err("Action annulée.".into());
+        }
+        let model = (!model.is_empty()).then_some(model);
+        let result = self.rpc(
+            "thread/start",
+            json!({
+                "cwd":scratch, "ephemeral":true, "model":model,
+                "sandbox":"read-only", "approvalPolicy":"never"
+            }),
+        )?;
+        let thread = required(&result["thread"], "id")?.to_owned();
+        let (send, receive) = mpsc::sync_channel(1);
+        self.editor_threads.lock().unwrap().insert(
+            thread.clone(),
+            EditorThread {
+                answer: None,
+                turn: None,
+                result: send,
+            },
+        );
+        let outcome = (|| {
+            if action.cancelled() {
+                return Err("Action annulée.".into());
+            }
+            let result = self.rpc("turn/start", json!({
+                "threadId":thread, "cwd":scratch, "model":model, "approvalPolicy":"never",
+                "sandboxPolicy":{"type":"readOnly","networkAccess":false},
+                "outputSchema":serde_json::from_str::<Value>(crate::editor_action::SCHEMA).map_err(detail)?,
+                "input":[{"type":"text","text":prompt,"text_elements":[]}]
+            }))?;
+            if let Some(run) = self.editor_threads.lock().unwrap().get_mut(&thread)
+                && run.turn.is_none()
+            {
+                run.turn = result["turn"]["id"].as_str().map(str::to_owned);
+            }
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                if action.cancelled() || Instant::now() >= deadline {
+                    return Err(if action.cancelled() {
+                        "Action annulée."
+                    } else {
+                        "Délai dépassé pour l’action Codex."
+                    }
+                    .into());
+                }
+                match receive.recv_timeout(Duration::from_millis(100)) {
+                    Ok(result) => {
+                        return result.and_then(|text| crate::editor_action::decode_answer(&text));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("Le processus Codex s’est arrêté.".into());
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        })();
+        let run = self.editor_threads.lock().unwrap().remove(&thread);
+        if outcome.is_err()
+            && let Some(turn) = run.and_then(|run| run.turn)
+        {
+            let _ = self.rpc("turn/interrupt", json!({"threadId":thread,"turnId":turn}));
+        }
+        let _ = self.rpc("thread/unsubscribe", json!({"threadId":thread}));
+        outcome.map(|text| json!({"text":text}))
     }
 
     pub fn prompt(&self, workspace: &Workspace, body: &Value) -> Result<Value> {
         let text = required(body, "text")?;
-        if text.trim().is_empty() || text.len() > 100_000 {
+        let image = crate::image_preview::prompt_image(body)?;
+        if (text.trim().is_empty() && image.is_none()) || text.len() > 100_000 {
             return Err("Message invalide.".into());
+        }
+        let mut input = Vec::new();
+        if !text.is_empty() {
+            input.push(json!({"type":"text", "text":text, "text_elements":[]}));
+        }
+        if image.is_some() {
+            input.push(json!({"type":"image", "url":body["image"]}));
         }
         self.exclusive(true, || {
             if let Some(expected) = body["expectedSessionId"].as_str()
@@ -298,22 +495,49 @@ impl Codex {
                 self.select_thread(workspace, self.lease(&id)?)?;
                 id
             };
+            let (policy, reviewer, sandbox) = match body["reviewer"].as_str().unwrap_or("user") {
+                "user" => ("on-request", "user", "workspaceWrite"),
+                "auto_review" => ("on-request", "auto_review", "workspaceWrite"),
+                "read-only" => ("never", "user", "readOnly"),
+                "workspace-write" => ("never", "user", "workspaceWrite"),
+                _ => return Err("Mode d’autorisation Codex inconnu.".into()),
+            };
             self.rpc(
                 "turn/start",
                 json!({
                     "threadId": id,
+                    "cwd": workspace.root,
                     "model": body["model"],
                     "effort": body["effort"],
-                    "approvalsReviewer": match body["reviewer"].as_str() {
-                        Some("auto_review") => "auto_review",
-                        _ => "user",
-                    },
+                    "approvalPolicy": policy,
+                    "approvalsReviewer": reviewer,
+                    "sandboxPolicy": {"type": sandbox, "networkAccess": false},
                     "serviceTierForTurn": body["speed"].as_str().unwrap_or("default"),
-                    "input": [{ "type": "text", "text": text, "text_elements": [] }]
+                    "input": input
                 }),
             )?;
             Ok(json!({ "id": id }))
         })
+    }
+
+    pub fn steer(&self, body: &Value) -> Result<Value> {
+        let text = required(body, "text")?;
+        if text.trim().is_empty() || text.len() > 100_000 {
+            return Err("Message invalide.".into());
+        }
+        let expected = required(body, "turnId")?;
+        let thread = self.thread_id().ok_or("Aucun fil Codex en écriture.")?;
+        if self.turn.lock().unwrap().as_deref() != Some(expected) {
+            return Err("Ce tour Codex est terminé. Renvoie l’instruction dans le fil.".into());
+        }
+        self.rpc(
+            "turn/steer",
+            json!({
+                "threadId": thread,
+                "expectedTurnId": expected,
+                "input": [{"type":"text","text":text,"text_elements":[]}]
+            }),
+        )
     }
 
     fn exclusive(
@@ -359,10 +583,7 @@ impl Codex {
         let id = lease.id.clone();
         self.replace_thread(ThreadSelection::Writer(lease))?;
         if let Err(error) = fs::write(&workspace.thread_file, id) {
-            emit(
-                &self.app,
-                json!({"type": "codex-error", "text": format!("Reprise du fil : {error}")}),
-            );
+            self.event(json!({"type": "codex-error", "text": format!("Reprise du fil : {error}")}));
         }
         Ok(())
     }
@@ -452,17 +673,20 @@ impl Codex {
 
     pub fn models(&self) -> Result<Value> {
         let mut models = Vec::new();
-        let mut cursor = Value::Null;
-        loop {
+        let mut cursor = None;
+        let mut seen = HashSet::new();
+        for _ in 0..20 {
             let mut page = self.rpc("model/list", json!({ "limit": 100, "cursor": cursor }))?;
             if let Some(entries) = page["data"].as_array_mut() {
-                models.append(entries);
+                models.extend(entries.drain(..).take(100));
             }
-            let next = page["nextCursor"].take();
-            if next.is_null() || next == cursor {
+            let Some(next) = page["nextCursor"].as_str().filter(|next| !next.is_empty()) else {
+                break;
+            };
+            if !seen.insert(next.to_owned()) {
                 break;
             }
-            cursor = next;
+            cursor = Some(next.to_owned());
         }
         Ok(json!(models))
     }
@@ -473,6 +697,11 @@ impl Codex {
         Ok(
             json!({ "email": account["email"], "method": account["type"], "connected": !account.is_null() }),
         )
+    }
+
+    pub fn usage(&self) -> Result<Value> {
+        let data = self.rpc("account/rateLimits/read", json!({}))?;
+        Ok(json!({"limits":data["rateLimits"],"buckets":data["rateLimitsByLimitId"]}))
     }
 
     pub fn sessions(&self, workspace: &Workspace, body: &Value) -> Result<Value> {
@@ -567,6 +796,9 @@ impl Codex {
     }
 
     pub fn approve(&self, body: &Value) -> Result<Value> {
+        if self.connection.as_deref() != Some(required(body, "connection")?) {
+            return Err("Cette autorisation appartient à une ancienne connexion.".into());
+        }
         let decision = required(body, "decision")?;
         let key = body["id"].to_string();
         let mut approvals = self.approvals.lock().unwrap();

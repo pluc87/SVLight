@@ -3,13 +3,10 @@ import { t } from "./i18n.js";
 
 let loading;
 let number = 0;
+let palette;
 
 function renderer() {
   return loading ??= import("mermaid").then(({ default: mermaid }) => {
-    mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "dark",
-      htmlLabels: false, maxTextSize: 12000, maxEdges: 400, suppressErrorRendering: true,
-      secure: ["secure", "securityLevel", "startOnLoad", "htmlLabels",
-        "maxTextSize", "maxEdges", "suppressErrorRendering", "dompurifyConfig"] });
     return mermaid;
   });
 }
@@ -21,6 +18,14 @@ async function draw(code) {
   try {
     const mermaid = await renderer();
     if (!code.isConnected) return;
+    const theme = document.documentElement.dataset.theme === "light" ? "default" : "dark";
+    if (palette !== theme) {
+      palette = theme;
+      mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme,
+        htmlLabels: false, maxTextSize: 12000, maxEdges: 400, suppressErrorRendering: true,
+        secure: ["secure", "securityLevel", "startOnLoad", "htmlLabels",
+          "maxTextSize", "maxEdges", "suppressErrorRendering", "dompurifyConfig"] });
+    }
     const { svg } = await mermaid.render("svlight-diagram-" + ++number, text);
     if (!code.isConnected || svg.length > 1_000_000) return;
     const figure = element("figure", "", "markdown-diagram");
@@ -36,6 +41,19 @@ async function draw(code) {
       t("Impossible de dessiner ce diagramme Mermaid.", "This Mermaid diagram could not be rendered."), "linked-meta"));
   }
 }
+
+document.addEventListener("vslight:appearancechange", () => {
+  const expected = document.documentElement.dataset.theme === "light" ? "default" : "dark";
+  if (palette === expected) return;
+  const codes = [];
+  for (const diagram of document.querySelectorAll(".markdown-diagram")) {
+    const source = diagram.querySelector("pre");
+    if (!source) continue;
+    diagram.replaceWith(source);
+    codes.push(source.firstElementChild);
+  }
+  drawDiagrams(codes);
+});
 
 export async function drawDiagrams(codes) {
   for (const code of codes.slice(0, 20)) await draw(code);

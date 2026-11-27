@@ -14,7 +14,7 @@ use tauri::{Url, WebviewWindow};
 
 use crate::{
     Result, checked_executable, cli_for_workspace, detail, emit,
-    notebook::project_python,
+    notebook::project_environments,
     process_job::ProcessJob,
     required, scoped_command,
     workspace::{Workspace, version},
@@ -127,7 +127,7 @@ pub struct LanguageServer {
     pub alive: AtomicBool,
     ready: AtomicBool,
     incremental: AtomicU8,
-    root: PathBuf,
+    workspace: Workspace,
     language: String,
     python: Option<PathBuf>,
     stderr: Mutex<Vec<u8>>,
@@ -135,11 +135,28 @@ pub struct LanguageServer {
     pending: Mutex<HashMap<u64, Reply>>,
     sequence: AtomicU64,
     documents: Mutex<HashMap<String, Document>>,
-    job: ProcessJob,
+    job: Arc<ProcessJob>,
 }
 
 impl LanguageServer {
-    pub fn spawn(window: WebviewWindow, root: &Path, language: &str) -> Result<Arc<Self>> {
+    pub fn spawn(
+        window: WebviewWindow,
+        workspace: &Workspace,
+        language: &str,
+        environment: Option<&str>,
+    ) -> Result<Arc<Self>> {
+        let root = &workspace.root;
+        let python = if language == "python" {
+            let choice = project_environments(root, root)
+                .find(|(name, _)| environment.is_none_or(|selected| name == selected))
+                .map(|(_, executable)| executable);
+            if environment.is_some() && choice.is_none() {
+                return Err("L’environnement Python sélectionné est introuvable.".into());
+            }
+            choice
+        } else {
+            None
+        };
         let (binary, arguments) = executable(language, root)?;
         let mut child = scoped_command(binary, root)
             .args(arguments)
@@ -149,7 +166,7 @@ impl LanguageServer {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(detail)?;
-        let job = ProcessJob::for_child(&mut child).map_err(detail)?;
+        let job = Arc::new(ProcessJob::for_child(&mut child).map_err(detail)?);
         let output = child.stdout.take().ok_or("Sortie LSP indisponible.")?;
         let input = child.stdin.take().ok_or("Entrée LSP indisponible.")?;
         let mut errors = child
@@ -160,11 +177,9 @@ impl LanguageServer {
             alive: AtomicBool::new(true),
             ready: AtomicBool::new(false),
             incremental: AtomicU8::new(1),
-            root: root.into(),
+            workspace: workspace.clone(),
             language: language.into(),
-            python: (language == "python")
-                .then(|| project_python(root, root))
-                .flatten(),
+            python,
             stderr: Mutex::default(),
             input: Mutex::new(input),
             job,
@@ -224,8 +239,10 @@ impl LanguageServer {
     }
 
     pub fn initialize(&self) -> Result<Value> {
-        let uri = Url::from_directory_path(&self.root).map_err(|_| "URI de dossier invalide.")?;
+        let uri = Url::from_directory_path(&self.workspace.root)
+            .map_err(|_| "URI de dossier invalide.")?;
         let name = self
+            .workspace
             .root
             .file_name()
             .and_then(|name| name.to_str())
@@ -248,6 +265,7 @@ impl LanguageServer {
                 }
             }),
             20,
+            None,
         )?;
         let sync = &response["capabilities"]["textDocumentSync"];
         let kind = sync
@@ -264,17 +282,34 @@ impl LanguageServer {
     fn send(&self, message: Value) -> Result<()> {
         let data = serde_json::to_vec(&message).map_err(detail)?;
         let mut input = self.input.lock().unwrap();
-        write!(input, "Content-Length: {}\r\n\r\n", data.len())
-            .and_then(|_| input.write_all(&data))
-            .and_then(|_| input.flush())
-            .map_err(detail)
+        if !self.alive.load(Ordering::Acquire) {
+            return Err("Le serveur LSP est arrêté.".into());
+        }
+        crate::process_job::with_deadline(&self.job, Duration::from_secs(5), || {
+            write!(input, "Content-Length: {}\r\n\r\n", data.len())
+                .and_then(|_| input.write_all(&data))
+                .and_then(|_| input.flush())
+        })
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                "Le serveur LSP ne lit plus les requêtes. Redémarre-le.".into()
+            } else {
+                detail(error)
+            }
+        })
     }
 
     fn notify(&self, method: &str, params: Value) -> Result<()> {
         self.send(json!({"jsonrpc":"2.0","method":method,"params":params}))
     }
 
-    fn rpc(&self, method: &str, params: Value, seconds: u64) -> Result<Value> {
+    fn rpc(
+        &self,
+        method: &str,
+        params: Value,
+        seconds: u64,
+        version: Option<(&str, u64)>,
+    ) -> Result<Value> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::sync_channel(1);
         {
@@ -284,20 +319,31 @@ impl LanguageServer {
             }
             pending.insert(id, tx);
         }
-        let result =
-            match self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})) {
-                Ok(()) => match rx.recv_timeout(Duration::from_secs(seconds)) {
-                    Ok(response) => response,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let _ = self.notify("$/cancelRequest", json!({"id":id}));
-                        Err(self.with_stderr("Le serveur LSP n’a pas répondu à temps.".into()))
-                    }
-                    Err(_) => Err("Le serveur LSP s’est arrêté.".into()),
-                },
-                Err(error) => rx
-                    .recv_timeout(Duration::from_millis(500))
-                    .unwrap_or_else(|_| Err(self.with_stderr(error))),
-            };
+        let sent = {
+            let documents = version.map(|_| self.documents.lock().unwrap());
+            if let (Some((uri, expected)), Some(documents)) = (version, documents.as_ref())
+                && documents
+                    .get(uri)
+                    .is_none_or(|document| u64::from(document.version) != expected)
+            {
+                self.pending.lock().unwrap().remove(&id);
+                return Err("Le document a changé depuis la requête LSP.".into());
+            }
+            self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+        };
+        let result = match sent {
+            Ok(()) => match rx.recv_timeout(Duration::from_secs(seconds)) {
+                Ok(response) => response,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = self.notify("$/cancelRequest", json!({"id":id}));
+                    Err(self.with_stderr("Le serveur LSP n’a pas répondu à temps.".into()))
+                }
+                Err(_) => Err("Le serveur LSP s’est arrêté.".into()),
+            },
+            Err(error) => rx
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap_or_else(|_| Err(self.with_stderr(error))),
+        };
         self.pending.lock().unwrap().remove(&id);
         result
     }
@@ -324,11 +370,12 @@ impl LanguageServer {
                     }
                     "workspace/workspaceFolders" => {
                         let name = self
+                            .workspace
                             .root
                             .file_name()
                             .and_then(|name| name.to_str())
                             .unwrap_or("workspace");
-                        let result = Url::from_directory_path(&self.root)
+                        let result = Url::from_directory_path(&self.workspace.root)
                             .map(|uri| vec![json!({"uri":uri.as_str(),"name":name})])
                             .unwrap_or_default();
                         json!({"id":id,"result":result})
@@ -345,7 +392,10 @@ impl LanguageServer {
                 let _ = self.send(reply);
             } else if method == "textDocument/publishDiagnostics" {
                 let params = &message["params"];
-                if let Some(name) = params["uri"].as_str().and_then(|uri| self.path_name(uri)) {
+                if let Some(name) = params["uri"]
+                    .as_str()
+                    .and_then(|uri| path_name(&self.workspace, uri))
+                {
                     let diagnostics: Vec<_> = params["diagnostics"].as_array().into_iter().flatten().take(150)
                         .map(|entry| json!({"range":entry["range"],"severity":entry["severity"],
                             "message":entry["message"].as_str().unwrap_or("").chars().take(1800).collect::<String>()})).collect();
@@ -358,7 +408,9 @@ impl LanguageServer {
             }
             return;
         }
-        if let Some(id) = message["id"].as_u64()
+        if let Some(id) = message["id"]
+            .as_u64()
+            .or_else(|| message["id"].as_str()?.parse().ok())
             && let Some(reply) = self.pending.lock().unwrap().remove(&id)
         {
             let result = if let Some(error) = message["error"]["message"].as_str() {
@@ -368,23 +420,6 @@ impl LanguageServer {
             };
             let _ = reply.send(result);
         }
-    }
-
-    fn path_name(&self, uri: &str) -> Option<String> {
-        let path = dunce::canonicalize(Url::parse(uri).ok()?.to_file_path().ok()?).ok()?;
-        let name = path
-            .strip_prefix(&self.root)
-            .ok()?
-            .to_str()?
-            .replace('\\', "/");
-        if name.is_empty()
-            || name
-                .split('/')
-                .any(|part| part.starts_with(".git") || part == ".vslight-state")
-        {
-            return None;
-        }
-        Some(name)
     }
 
     fn document(&self, workspace: &Workspace, body: &Value) -> Result<(String, &'static str)> {
@@ -460,16 +495,9 @@ impl LanguageServer {
             let revision = self.sync(&uri, language_id, required(body, "text")?)?;
             return Ok(json!({"version":revision}));
         }
-        let revision = self
-            .documents
-            .lock()
-            .unwrap()
-            .get(&uri)
-            .map(|document| document.version)
-            .ok_or("Document LSP non synchronisé.")?;
-        if body["version"].as_u64() != Some(u64::from(revision)) {
-            return Err("Le document a changé depuis la requête LSP.".into());
-        }
+        let revision = body["version"]
+            .as_u64()
+            .ok_or("Version du document LSP invalide.")?;
         let action = required(body, "action")?;
         let method = match action {
             "definition" => "textDocument/definition",
@@ -493,7 +521,7 @@ impl LanguageServer {
         if action == "references" {
             params["context"] = json!({"includeDeclaration":true});
         }
-        let result = self.rpc(method, params, 12)?;
+        let result = self.rpc(method, params, 12, Some((&uri, revision)))?;
         if matches!(action, "hover" | "completion") {
             return Ok(result);
         }
@@ -505,7 +533,8 @@ impl LanguageServer {
         let locations = entries
             .into_iter()
             .filter_map(|entry| {
-                let name = self.path_name(
+                let name = path_name(
+                    &self.workspace,
                     entry["uri"]
                         .as_str()
                         .or_else(|| entry["targetUri"].as_str())?,
@@ -531,9 +560,42 @@ impl LanguageServer {
     }
 }
 
+fn path_name(workspace: &Workspace, uri: &str) -> Option<String> {
+    let path = dunce::canonicalize(Url::parse(uri).ok()?.to_file_path().ok()?).ok()?;
+    let name = workspace.reference_name(&path).ok()?;
+    (!name.is_empty()).then_some(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_and_locations_follow_workspace_path_rules() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let workspace = Workspace::open(&root, fixture.path()).unwrap();
+        for (name, allowed) in [
+            (".github/workflows/ci.yml", true),
+            (".gitlab-ci.yml", true),
+            (".gitignore", true),
+            (".git/config", false),
+            (".vslight-state/data", false),
+            (".npm-cache/data", false),
+            (".cargo-cache/data", false),
+            ("../outside.yml", false),
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            let uri = Url::from_file_path(dunce::canonicalize(path).unwrap()).unwrap();
+            assert_eq!(
+                path_name(&workspace, uri.as_str()).as_deref(),
+                allowed.then_some(name)
+            );
+        }
+    }
 
     #[test]
     fn reads_consecutive_messages_with_utf8_byte_lengths() {

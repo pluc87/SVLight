@@ -3,7 +3,8 @@ use super::{
     acp::{Acp, Agent},
     codex::{self, Codex},
     detail,
-    editor_action::EditorRun,
+    editor_action::{EditorAction, EditorRun},
+    process_job::CommandJobs,
     profile::Profile,
     required,
     terminal::{self, Terminal},
@@ -23,6 +24,15 @@ pub(super) struct RuntimeRequest<'a> {
 }
 
 impl Desktop {
+    fn same_runtime(
+        &self,
+        state: &WindowState,
+        jobs: &Arc<CommandJobs>,
+        workspace: &Workspace,
+    ) -> bool {
+        !state.closed && Arc::ptr_eq(jobs, &state.git_jobs) && workspace.trusted(&self.data)
+    }
+
     pub(super) fn runtime_request(
         &self,
         request: RuntimeRequest<'_>,
@@ -54,22 +64,44 @@ impl Desktop {
                                 .into(),
                         );
                     }
-                    if !state
+                    if let Some(client) = state
                         .acp
                         .get(name)
-                        .is_some_and(|agent| agent.alive.load(Ordering::Acquire))
+                        .filter(|client| client.alive.load(Ordering::Acquire))
                     {
-                        let client = Acp::start(
-                            agent,
-                            window,
-                            &workspace,
-                            &profile,
-                            self.active_acp_sessions.clone(),
-                            true,
-                        )?;
-                        state.acp.insert(agent.key(), client);
+                        client.require_ready()?;
+                        return Ok(serde_json::json!({ "connection": client.connection,
+                            "images":client.prompt_images.load(Ordering::Acquire) }));
                     }
-                    Ok(Value::Null)
+                    let jobs = state.git_jobs.clone();
+                    drop(state);
+                    let client = Acp::start(
+                        agent,
+                        window,
+                        &workspace,
+                        &profile,
+                        self.active_acp_sessions.clone(),
+                        Some(required(body, "connection")?.to_owned()),
+                    )?;
+                    let mut state = window_state.lock().unwrap();
+                    if !self.same_runtime(&state, &jobs, &workspace)
+                        || state
+                            .acp
+                            .get(name)
+                            .is_some_and(|other| other.alive.load(Ordering::Acquire))
+                        || state.terminals.values().any(|(kind, terminal)| {
+                            kind == name && terminal.alive.load(Ordering::Acquire)
+                        })
+                    {
+                        drop(state);
+                        client.close();
+                        return Err("L’agent ou le dossier a changé pendant le démarrage.".into());
+                    }
+                    state.acp.insert(agent.key(), client.clone());
+                    drop(state);
+                    client.initialize()?;
+                    Ok(serde_json::json!({ "connection": client.connection,
+                        "images":client.prompt_images.load(Ordering::Acquire) }))
                 }
                 "stop" => {
                     if let Some(client) = state.acp.remove(name) {
@@ -84,6 +116,7 @@ impl Desktop {
                         .cloned()
                         .ok_or("Démarre l’agent dans cette fenêtre.")?;
                     drop(state);
+                    client.require_ready()?;
                     client.request(&workspace, action, body)
                 }
             };
@@ -92,25 +125,11 @@ impl Desktop {
             "editor/models" => {
                 let tool = body["agent"].as_str().unwrap_or("codex");
                 if tool != "codex" {
-                    let agent = match tool {
-                        "claude" => Agent::Claude,
-                        "vibe" => Agent::Vibe,
-                        "opencode" => Agent::OpenCode,
-                        _ => return Err("Agent inconnu.".into()),
+                    return if matches!(tool, "claude" | "vibe" | "opencode") {
+                        Ok(serde_json::json!([]))
+                    } else {
+                        Err("Agent inconnu.".into())
                     };
-                    drop(state);
-                    let scratch = tempfile::tempdir_in(&self.data).map_err(detail)?;
-                    let client = Acp::start(
-                        agent,
-                        window,
-                        &workspace,
-                        &profile,
-                        self.active_acp_sessions.clone(),
-                        false,
-                    )?;
-                    let models = client.models(scratch.path());
-                    client.close();
-                    return models;
                 }
                 let existing = state
                     .codex
@@ -118,18 +137,10 @@ impl Desktop {
                     .filter(|client| client.alive.load(Ordering::Acquire));
                 drop(state);
                 if let Some(client) = existing {
+                    client.require_ready()?;
                     return client.models();
                 }
-                let client = Codex::start(
-                    window,
-                    &workspace,
-                    &profile,
-                    self.active_threads.clone(),
-                    false,
-                )?;
-                let models = client.models();
-                client.close();
-                models
+                Ok(serde_json::json!([]))
             }
             "profile/login" => {
                 let agent = required(body, "agent")?;
@@ -156,7 +167,10 @@ impl Desktop {
                         .clone()
                         .filter(|client| client.alive.load(Ordering::Acquire));
                     drop(state);
-                    client.map_or(Ok(Value::Null), |client| client.account())
+                    client.map_or(Ok(Value::Null), |client| {
+                        client.require_ready()?;
+                        client.account()
+                    })
                 }
                 "claude" => {
                     drop(state);
@@ -193,11 +207,31 @@ impl Desktop {
                 if state.editor_actions.len() >= 2 || state.editor_actions.contains_key(id) {
                     return Err("Deux réponses maximum sont calculées en parallèle.".into());
                 }
-                let run = EditorRun::start(&workspace.root, &self.data, &profile, body)?;
-                let action = run.action.clone();
+                let shared = body["agent"].as_str().unwrap_or("codex") == "codex";
+                enum Run {
+                    Shared(Arc<Codex>),
+                    Isolated(EditorRun),
+                }
+                let (run, action) = if shared {
+                    let client = state
+                        .codex
+                        .clone()
+                        .ok_or("Démarre Codex pour utiliser les actions IA.")?;
+                    client.require_ready()?;
+                    (Run::Shared(client), Arc::new(EditorAction::shared()))
+                } else {
+                    let run = EditorRun::start(&workspace.root, &self.data, &profile, body)?;
+                    let action = run.action.clone();
+                    (Run::Isolated(run), action)
+                };
                 state.editor_actions.insert(id.to_owned(), action.clone());
                 drop(state);
-                let result = run.result();
+                let result = match run {
+                    Run::Shared(client) => tempfile::tempdir_in(&self.data)
+                        .map_err(detail)
+                        .and_then(|scratch| client.editor_action(scratch.path(), body, &action)),
+                    Run::Isolated(run) => run.result(),
+                };
                 let mut state = window_state.lock().unwrap();
                 if state
                     .editor_actions
@@ -218,20 +252,45 @@ impl Desktop {
                 Ok(Value::Null)
             }
             "codex/start" => {
-                if !state
+                let client = if let Some(client) = state
                     .codex
                     .as_ref()
-                    .is_some_and(|codex| codex.alive.load(Ordering::Acquire))
+                    .filter(|client| client.alive.load(Ordering::Acquire))
                 {
-                    state.codex = Some(Codex::start(
+                    client.require_ready()?;
+                    let client = client.clone();
+                    drop(state);
+                    client
+                } else {
+                    let jobs = state.git_jobs.clone();
+                    drop(state);
+                    let client = Codex::start(
                         window,
                         &workspace,
                         &profile,
                         self.active_threads.clone(),
-                        true,
-                    )?);
-                }
-                Ok(serde_json::json!({ "saved": codex::saved_thread(&workspace) }))
+                        Some(required(body, "connection")?.to_owned()),
+                    )?;
+                    let mut state = window_state.lock().unwrap();
+                    if !self.same_runtime(&state, &jobs, &workspace)
+                        || state
+                            .codex
+                            .as_ref()
+                            .is_some_and(|other| other.alive.load(Ordering::Acquire))
+                    {
+                        drop(state);
+                        client.close();
+                        return Err("Codex ou le dossier a changé pendant le démarrage.".into());
+                    }
+                    state.codex = Some(client.clone());
+                    drop(state);
+                    client.initialize()?;
+                    client
+                };
+                Ok(serde_json::json!({
+                    "saved": codex::saved_thread(&workspace),
+                    "connection": client.connection,
+                }))
             }
             "codex/stop" => {
                 if let Some(codex) = state.codex.take() {
@@ -239,34 +298,50 @@ impl Desktop {
                 }
                 Ok(Value::Null)
             }
-            "codex/prompt" | "codex/interrupt" | "codex/approve" | "codex/models"
-            | "codex/sessions" | "codex/open" | "codex/history" | "codex/compact" | "codex/new" => {
+            "codex/prompt" | "codex/steer" | "codex/interrupt" | "codex/approve"
+            | "codex/models" | "codex/sessions" | "codex/open" | "codex/history"
+            | "codex/compact" | "codex/new" | "codex/usage" => {
                 let codex = state
                     .codex
                     .clone()
                     .ok_or("Démarre Codex dans cette fenêtre.")?;
                 drop(state);
+                codex.require_ready()?;
                 match route {
                     "codex/prompt" => codex.prompt(&workspace, body),
+                    "codex/steer" => codex.steer(body),
                     "codex/interrupt" => codex.interrupt(),
                     "codex/models" => codex.models(),
                     "codex/sessions" => codex.sessions(&workspace, body),
                     "codex/open" => codex.open_session(&workspace, body),
                     "codex/history" => codex.history(body),
                     "codex/compact" => codex.compact(),
+                    "codex/usage" => codex.usage(),
                     "codex/new" => codex.new_thread(&workspace),
                     _ => codex.approve(body),
                 }
             }
             "terminal/start" => {
-                state
-                    .terminals
-                    .retain(|_, (_, terminal)| terminal.alive.load(Ordering::Acquire));
                 let id = required(body, "id")?.to_owned();
                 let kind = required(body, "kind")?;
                 if !matches!(kind, "shell" | "zcode") && !profile.id.is_empty() {
                     return Err("Utilise le panneau de conversation avec un profil isolé.".into());
                 }
+                if id.len() != 36 || !id.bytes().all(|ch| ch.is_ascii_hexdigit() || ch == b'-') {
+                    return Err("Identifiant de terminal invalide.".into());
+                }
+                let jobs = state.git_jobs.clone();
+                drop(state);
+                let program = Terminal::prepare(&workspace.root, &profile, body, &jobs)?;
+                let mut state = window_state.lock().unwrap();
+                if !self.same_runtime(&state, &jobs, &workspace) {
+                    return Err(
+                        "Le dossier ou le profil a changé pendant l’ouverture du terminal.".into(),
+                    );
+                }
+                state
+                    .terminals
+                    .retain(|_, (_, terminal)| terminal.alive.load(Ordering::Acquire));
                 if state
                     .acp
                     .get(kind)
@@ -279,25 +354,16 @@ impl Desktop {
                 if state.terminals.len() >= 12
                     || (kind != "shell" && state.terminals.values().any(|(live, _)| live == kind))
                     || state.terminals.contains_key(&id)
-                    || id.len() != 36
-                    || !id.bytes().all(|ch| ch.is_ascii_hexdigit() || ch == b'-')
                 {
                     return Err("Impossible d’ouvrir ce terminal.".into());
                 }
                 let weak = Arc::downgrade(window_state);
                 let closed_id = id.clone();
-                let terminal = Terminal::start(
-                    window,
-                    &workspace.root,
-                    &profile,
-                    id.clone(),
-                    body,
-                    move || {
-                        if let Some(window) = weak.upgrade() {
-                            window.lock().unwrap().terminals.remove(&closed_id);
-                        }
-                    },
-                )?;
+                let terminal = Terminal::start(window, id.clone(), body, program, move || {
+                    if let Some(window) = weak.upgrade() {
+                        window.lock().unwrap().terminals.remove(&closed_id);
+                    }
+                })?;
                 state
                     .terminals
                     .insert(id, (kind.into(), Arc::new(terminal)));
