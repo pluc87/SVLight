@@ -14,7 +14,7 @@ export function createSessionStrip({ tabs, prompt, select }) {
       tab.type = "button";
       tab.textContent = entry.title || "Fil sans titre";
       tab.title = tab.textContent;
-      tab.disabled = busy;
+      tab.disabled = busy && !active && id == null;
       if (active) tab.setAttribute("aria-current", "true");
       tab.onclick = () => select(id, entry.title);
       item.append(tab);
@@ -50,7 +50,7 @@ export function createSessionStrip({ tabs, prompt, select }) {
     setBusy(value) {
       if (busy === value) return;
       busy = value;
-      for (const button of tabs.querySelectorAll("button")) button.disabled = busy;
+      render();
     },
     activate(id, title) {
       if (id !== current) {

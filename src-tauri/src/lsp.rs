@@ -126,6 +126,7 @@ struct Document {
 pub struct LanguageServer {
     pub alive: AtomicBool,
     ready: AtomicBool,
+    will_rename: AtomicBool,
     incremental: AtomicU8,
     workspace: Workspace,
     language: String,
@@ -176,6 +177,7 @@ impl LanguageServer {
         let server = Arc::new(Self {
             alive: AtomicBool::new(true),
             ready: AtomicBool::new(false),
+            will_rename: AtomicBool::new(false),
             incremental: AtomicU8::new(1),
             workspace: workspace.clone(),
             language: language.into(),
@@ -255,7 +257,7 @@ impl LanguageServer {
                 "clientInfo":{"name":"SVLight","version":env!("CARGO_PKG_VERSION")},
                 "capabilities":{
                     "general":{"positionEncodings":["utf-16"]},
-                    "workspace":{"workspaceFolders":true,"configuration":true},
+                    "workspace":{"workspaceFolders":true,"configuration":true,"fileOperations":{"willRename":true}},
                     "textDocument":{
                         "synchronization":{"dynamicRegistration":false},
                         "completion":{"completionItem":{"snippetSupport":false}},
@@ -267,6 +269,10 @@ impl LanguageServer {
             20,
             None,
         )?;
+        self.will_rename.store(
+            response["capabilities"]["workspace"]["fileOperations"]["willRename"].is_object(),
+            Ordering::Release,
+        );
         let sync = &response["capabilities"]["textDocumentSync"];
         let kind = sync
             .as_u64()
@@ -481,6 +487,26 @@ impl LanguageServer {
             },
         );
         Ok(revision)
+    }
+
+    pub fn rename_preview(&self, workspace: &Workspace, from: &str, target: &str) -> Result<Value> {
+        if !self.ready.load(Ordering::Acquire) || !self.will_rename.load(Ordering::Acquire) {
+            return Ok(json!([]));
+        }
+        let old = workspace.local_path(from)?;
+        let (_, new) = workspace.new_entry_path(target)?;
+        let uri = |path: &Path| {
+            Url::from_file_path(path).map_err(|_| "Chemin du fichier LSP invalide.".to_owned())
+        };
+        let result = self.rpc(
+            "workspace/willRenameFiles",
+            json!({
+                "files":[{"oldUri":uri(&old)?.as_str(),"newUri":uri(&new)?.as_str()}]
+            }),
+            12,
+            None,
+        )?;
+        crate::lsp_rename::preview(workspace, &result)
     }
 
     pub fn request(&self, workspace: &Workspace, route: &str, body: &Value) -> Result<Value> {

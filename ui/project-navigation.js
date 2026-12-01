@@ -1,4 +1,9 @@
 import { $, button, element, query, status, report } from "./dom.js";
+import { t } from "./i18n.js";
+
+export function validProjectPattern(source) {
+  try { new RegExp(source, "u"); return true; } catch { return false; }
+}
 
 export function projectNavigation({ api, files, openReference, showSearch, workspace, lsp }) {
   let semanticWorker;
@@ -111,10 +116,15 @@ export function projectNavigation({ api, files, openReference, showSearch, works
     }
     const text = $("project-search-input").value;
     const caseSensitive = $("project-search-case").checked;
+    const regex = $("project-search-regex").checked;
     const revision = ++searchRevision;
+    if (regex && !validProjectPattern(text)) {
+      results.textContent = t("Expression régulière invalide.");
+      return;
+    }
     results.replaceChildren(element("p", "Recherche…", "group-label"));
     try {
-      const page = await api("search", { text, caseSensitive });
+      const page = await api("search", { text, caseSensitive, regex });
       if (revision !== searchRevision) return;
       const exact = page.hits.length === 1 ? "1 résultat" : `${page.hits.length} résultats`;
       results.replaceChildren(element("div", page.truncated ? "200 premiers résultats" : exact, "group-label"));

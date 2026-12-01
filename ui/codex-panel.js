@@ -1,16 +1,48 @@
-import { $, element, button, status, report } from "./dom.js";
-import { fileReference, formatAgentReply } from "./agent-links.js";
+import { basename, element, button, status, report } from "./dom.js";
+import { fileReference } from "./agent-links.js";
 import { cachedSessions, rememberSessions } from "./session-cache.js";
 import { createSessionStrip, setAgentToggle, setHistoryVisible } from "./session-strip.js";
 import { approvalCard } from "./approval-card.js";
+import { codexRecovery } from "./codex-recovery.js";
+import { rememberThreadPermission, threadPermission } from "./thread-permissions.js";
 import { agentConnection } from "./agent-connection.js";
 import { agentClipboard } from "./agent-clipboard.js";
+import { composerIndicators } from "./agent-composer.js";
 import { agentImages } from "./agent-images.js";
+import { formatRelayReply, relayMessage } from "./agent-relay.js";
+import { assistantReplies } from "./agent-replies.js";
+import { conversationScroll } from "./conversation-scroll.js";
 import { t } from "./i18n.js";
 
-export function codexPanel({ api, workspace, isActive, models, openReference, refreshGit, renderAgents, sessionScope, showDiff, withMentions, reviews, turnFinished, previewImage }) {
+export function codexPanel({ $, signal, worktree, parallel, api, workspace, isActive, models, openReference, refreshGit, renderAgents, sessionScope, showDiff, withMentions, reviews, turnFinished, linkedReply, previewImage, pasteCommand }) {
   let pendingEditorContext = "";
   let preferredThread;
+  let openingThread;
+  let resumeRequested = false;
+  const recovery = codexRecovery(sessionScope);
+  const reviewer = $("codex-reviewer");
+  const indicators = composerIndicators($("codex-state"), $("codex-mode"));
+  indicators.permission(reviewer);
+  if (worktree) {
+    const label = $("codex-worktree");
+    label.hidden = false;
+    label.textContent = basename(worktree.replaceAll("\\", "/"));
+    label.title = worktree;
+  }
+  function restoreReviewer(id) {
+    const mode = threadPermission(sessionScope(), "codex", id, "reviewer");
+    reviewer.value = [...reviewer.options].some((option) => option.value === mode) ? mode : "user";
+    indicators.refresh();
+    indicators.emphasize(reviewer.value === "auto_review");
+  }
+  function saveReviewer(id, mode) {
+    try { rememberThreadPermission(sessionScope(), "codex", id, "reviewer", mode); }
+    catch (error) { report(error); }
+  }
+  reviewer.onchange = () => {
+    saveReviewer(currentThread, reviewer.value);
+    indicators.emphasize(reviewer.value === "auto_review");
+  };
   let reviewTicket;
   const busy = () => openingSession || runningTurn || sendingPrompt || $("toggle-codex").disabled;
   let codexEnabled = false;
@@ -18,7 +50,6 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
   let preparing;
   let codexGeneration = 0;
   let runningTurn = false;
-  let turnDeadline;
   let compacting = false;
   let openingSession = false;
   let currentThread;
@@ -31,30 +62,37 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
   let pendingSteer;
   let detachedDraft = "";
   let codexRelay;
+  const replies = assistantReplies();
   let codexReadOnly = false;
   let codexHistoryTimer;
   let latestCodexHistory = [];
-  let latestCodexSnapshot;
   const codexFollowingLabel = "Suivi du fil";
   const codexSessions = createSessionStrip({
     tabs: $("codex-sessions"),
     prompt: $("prompt"),
     select(id, title) {
       if (id === currentThread) showCodexHistory(false);
+      else if (currentThread || busy()) parallel(id, { title }).catch(report);
       else openSession(id, false, title).catch(report);
     },
   });
 
-  agentClipboard({ bar: $("toggle-codex").parentElement, log: $("conversation"), prompt: $("prompt"),
-    name: "Codex", scope: () => codexSessions.current });
+  agentClipboard({ api, log: $("conversation"), prompt: $("prompt"),
+    name: "Codex", scope: () => codexSessions.current, fullTranscript, signal, pasteCommand });
   const images = agentImages({ prompt: $("prompt"), scope: () => codexSessions.current,
     available: () => codexEnabled && !runningTurn && !sendingPrompt && !openingSession && !resumeFailed, previewImage });
   const connection = agentConnection({
+    signal,
     start: (id) => api("codex/start", { connection: id }),
     toggle: $("toggle-codex"),
+    recover() {
+      resumeRequested = true;
+      $("toggle-codex").click();
+    },
     disconnected() {
       const interrupted = runningTurn || sendingPrompt;
-      preferredThread = currentThread || preferredThread;
+      preferredThread = openingThread || currentThread || preferredThread;
+      recovery.remember(preferredThread);
       const input = $("prompt");
       input.value = [pendingPrompt, pendingSteer, input.value].filter(Boolean).join("\n\n");
       if (!currentThread && !preferredThread && input.value) {
@@ -85,28 +123,20 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
   let sessionsRevision = 0;
   const codexItems = new Map();
   const approvals = new Map();
-  let scrollFrame;
+  const scrolling = conversationScroll($("conversation"), signal);
+  const scrollConversation = scrolling.update;
   const threadDiffs = new Map();
   function showDiffButton(thread = currentThread) {
     const count = threadDiffs.get(thread)?.size || 0;
     const control = $("codex-diff-button");
-    control.hidden = !count || !codexEnabled;
+    control.hidden = !showDiff || !count || !codexEnabled;
     control.textContent = count ? "Diff " + count : "Diff";
-    control.onclick = () => showDiff(thread, [...(threadDiffs.get(thread)?.values() || [])]);
+    control.onclick = () => showDiff?.(thread, [...(threadDiffs.get(thread)?.values() || [])]);
   }
 
-  function scrollConversation() {
-    if (scrollFrame) return;
-    scrollFrame = requestAnimationFrame(() => {
-      const log = $("conversation");
-      log.scrollTop = log.scrollHeight;
-      scrollFrame = undefined;
-    });
-  }
-
-  function message(text, kind = "") {
+  function message(text, kind = "", source) {
     $("codex-empty").hidden = true;
-    const node = formattedMessage(text, kind);
+    const node = formattedMessage(text, kind, source);
     const log = $("conversation");
     log.append(node);
     const isActivity = kind === "activity";
@@ -116,32 +146,27 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     return node;
   }
 
-  function formattedMessage(text, kind) {
+  function formattedMessage(text, kind, source) {
+    const excerpt = typeof text === "string" ? text.slice(0, 64_000) : "";
+    if (kind === "user") {
+      const relay = relayMessage(excerpt, source);
+      if (relay) return relay;
+    }
     const node = element("div", "", "message " + (kind === "activity" ? "tool activity" : kind));
     node.tabIndex = 0;
-    const excerpt = typeof text === "string" ? text.slice(0, 64_000) : "";
-    if (kind === "assistant") formatAgentReply(node, excerpt, workspace().root, openReference);
+    if (kind === "assistant") {
+      const id = currentThread;
+      formatRelayReply(node, excerpt, workspace().root, openReference, id && linkedReply && ((text) => linkedReply(id, text)));
+    }
     else node.textContent = excerpt;
     return node;
   }
 
   function codexState(running, text = running ? "En cours…" : codexReadOnly ? codexFollowingLabel : "Prêt") {
-    if (!running) clearTimeout(turnDeadline);
-    else if (!runningTurn) {
-      const generation = codexGeneration;
-      turnDeadline = setTimeout(async () => {
-        if (!runningTurn || generation !== codexGeneration) return;
-        try {
-          await api("codex/stop", {});
-          if (generation !== codexGeneration) return;
-          connection.lost();
-          message(t("Codex a été arrêté après 30 minutes sans fin de tour."), "error");
-        } catch (error) { report(error); }
-      }, 30 * 60_000);
-    }
     runningTurn = running;
     images.update();
     const busy = running || openingSession || sendingPrompt;
+    indicators.working(busy);
     const canSteer = running && activeTurnId && !compacting && !codexRelay && !reconnecting;
     $("send").disabled = resumeFailed || busy && !canSteer || steering;
     $("send").textContent = canSteer ? t("Ajouter au tour ↑", "Add to turn ↑") : t("Envoyer ↑", "Send ↑");
@@ -151,11 +176,15 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     if (codexReadOnly) {
       $("codex-state").title = "Historique actualisé. Envoyer reprend le fil dès que l’autre client libère l’écriture.";
     }
-    for (const id of ["codex-history-button", "new-codex", "codex-model", "codex-effort", "codex-speed", "codex-reviewer"]) {
+    for (const id of ["codex-model", "codex-effort", "codex-speed", "codex-reviewer"]) {
       $(id).disabled = busy;
     }
+    $("new-codex").title = t("Nouveau fil Codex");
     $("codex-effort-slider").disabled = busy || $("codex-effort").options.length <= 1;
     $("compact-codex").disabled = busy || !currentThread || codexReadOnly;
+    $("compact-codex").title = currentThread && codexSessions.title ?
+      t("Compacter le fil", "Compact thread") + " · " + codexSessions.title :
+      t("Compacter le contexte Codex", "Compact Codex context");
     codexSessions.setBusy(busy);
   }
 
@@ -175,6 +204,8 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
       pendingPrompt = pendingSteer = undefined;
       reconnecting = resumeFailed = false;
       openingSession = compacting = sendingPrompt = false;
+      openingThread = undefined;
+      replies.clear();
       currentThread = null;
       activeTurnId = undefined;
       steering = false;
@@ -243,13 +274,13 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
 
   function resetConversation() {
     $("conversation").replaceChildren($("older-messages"), $("codex-empty"));
+    scrolling.reset();
     $("older-messages").hidden = true;
     $("codex-empty").hidden = false;
     codexItems.clear();
     clearApprovals();
     turnsCursor = null;
     latestCodexHistory = [];
-    latestCodexSnapshot = undefined;
   }
 
   function setCodexReadOnly(readOnly) {
@@ -258,14 +289,12 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     clearTimeout(codexHistoryTimer);
     if (!readOnly) {
       latestCodexHistory = [];
-      latestCodexSnapshot = undefined;
       return;
     }
     const refresh = async () => {
       const thread = currentThread;
       if (isActive() && !document.hidden && !$("codex").hidden && !$("conversation").hidden &&
-          $("linked-threads").hidden &&
-          !openingSession && !sendingPrompt && !$("layout").classList.contains("agents-collapsed")) {
+          !openingSession && !sendingPrompt) {
         try { await loadMessages(undefined, true); } catch { /* Retry on the next refresh. */ }
       }
       if (codexReadOnly && currentThread === thread && codexHistoryTimer === timer) {
@@ -277,6 +306,31 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     schedule();
   }
 
+  async function fullTranscript() {
+    const thread = currentThread;
+    const generation = codexGeneration;
+    const pages = [];
+    const seen = new Set();
+    const encoder = new TextEncoder();
+    let bytes = 0;
+    let cursor;
+    for (let index = 0; index < 100; index++) {
+      const page = await api("codex/history", { cursor });
+      if (generation !== codexGeneration || thread !== currentThread || page.id !== thread) {
+        throw Error(t("Le fil a changé pendant l’export."));
+      }
+      const content = page.messages.map(({ role, text }) =>
+        "## " + (role === "user" ? t("Toi") : "Codex") + "\n\n" + text).join("\n\n");
+      bytes += encoder.encode(content).length + 2;
+      if (bytes > 2_000_000 || seen.has(page.nextCursor)) break;
+      pages.unshift(content);
+      cursor = page.nextCursor;
+      if (!cursor) return pages.join("\n\n");
+      seen.add(cursor);
+    }
+    return "_ " + t("Historique exporté partiellement.") + " _\n\n" + pages.join("\n\n");
+  }
+
   async function loadMessages(cursor, refresh = false) {
     const generation = codexGeneration;
     const thread = currentThread;
@@ -284,31 +338,54 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     const page = await api("codex/history", { cursor });
     if (generation !== codexGeneration || thread !== currentThread || page.id !== thread) return;
     if (refresh && (!codexReadOnly || openingSession || sendingPrompt)) return;
-    const snapshot = !cursor && codexReadOnly && JSON.stringify(page.messages);
-    if (refresh && snapshot === latestCodexSnapshot) return;
     const capacity = cursor ? Math.max(0, 1000 - log.querySelectorAll(".message").length) : 250;
     const messages = capacity ? page.messages.slice(-capacity) : [];
-    const nodes = messages.map(({ text, role }) => formattedMessage(text, role));
-    const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
-    if (refresh) {
-      const ids = new Set(page.messages.map(({ id }) => id).filter(Boolean));
-      const overlap = latestCodexHistory.findIndex(({ id }) => ids.has(id));
-      if (overlap !== -1) {
-        for (const { node } of latestCodexHistory.splice(overlap)) node.remove();
+    if (!cursor && codexReadOnly) {
+      mergeRecentMessages(log, messages);
+      if (!refresh && page.condensed) {
+        $("older-messages").after(element("p", t("Aperçu allégé pour ce tour volumineux."), "group-label"));
       }
-      log.append(...nodes);
-    } else {
+    } else if (!refresh) {
+      const nodes = messages.map(({ text, role }) => formattedMessage(text, role));
+      if (page.condensed) {
+        nodes.unshift(element("p", t("Aperçu allégé pour ce tour volumineux."), "group-label"));
+      }
       $("older-messages").after(...nodes);
-      turnsCursor = cursor && capacity <= nodes.length ? null : page.nextCursor;
+    }
+    if (!refresh) {
+      turnsCursor = cursor && capacity <= messages.length ? null : page.nextCursor;
       $("older-messages").hidden = !turnsCursor;
     }
-    if (!cursor && codexReadOnly) {
-      latestCodexSnapshot = snapshot;
-      latestCodexHistory.push(...nodes.map((node, index) => ({ node, id: messages[index].id })));
-      for (const { node } of latestCodexHistory.splice(0, Math.max(0, latestCodexHistory.length - 250))) node.remove();
+    if (log.querySelector(".message")) $("codex-empty").hidden = true;
+    if (!cursor) scrollConversation();
+  }
+
+  function mergeRecentMessages(log, messages) {
+    // A summary page can omit items that were visible on the previous poll.
+    const known = new Map(latestCodexHistory.map((entry) => [entry.id, entry]));
+    let before = latestCodexHistory.length;
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const { id, text, role } = messages[index];
+      if (!text?.trim()) continue;
+      const key = id ?? JSON.stringify([role, text]);
+      const entry = known.get(key);
+      if (entry) {
+        if (!entry.text.startsWith(text)) {
+          const node = formattedMessage(text, role);
+          entry.node.replaceWith(node);
+          Object.assign(entry, { node, text });
+        }
+        before = latestCodexHistory.indexOf(entry);
+      } else {
+        const node = formattedMessage(text, role);
+        const added = { id: key, text, node };
+        log.insertBefore(node, latestCodexHistory[before]?.node ?? null);
+        latestCodexHistory.splice(before, 0, added);
+        known.set(key, added);
+      }
     }
-    if (nodes.length || log.querySelector(".message")) $("codex-empty").hidden = true;
-    if (!cursor && (!refresh || atEnd)) scrollConversation();
+    const overflow = Math.max(0, latestCodexHistory.length - 250);
+    for (const { node } of latestCodexHistory.splice(0, overflow)) node.remove();
   }
 
   async function openSession(id, archived = false, title) {
@@ -318,6 +395,7 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
       return;
     }
     openingSession = true;
+    openingThread = id;
     const generation = codexGeneration;
     codexState(false, "Ouverture du fil…");
     try {
@@ -333,14 +411,17 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
       renderModelOptions(true);
       resetConversation();
       codexSessions.activate(session.id, title || session.title);
+      restoreReviewer(session.id);
       preferredThread = undefined;
       connection.ready();
       restoreDraft();
       showCodexHistory(false);
       await loadMessages();
+      if (generation === codexGeneration) recovery.clear(session.id);
     } finally {
       if (generation === codexGeneration) {
         openingSession = false;
+        openingThread = undefined;
         codexState(false, resumeFailed ? "Choisis un fil ou crée un nouveau fil." : undefined);
       }
     }
@@ -352,7 +433,10 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     const archived = $("history-archived").checked;
     const search = $("history-search").value.trim();
     const scope = sessionScope();
-    const canCache = !archived && !search;
+    const selectedWorktree = $("codex-history-worktree").value || undefined;
+    const externalExec = Boolean(selectedWorktree && $("codex-history-exec").checked);
+    $("codex-history-exec-label").hidden = !selectedWorktree;
+    const canCache = !archived && !search && !selectedWorktree;
     $("history-more").hidden = true;
     function show(entries) {
       for (const session of entries) {
@@ -360,12 +444,16 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
           if (openingSession) return;
           row.disabled = true;
           try {
-            await openSession(session.id, archived, session.name || session.preview);
+            const label = session.name || session.preview;
+            const title = selectedWorktree ? basename(selectedWorktree.replaceAll("\\", "/")) + (label ? " · " + label : "") : label;
+            if (selectedWorktree || (session.id !== currentThread && (currentThread || busy()))) {
+              await parallel(session.id, { archived, title, worktree: selectedWorktree || worktree });
+              showCodexHistory(false);
+            } else await openSession(session.id, archived, title);
           } catch (error) {
-            row.disabled = false;
             report(error);
             if (!$("codex-history").hidden) list.prepend(element("p", error.message, "group-label"));
-          }
+          } finally { row.disabled = false; }
         }, "history-row");
         row.append(element("strong", session.name || session.preview || "Session sans titre"));
         if (session.name && session.preview && session.name !== session.preview) {
@@ -383,7 +471,10 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
       else list.append(element("p", "Chargement…", "group-label"));
     }
     try {
-      const page = await api("codex/sessions", { archived, search: search || null, cursor: append ? sessionsCursor : null });
+      const page = await api("codex/sessions", {
+        archived, search: search || null, cursor: append ? sessionsCursor : null,
+        worktree: selectedWorktree, externalExec,
+      });
       if (revision !== sessionsRevision) return;
       if (!append) list.replaceChildren();
       sessionsCursor = page.nextCursor;
@@ -397,6 +488,19 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
         list.replaceChildren(element("p", error.message, "group-label"));
       }
     }
+  }
+
+  async function loadWorktrees() {
+    const select = $("codex-history-worktree");
+    const dirs = await api("codex/worktrees");
+    if ($("codex-history").hidden) return;
+    options(select, [["", t("Ce dossier")], ...dirs.map((dir) => [dir, basename(dir.replaceAll("\\", "/"))])]);
+    select.hidden = dirs.length === 0;
+  }
+
+  function historyId() {
+    const value = $("history-search").value.trim();
+    return /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value) ? value : undefined;
   }
 
   function showApproval({ id, params }) {
@@ -449,6 +553,8 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     }
     if (codexRelay && codexRelay.id === (params.threadId || currentThread)) codexRelay.update(method, params);
     if (method === "turn/started") {
+      scrolling.beginReply();
+      replies.clear();
       reconnecting = false;
       activeTurnId = params.turn.id;
       codexState(true, compacting ? "Compaction…" : undefined);
@@ -465,6 +571,18 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
       }
     }
     if (method === "turn/completed") {
+      const id = params.threadId || currentThread;
+      if (!codexRelay && params.turn.status === "completed" && params.threadId) {
+        linkedReply?.(params.threadId, replies.values()).catch(report);
+      }
+      if (params.turn.status === "completed") {
+        for (const node of codexItems.values()) {
+          formatRelayReply(node, node.textContent, workspace().root, openReference,
+            id && linkedReply && ((text) => linkedReply(id, text))).then(scrollConversation);
+        }
+      }
+      codexItems.clear();
+      replies.clear();
       activeTurnId = pendingPrompt = pendingSteer = undefined;
       clearApprovals();
       finishReview(params.threadId || currentThread);
@@ -492,6 +610,7 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     }
     if (method === "item/agentMessage/delta") {
       if (typeof params.itemId !== "string" || typeof params.delta !== "string") return;
+      if (!codexRelay) replies.update(params.itemId, params.delta, true);
       if (!codexItems.has(params.itemId)) {
         if (codexItems.size >= 100) codexItems.delete(codexItems.keys().next().value);
         codexItems.set(params.itemId, message(""));
@@ -500,17 +619,25 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
       const delta = params.delta.slice(0, Math.max(0, 64_000 - node.textContent.length));
       if (node.firstChild) node.firstChild.appendData(delta);
       else node.append(delta);
-      scrollConversation();
+      if (delta) scrolling.reply();
     }
     if (method === "item/completed") {
       const { item } = params;
       if (!item) return;
       if (item.type === "agentMessage") {
+        if (!codexRelay) replies.update(item.id, item.text);
         const node = codexItems.get(item.id);
+        const finalText = typeof item.text === "string" ? item.text.slice(0, 64_000) : "";
         if (node) {
-          node.replaceChildren();
-          formatAgentReply(node, typeof item.text === "string" ? item.text.slice(0, 64_000) : "", workspace().root, openReference).then(scrollConversation);
-        } else message(item.text, "assistant");
+          const streamed = node.textContent;
+          const text = !finalText.trim() || streamed.startsWith(finalText) ? streamed : finalText;
+          const id = params.threadId || currentThread;
+          formatRelayReply(node, text,
+            workspace().root, openReference, id && linkedReply && ((text) => linkedReply(id, text))).then(scrollConversation);
+        } else if (finalText.trim()) {
+          message(finalText, "assistant");
+          scrolling.reply();
+        }
         codexItems.delete(item.id);
       } else if (item.type === "commandExecution") {
         message([item.command, item.aggregatedOutput].filter(Boolean).join("\n"), "activity");
@@ -551,9 +678,9 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
 
   async function codexPrompt(text, expectedSessionId, image) {
     const generation = codexGeneration;
-    const ticket = await reviews.start("codex");
+    const ticket = await reviews?.start("codex");
     if (generation !== codexGeneration) {
-      reviews.finish(ticket);
+      if (ticket) reviews.finish(ticket);
       throw Error("Codex a été arrêté.");
     }
     reviewTicket = ticket;
@@ -561,7 +688,7 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
       return await api("codex/prompt", {
         text, expectedSessionId, image, model: $("codex-model").value || null,
         effort: $("codex-effort").value || null, speed: $("codex-speed").value || null,
-        reviewer: $("codex-reviewer").value,
+        reviewer: reviewer.value,
       });
     } catch (error) {
       if (reviewTicket === ticket) finishReview(currentThread);
@@ -618,6 +745,7 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     if (fromComposer) $("prompt").value = "";
     $("codex-options").open = false;
     const sent = message(text || t("Image jointe"), "user");
+    const mode = reviewer.value;
     codexState(true, "Connexion…");
     try {
       const model = $("codex-model").value || null;
@@ -626,6 +754,7 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
       const session = await codexPrompt(input, currentThread ?? undefined, image);
       if (generation === codexGeneration) {
         images.clear(image);
+        if (!currentThread && mode !== "user") saveReviewer(session.id, mode);
         currentThread = session.id;
         showDiffButton();
         renderAgents();
@@ -636,6 +765,7 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
         codexSessions.activate(session.id);
         if (carryDraft) composer.value = [composer.value, carryDraft].filter(Boolean).join("\n\n");
         codexSessions.name(session.id, text);
+        renderAgents();
         if (model) threadModel = model;
         const state = $("codex-state").textContent;
         if (!runningTurn) codexState(false, state === codexFollowingLabel ? undefined : state);
@@ -667,17 +797,36 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     const generation = codexGeneration;
     loadCatalog(generation).catch(report);
     const saved = preferredThread || result.saved;
-    if (saved) {
+    const manual = resumeRequested;
+    resumeRequested = false;
+    const skipped = saved && !manual && recovery.blocked(saved);
+    if (saved && !skipped) {
       resumeFailed = true;
       const reopen = async () => {
+        recovery.remember(saved);
         await openSession(saved).catch(report);
         if (generation === codexGeneration && resumeFailed) connection.unavailable(reopen);
       };
       await reopen();
     } else {
+      if (skipped) {
+        resumeFailed = true;
+        try {
+          await api("codex/new", {});
+        } catch (error) {
+          if (generation === codexGeneration) connection.unavailable(() => prepareConversation(result, focus));
+          throw error;
+        }
+        if (generation !== codexGeneration) return;
+        resumeFailed = false;
+        preferredThread = undefined;
+      }
       resetConversation();
       codexSessions.activate(null);
+      restoreReviewer(null);
       restoreDraft();
+      if (skipped) message(t("Le fil interrompu reste dans l’historique. Nouveau fil prêt."), "assistant");
+      codexState(false);
     }
     if (generation !== codexGeneration) return;
     if (pendingEditorContext) {
@@ -718,6 +867,7 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     finally { $("toggle-codex").disabled = !workspace()?.trusted; }
   };
   $("new-codex").onclick = async () => {
+    if (busy() || currentThread) return parallel().catch(report);
     const generation = codexGeneration;
     openingSession = true;
     codexState(false, "Nouveau fil…");
@@ -732,6 +882,7 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
       renderAgents();
       setCodexReadOnly(false);
       codexSessions.activate(null);
+      restoreReviewer(null);
       restoreDraft();
       showCodexHistory(false);
       resetConversation();
@@ -772,7 +923,23 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
   $("codex-history-button").onclick = () => {
     const visible = $("codex-history").hidden;
     showCodexHistory(visible);
-    if (visible) loadSessions();
+    if (visible) {
+      loadWorktrees().catch(report);
+      loadSessions();
+    }
+  };
+  $("codex-history-worktree").onchange = () => loadSessions();
+  $("codex-history-exec").onchange = () => loadSessions();
+  $("history-search").oninput = () => { $("codex-open-id").hidden = !historyId(); };
+  $("codex-open-id").onclick = async () => {
+    const id = historyId();
+    if (!id) return;
+    const path = $("codex-history-worktree").value || worktree;
+    const archived = $("history-archived").checked;
+    try {
+      await parallel(id, { worktree: path, archived });
+      showCodexHistory(false);
+    } catch (error) { report(error); }
   };
   $("history-search-form").onsubmit = (event) => { event.preventDefault(); loadSessions(); };
   $("history-archived").onchange = () => loadSessions();
@@ -785,7 +952,8 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
   };
   $("interrupt").onclick = () => api("codex/interrupt", {}).catch(report);
 
-  async function deliver(member, text, canStart, stillActive) {
+  async function deliver(member, text, canStart, stillActive, delivered, source) {
+    if (recovery.blocked(member.id)) throw Error(t("Reprends ce fil manuellement depuis l’historique."));
     if (connection.needsResume) throw Error(t("Reprendre la conversation"));
     if ($("toggle-codex").disabled) throw Error("Codex est occupé.");
     if (!codexEnabled && canStart) {
@@ -802,36 +970,20 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
 
     const generation = codexGeneration;
     sendingPrompt = true;
-    const sent = message(text, "user");
+    const sent = message(text, "user", source);
     codexState(true, "Connexion…");
-    const parts = new Map();
-    let size = 0;
-    let timer;
+    const parts = assistantReplies();
     let relay;
     const reply = new Promise((resolve, reject) => {
-      timer = setTimeout(() => {
-        reject(Error("Codex n’a pas signalé la fin du tour dans le délai imparti."));
-        if (generation === codexGeneration) api("codex/interrupt", {}).catch(report);
-      }, 15 * 60_000);
       relay = codexRelay = {
         id: member.id, reject,
         update(method, params) {
           const item = params.item;
           if (method === "item/agentMessage/delta" || (method === "item/completed" && item?.type === "agentMessage")) {
-            const id = item?.id ?? params.itemId;
-            const previous = parts.get(id) || "";
-            const text = item ? item.text || "" : previous + params.delta;
-            const next = text.slice(-16_000);
-            size += next.length - previous.length;
-            parts.set(id, next);
-            if (size > 32_000 || parts.size > 20) {
-              const first = parts.keys().next().value;
-              size -= parts.get(first).length;
-              parts.delete(first);
-            }
+            parts.update(item?.id ?? params.itemId, item?.text ?? params.delta, !item);
           }
           if (method === "turn/completed") {
-            if (params.turn.status === "completed") resolve([...parts.values()].join("\n\n"));
+            if (params.turn.status === "completed") resolve(parts.values());
             else reject(Error(params.turn.error?.message || "Le tour Codex a été interrompu ou a échoué."));
           }
         },
@@ -841,13 +993,13 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     try {
       const request = codexPrompt(text, member.id).then((result) => {
         accepted = true;
+        delivered();
         if (generation === codexGeneration) setCodexReadOnly(false);
         return result;
       });
       const [, response] = await Promise.all([request, reply]);
       return response;
     } finally {
-      clearTimeout(timer);
       if (codexRelay === relay) codexRelay = undefined;
       if (generation === codexGeneration) {
         if (!accepted) sent.remove();
@@ -867,7 +1019,36 @@ export function codexPanel({ api, workspace, isActive, models, openReference, re
     input.value = [input.value, text].filter(Boolean).join("\n\n");
     input.focus();
   }
-  return { get enabled() { return codexEnabled; }, get current() { return currentThread; }, get sessions() { return codexSessions; }, busy, setCodex, openSession, receive: receiveCodex, message, addContext, deliver,
+  return { get enabled() { return codexEnabled; }, get current() { return currentThread; }, get title() { return codexSessions.title; }, get sessions() { return codexSessions; }, busy, setCodex, openSession, receive: receiveCodex, message, addContext, deliver, restoreScroll: scrolling.restore,
+    async startTab(id, { archived = false, title, prepare = false, initialMode } = {}) {
+      if (prepare) {
+        openingSession = true;
+        try {
+          await ensureStarted();
+          await preparing;
+          if (!codexEnabled || currentThread) throw Error(t("Impossible d’ouvrir ce fil."));
+          const generation = codexGeneration;
+          const thread = await api("codex/prepare-thread");
+          if (generation !== codexGeneration) throw Error(t("Codex a été arrêté."));
+          currentThread = thread.id;
+          codexSessions.activate(thread.id, title);
+          if (initialMode === "auto_review") rememberThreadPermission(sessionScope(), "codex", thread.id, "reviewer", initialMode);
+          restoreReviewer(thread.id);
+          showDiffButton();
+        } finally {
+          openingSession = false;
+          codexState(false);
+          renderAgents();
+        }
+        return;
+      }
+      await ensureStarted(!id);
+      await preparing;
+      if (id) await openSession(id, archived, title);
+      if (!codexEnabled || (id && currentThread !== id)) throw Error(t("Impossible d’ouvrir ce fil."));
+      if (id && isActive()) $("prompt").focus();
+    },
+    get writable() { return codexEnabled && !codexReadOnly; },
     prefer(id) { preferredThread = id; },
     ensureStarted, sendPrompt,
     matches: connection.matches,

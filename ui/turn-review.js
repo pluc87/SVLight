@@ -1,10 +1,39 @@
 import { $, button, confirmAction, element, report, status } from "./dom.js";
 import { t } from "./i18n.js";
 
+export async function collectTurnContext(record, readDiff, full = false) {
+  const sample = full ? record.files : record.files.slice(0, 8);
+  const names = record.files.slice(0, full ? 80 : 48).map(({ name }) => name.slice(0, 160));
+  const patches = [];
+  const incomplete = [];
+  let remaining = full ? 38_000 : 11_200;
+  for (const { name } of sample) {
+    if (!remaining) { incomplete.push(name); continue; }
+    const { patch } = await readDiff(name);
+    if (!patch?.startsWith("diff --git")) { incomplete.push(name); continue; }
+    const excerpt = patch.slice(0, full ? remaining : Math.min(1400, remaining));
+    patches.push(excerpt);
+    remaining -= excerpt.length;
+    if (excerpt.length < patch.length) incomplete.push(name);
+  }
+  const history = record.history;
+  const truncated = Boolean(record.skipped || incomplete.length || sample.length < record.files.length ||
+    names.length < record.files.length || record.files.some(({ name }) => name.length > 160) ||
+    history?.added?.length > 640 || history?.removed?.length > 640);
+  const context = JSON.stringify({ total: record.files.length, names, skipped: record.skipped, overlap: record.overlap,
+    editorWrite: record.editorWrite, sampled: sample.length, textPatches: patches.length, truncated,
+    incomplete: incomplete.map((name) => name.slice(0, 160)),
+    history: history && { before: history.before, after: history.after, rewritten: history.rewritten,
+      added: history.added?.slice(0, 640), removed: history.removed?.slice(0, 640) },
+  });
+  return { text: [context, ...patches].join("\n\n"), truncated };
+}
+
 export function turnReview({ api, enabled, files, gitChanged, names, dirty, explainDiff }) {
   const records = new Map();
   const select = $("turn-reviews");
   const section = $("turn-review");
+  const summarize = $("turn-review-ai");
   let selected;
 
   async function start(agent) {
@@ -40,6 +69,7 @@ export function turnReview({ api, enabled, files, gitChanged, names, dirty, expl
     select.value = selected;
     const record = records.get(selected);
     if (!record) return;
+    summarize.disabled = record.preparingSummary || (!record.files.length && !record.history);
     const rows = $("turn-review-files");
     rows.replaceChildren();
     for (const file of record.files) {
@@ -120,8 +150,28 @@ export function turnReview({ api, enabled, files, gitChanged, names, dirty, expl
       status(t("Ce fichier n’a pas de diff textuel à expliquer."), true);
       return;
     }
-    explainDiff(name, detail.patch);
+    explainDiff(name, { text: detail.patch, truncated: false });
   }
+
+  summarize.onclick = async () => {
+    const record = records.get(selected);
+    if (!record || record.preparingSummary || !enabled()) return;
+    record.preparingSummary = summarize.disabled = true;
+    try {
+      const read = (name) => api("review-turn/diff", { id: record.id, name });
+      const context = await collectTurnContext(record, read);
+      if (selected !== record.id || !enabled()) return;
+      let full;
+      explainDiff(t("Synthèse du tour"), context, true, () => full ??= collectTurnContext(record, read, true).catch((error) => {
+        full = undefined;
+        throw error;
+      }));
+    } catch (error) { report(error); }
+    finally {
+      record.preparingSummary = false;
+      if (selected === record.id) summarize.disabled = false;
+    }
+  };
 
   async function open(record, name) {
     const ticket = files.beginNavigation();

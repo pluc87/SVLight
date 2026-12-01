@@ -1,0 +1,52 @@
+import { button, element, status } from "./dom.js";
+import { t } from "./i18n.js";
+import { formatAgentReply } from "./agent-links.js";
+import { splitLinkedReply, workerNames } from "./thread-exchange.js";
+
+const header = "SVLight · échange entre agents · ";
+
+export function relayMessage(text, source) {
+  if (!text.startsWith(header)) return;
+  const quoted = /^Message cité de (.+) :\r?\n([^\r\n]+)/m.exec(text);
+  const decision = /^Décision émise par Luc :\r?\n([^\r\n]+)/m.exec(text);
+  const sender = source || quoted?.[1];
+  const fallback = decision ? "Décision de Luc" : "Consigne des fils liés";
+  const title = sender ? t("Message reçu de") + " " + sender : t(fallback);
+  let content = "";
+  try { content = JSON.parse(quoted?.[2] || decision?.[1] || "\"\""); } catch { /* Older prompts may use plain text. */ }
+  const card = details(title, typeof content === "string" && content ? content : text, "message user relay-message");
+  if (content) {
+    const instructions = element("details", "", "relay-protocol");
+    instructions.append(element("summary", t("Consigne complète envoyée à l’agent")), element("pre", text, "relay-content"));
+    card.append(instructions);
+  }
+  return card;
+}
+
+function details(title, text, classes) {
+  if (!text) return element("div", title, classes);
+  const brief = text.replace(/\s+/g, " ").trim();
+  const card = element("details", "", classes);
+  card.append(element("summary", title + " · " + brief.slice(0, 105) + (brief.length > 105 ? "…" : "")),
+    element("pre", text, "relay-content"));
+  return card;
+}
+
+export async function formatRelayReply(node, text, root, open, replay) {
+  const { body, directives } = splitLinkedReply(text);
+  if (!directives.length) return formatAgentReply(node, text, root, open);
+  if (body) await formatAgentReply(node, body, root, open);
+  else node.replaceChildren();
+  for (const item of directives) {
+    const title = item.assignee ? t("Tâche proposée pour") + " " + item.assignee :
+      item.worker ? (!item.provider || item.provider === "codex" ? t("Couloir Codex demandé") :
+        t("Couloir demandé") + " · " + workerNames[item.provider]) : item.question ? t("Question pour Luc") :
+      t("Demandé à") + " " + item.targets;
+    const card = details(title, item.worker || item.question || item.text, "relay-message outgoing-relay");
+    if (replay && item.targets) card.append(button(t("Relayer ce message"), async () => {
+      await replay([item]);
+      status(t("Relais mis en file."));
+    }, "outline"));
+    node.append(card);
+  }
+}

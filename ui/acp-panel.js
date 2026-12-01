@@ -1,15 +1,22 @@
-import { formatAgentReply } from "./agent-links.js";
 import { createSessionStrip, setAgentToggle, setHistoryVisible } from "./session-strip.js";
 import { cachedSessions, rememberSessions } from "./session-cache.js";
 import { approvalCard } from "./approval-card.js";
+import { rememberThreadPermission, threadPermission } from "./thread-permissions.js";
 import { agentConnection } from "./agent-connection.js";
 import { agentClipboard } from "./agent-clipboard.js";
+import { composerIndicators } from "./agent-composer.js";
 import { agentImages } from "./agent-images.js";
+import { formatRelayReply, relayMessage } from "./agent-relay.js";
+import { conversationScroll } from "./conversation-scroll.js";
+import { t } from "./i18n.js";
+import { button, element } from "./dom.js";
 
-export function createAcpPanel({ key, name, api, report, root, sessionScope, canUseTerminal, openReference, changed, turnFinished, modelsChanged, withMentions, reviews, previewImage }) {
-  const $ = (id) => document.getElementById(key + "-" + id);
+export function createAcpPanel({ key, name, lookup, signal, parallel, api, report, root, sessionScope, canUseTerminal, openTerminal, openReference, changed, turnFinished, linkedReply, modelsChanged, withMentions, reviews, previewImage, pasteCommand }) {
+  const $ = (id) => lookup(key + "-" + id);
   const call = (action, params) => api(key + "/" + action, params);
   const list = $("conversation");
+  const scrolling = conversationScroll(list, signal);
+  const scroll = scrolling.update;
   let enabled = false;
   let working = false;
   let connected = false;
@@ -18,14 +25,36 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
   let cursor;
   let historyRevision = 0;
   let draft;
-  let scrollFrame;
   let emptySession;
   let emptyPrompt = "";
   let pendingContext = "";
   let preferredSession;
+  let freshSession = false;
   let relayReply;
   let pendingPrompt;
+  let claudeTurn;
+  let queuedPrompt;
+  const queueNotice = key === "claude" ? element("div", "", "agent-prompt-queue") : null;
+  const queueLabel = queueNotice && element("span");
+  if (queueNotice) {
+    queueLabel.setAttribute("role", "status");
+    queueNotice.append(queueLabel, button(t("Modifier"), () => {
+      restoreQueuedPrompt();
+      $("prompt").focus();
+      render();
+    }, "outline"));
+    $("prompt").after(queueNotice);
+    queueNotice.hidden = true;
+  }
+
+  function restoreQueuedPrompt() {
+    if (!queuedPrompt) return;
+    const input = $("prompt");
+    input.value = [queuedPrompt, input.value].filter(Boolean).join("\n\n");
+    queuedPrompt = undefined;
+  }
   const connection = agentConnection({
+    signal,
     start: (id) => call("start", { connection: id }),
     toggle: $("toggle"),
     disconnected() {
@@ -61,14 +90,18 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     prompt: $("prompt"),
     select(id, title) {
       if (connected && id === sessions.current) showHistory(false);
+      else if (sessions.current || working) parallel(id, { title }).catch(report);
       else open("load", { id }, title);
     },
   });
 
-  agentClipboard({ bar: $("toggle").parentElement, log: list, prompt: $("prompt"), name,
-    scope: () => sessions.current });
+  const indicators = composerIndicators($("state"), $("mode"));
+  $("state").before($("mode"));
+  agentClipboard({ api, log: list, prompt: $("prompt"), name,
+    scope: () => sessions.current, signal, pasteCommand });
 
   let supportsImages = false;
+  let needsZCodeModel = false;
   const images = agentImages({ prompt: $("prompt"), scope: () => sessions.current,
     available: () => supportsImages && connected && !working, previewImage });
 
@@ -78,15 +111,33 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
   }
 
   function render(status = working ? "En cours…" : "Prêt") {
+    indicators.working(working);
     images.update();
     setAgentToggle($("toggle"), name, enabled);
     for (const id of ["new", "history-button", "sessions"]) $(id).hidden = !enabled;
-    $("terminal-mode").hidden = enabled || key === "claude" || !canUseTerminal();
+    $("terminal-mode").hidden = (enabled && !needsZCodeModel) || key === "claude" || !canUseTerminal();
+    $("terminal-mode").textContent = enabled && needsZCodeModel ? t("Connexion Z.ai…") : "Terminal " + name;
     $("form").hidden = !enabled || !connected || !$("history").hidden;
     $("compact").hidden = !connected || !commandList.some((command) => command.name === "compact");
-    $("state").textContent = status;
+    $("state").textContent = needsZCodeModel && connected && status === "Prêt" ? t("Aucun modèle actif") : status;
     $("cancel").hidden = !working || !connected;
-    for (const id of ["send", "new", "history-button", "compact"]) $(id).disabled = working;
+    for (const id of ["send", "compact"]) $(id).disabled = working;
+    if (queueNotice) {
+      queueNotice.hidden = !queuedPrompt;
+      queueLabel.textContent = queuedPrompt ? t("En attente du prochain tour") + " · " + queuedPrompt.trim().replace(/\s+/g, " ").slice(0, 110) : "";
+      $("send").disabled = working && (!claudeTurn || !!queuedPrompt);
+      $("send").textContent = claudeTurn ? t("Mettre en file ↑") : t("Envoyer ↑");
+      $("cancel").hidden = !claudeTurn || !connected;
+      $("cancel").disabled = Boolean(claudeTurn?.forced || (claudeTurn?.cancelling && !claudeTurn.stalled));
+      $("cancel").textContent = t(claudeTurn?.stalled ? "Arrêter Claude" : "Interrompre");
+      $("cancel").title = $("cancel").textContent;
+      $("send").title = $("send").textContent;
+      status = claudeTurn?.stalled ? t("Claude ne confirme pas l’interruption.") :
+        claudeTurn?.cancelling ? t("Interruption demandée…") : status;
+      $("state").textContent = status;
+    }
+    if (needsZCodeModel) $("send").disabled = true;
+    $("new").title = t("Nouveau fil", "New conversation");
     for (const parent of [$("config-options"), $("mode")]) {
       for (const input of parent.querySelectorAll("select, input")) input.disabled = working;
     }
@@ -102,22 +153,17 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
   function reset() {
     draft = null;
     list.replaceChildren($("empty"));
+    scrolling.reset();
     $("empty").hidden = false;
   }
 
-  function scroll() {
-    if (scrollFrame) return;
-    scrollFrame = requestAnimationFrame(() => {
-      list.scrollTop = list.scrollHeight;
-      scrollFrame = undefined;
-    });
-  }
-
-  function block(text, kind) {
-    const node = document.createElement("div");
-    node.className = "message " + kind;
-    node.tabIndex = 0;
-    node.textContent = text || "";
+  function block(text, kind, source) {
+    const node = kind === "user" && relayMessage(text || "", source) || document.createElement("div");
+    if (!node.classList.contains("relay-message")) {
+      node.className = "message " + kind;
+      node.tabIndex = 0;
+      node.textContent = text || "";
+    }
     $("empty").hidden = true;
     list.append(node);
     const activity = kind.includes("activity");
@@ -130,13 +176,20 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
   function flush() {
     if (draft?.role === "agent_message_chunk") {
       const text = draft.node.textContent;
-      formatAgentReply(draft.node, text, root(), openReference).then(scroll);
+      formatRelayReply(draft.node, text, root(), openReference, (text) => linkedReply(sessions.current, text)).then(scroll);
+    } else if (draft?.role === "user_message_chunk") {
+      const relay = relayMessage(draft.node.textContent);
+      if (relay) draft.node.replaceWith(relay);
     }
     draft = null;
   }
 
   function options(values) {
     if (!Array.isArray(values)) return;
+    if (key === "zcode") {
+      const model = values.find((entry) => entry.category === "model");
+      needsZCodeModel = !model?.options?.some((entry) => entry.value === model.currentValue);
+    }
     const labels = { model: "Modèle", thinking: "Intensité", mode: key === "claude" ? "Autorisations" : "Mode", speed: "Vitesse" };
     const efforts = { default: "Par défaut", low: "Faible", medium: "Moyenne", high: "Élevée", none: "Aucune" };
     const summary = [];
@@ -155,7 +208,13 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
         render("Réglage…");
         try {
           const response = await call("config", { id: option.id, value });
-          if (generation === epoch) options(response.configOptions);
+          if (generation === epoch) {
+            options(response.configOptions);
+            if (category === "mode") {
+              const applied = response.configOptions?.find((entry) => entry.id === option.id)?.currentValue;
+              if (typeof applied === "string") rememberThreadPermission(sessionScope(), key, sessions.current, option.id, applied);
+            }
+          }
         } catch (error) {
           if (generation === epoch) report(error);
         } finally {
@@ -196,19 +255,20 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
         label.append(input);
         if (active && category === "model") summary.unshift(active.name);
       }
-      if (category === "mode" && key === "claude") {
+      if (category === "mode") {
         mode = label.querySelector("select");
         mode.className = "permission-mode";
-        mode.title = "Mode d’autorisation Claude Code";
+        if (key === "zcode") mode.dataset.zcodeModes = "";
+        mode.title = t("Mode d’autorisation") + " · " + name;
       } else inputs.push(label);
     }
     $("config-options").replaceChildren(...inputs);
-    $("mode").replaceChildren(...(mode ? [mode] : []));
+    indicators.permission(mode);
     $("mode").hidden = !mode;
     $("settings-summary").textContent = summary.join(" · ") || "Réglages";
   }
 
-  async function open(route, params, title) {
+  async function open(route, params, title, initialMode) {
     if (working) return;
     if (route === "new" && connected && emptySession === sessions.current && emptySession) {
       showHistory(false);
@@ -237,13 +297,31 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
         $("prompt").value = emptyPrompt;
         emptyPrompt = "";
       }
-      options(response.configOptions || []);
+      let configuration = response.configOptions || [];
+      const byMode = (entry) => (entry.category || entry.id) === "mode";
+      const mode = configuration.find(byMode);
+      if (initialMode && (!mode || !offersMode(mode, initialMode))) throw Error(t("Le mode automatique demandé pour ce couloir est indisponible."));
+      if (mode) {
+        const stored = initialMode || threadPermission(sessionScope(), key, response.sessionId, mode.id);
+        if (stored && stored !== mode.currentValue && offersMode(mode, stored)) {
+          configuration = (await call("config", { id: mode.id, value: stored })).configOptions || configuration;
+          if (generation !== epoch) return;
+        }
+        if (initialMode) {
+          if (configuration.find(byMode)?.currentValue !== initialMode) throw Error(t("L’agent n’a pas appliqué le mode du couloir."));
+          rememberThreadPermission(sessionScope(), key, response.sessionId, mode.id, initialMode);
+        }
+      }
+      options(configuration);
       preferredSession = undefined;
+      freshSession = false;
       connection.ready();
       flush();
       showHistory(false);
     } catch (error) {
       if (generation === epoch) {
+        connected = false;
+        if (initialMode) throw error;
         if ($("history").hidden) block(error.message, "error");
         else $("history-results").prepend(document.createTextNode(error.message));
       }
@@ -256,18 +334,23 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     }
   }
 
-  async function send(text, relay = false, image, fromComposer = false) {
+  async function send(text, relay = false, image, fromComposer = false, delivered, source) {
+    if (needsZCodeModel) throw Error(t("ZCode attend un modèle actif. Vérifie la connexion Z.ai."));
     if (!connected || working || (!text.trim() && !image)) {
       if (relay) throw Error("Ce fil est occupé ou indisponible.");
       return;
     }
     const generation = epoch;
+    const turn = key === "claude" ? { id: crypto.randomUUID() } : undefined;
+    claudeTurn = turn;
+    let nextAllowed = false;
     flush();
+    scrolling.beginReply();
     working = true;
     if (!relay) pendingPrompt = text;
+    relayReply = { delivered, suppressesUserEcho: relay };
     if (relay) {
-      relayReply = { text: "", last: undefined };
-      if (key !== "vibe") block(text, "user");
+      block(text, "user", source);
     }
     render();
     const sessionId = sessions.current;
@@ -276,32 +359,52 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
       const input = fromComposer ? await withMentions(text) : text;
       ticket = await reviews().start(key);
       if (generation !== epoch) throw Error("Cet agent a été arrêté.");
-      const response = await call("prompt", { text: input, expectedSessionId: sessionId, image });
+      const response = turn?.cancelling ? { stopReason: "cancelled" } :
+        await call("prompt", { text: input, expectedSessionId: sessionId, image, turnId: turn?.id });
       if (generation !== epoch) {
         if (relay) throw Error("Cet agent a été arrêté.");
         return;
       }
-      if (image) images.clear(image);
+      if (image && response?.stopReason !== "cancelled") images.clear(image);
       flush();
       turnFinished();
+      nextAllowed = ["end_turn", "stop_sequence", "cancelled"].includes(response?.stopReason);
+      if (turn?.cancelling && response?.stopReason === "cancelled" && !relay) block(t("Tour interrompu."), "tool");
+      const parts = Array.isArray(response?.vslightReply) ? response.vslightReply : [];
       if (relay) {
         if (!["end_turn", "stop_sequence"].includes(response?.stopReason)) {
+          if (response?.stopReason === "cancelled") {
+            const error = Error(t("Le destinataire a annulé le tour avant de répondre."));
+            error.deliveryCancelled = true;
+            throw error;
+          }
           throw Error("Tour terminé avec le statut " + (response?.stopReason || "inconnu") + ".");
         }
-        return relayReply.text;
+        relayReply.delivered?.();
+        return parts;
+      }
+      if (["end_turn", "stop_sequence"].includes(response?.stopReason)) {
+        linkedReply(sessionId, parts).catch(report);
       }
     } catch (error) {
       if (relay) throw error;
-      if (generation === epoch) {
+      if (generation === epoch && !turn?.forced) {
         $("prompt").value = [text, $("prompt").value].filter(Boolean).join("\n\n");
         block(error.message, "error");
       }
     } finally {
       if (ticket) reviews().finish(ticket, sessionId);
+      clearTimeout(turn?.timer);
       if (generation === epoch) {
+        claudeTurn = undefined;
         relayReply = pendingPrompt = undefined;
         clearApprovals();
         working = false;
+        const next = nextAllowed && !turn?.forced ? queuedPrompt : undefined;
+        if (next) {
+          queuedPrompt = undefined;
+          submitPrompt(next, undefined, true);
+        } else restoreQueuedPrompt();
         render();
         flushContext();
       }
@@ -326,6 +429,8 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
         }
         row.onclick = () => {
           if (connected && session.sessionId === sessions.current) showHistory(false);
+          else if (sessions.current || working) parallel(session.sessionId, { title: session.title })
+            .then(() => showHistory(false)).catch(report);
           else open("load", { id: session.sessionId }, session.title);
         };
         results.append(row);
@@ -351,7 +456,12 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     } catch (error) { if (revision === historyRevision) results.textContent = error.message; }
   }
 
-  async function startConversation() {
+  function offersMode(mode, value) {
+    return mode.options?.some((entry) =>
+      entry.value === value || entry.options?.some((item) => item.value === value));
+  }
+
+  async function startConversation(title, initialMode) {
     const result = await connection.start();
     if (!result) return;
     supportsImages = result.images === true;
@@ -359,8 +469,8 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     const generation = epoch;
     const saved = preferredSession;
     const reopen = async () => {
-      if (saved) await open("load", { id: saved });
-      else await open("connect");
+      if (saved) await open("load", { id: saved }, title);
+      else await open(freshSession ? "new" : "connect", undefined, title, freshSession ? initialMode : undefined);
       if (generation !== epoch) return;
       if (connected) $("prompt").focus();
       else connection.unavailable(reopen);
@@ -378,23 +488,83 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
     } catch (error) { report(error); }
     finally { $("toggle").disabled = false; }
   };
-  $("new").onclick = () => open("new");
+  $("terminal-mode").onclick = async () => {
+    if (working) return;
+    try {
+      if (enabled) {
+        await call("stop");
+        stop();
+      }
+      openTerminal();
+    } catch (error) { report(error); }
+  };
+  $("new").onclick = () => working || connected && !emptySession
+    ? parallel().catch(report) : open("new");
   $("compact").onclick = () => {
     $("settings").open = false;
     send("/compact");
   };
   $("cancel").onclick = async () => {
+    if (key === "claude") {
+      const turn = claudeTurn;
+      if (!turn) return;
+      if (turn.stalled) {
+        const generation = epoch;
+        preferredSession = sessions.current;
+        turn.forced = true;
+        render();
+        try {
+          await call("stop");
+          if (generation === epoch) stop();
+        } catch (error) {
+          turn.forced = false;
+          if (generation === epoch) render();
+          report(error);
+        }
+        return;
+      }
+      if (turn.cancelling) return;
+      turn.cancelling = true;
+      turn.timer = setTimeout(() => {
+        if (claudeTurn !== turn) return;
+        turn.stalled = true;
+        render();
+      }, 8_000);
+      render();
+      if (turn.started) await interruptClaude(turn);
+      return;
+    }
     const generation = epoch;
     try {
       await call("cancel");
       if (generation === epoch) clearApprovals();
     } catch (error) { report(error); }
   };
+  async function interruptClaude(turn) {
+    try {
+      await call("cancel", { turnId: turn.id });
+      if (claudeTurn === turn) clearApprovals();
+    } catch (error) {
+      if (claudeTurn !== turn) return;
+      clearTimeout(turn.timer);
+      turn.stalled = true;
+      render();
+      report(error);
+    }
+  }
   $("form").onsubmit = (event) => {
     event.preventDefault();
     const prompt = $("prompt");
     const image = images.data();
-    if (!connected || working || (!prompt.value.trim() && !image)) return;
+    if (!connected || needsZCodeModel) return;
+    if (working) {
+      if (!claudeTurn || queuedPrompt || !prompt.value.trim()) return;
+      queuedPrompt = prompt.value;
+      prompt.value = "";
+      render();
+      return;
+    }
+    if (!prompt.value.trim() && !image) return;
     const text = prompt.value;
     prompt.value = "";
     submitPrompt(text, image, true);
@@ -426,8 +596,12 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
 
   function stop() {
     epoch++;
+    clearTimeout(claudeTurn?.timer);
+    claudeTurn = undefined;
+    restoreQueuedPrompt();
     connection.clear();
     enabled = connected = working = false;
+    needsZCodeModel = false;
     relayReply = pendingPrompt = undefined;
     if (emptySession) {
       emptyPrompt = $("prompt").value;
@@ -443,7 +617,17 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
   }
 
   return {
+    restoreScroll: scrolling.restore,
     matches: connection.matches,
+    async startTab(id, { title, prepare, initialMode } = {}) {
+      preferredSession = id;
+      freshSession = !id;
+      $("toggle").disabled = true;
+      try {
+        await startConversation(title, prepare && !id ? initialMode : undefined);
+        if (!connected || (id && sessions.current !== id)) throw Error(t("Impossible d’ouvrir ce fil."));
+      } finally { $("toggle").disabled = false; }
+    },
     get running() { return enabled; },
     async sendPrompt(text) {
       if ($("toggle").disabled || working) throw Error(t("Cet agent est occupé ou indisponible."));
@@ -456,11 +640,11 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
       showHistory(false);
       await submitPrompt(text);
     },
-    prefer(id) { preferredSession = id; },
+    prefer(id, fresh = false) { preferredSession = id; freshSession = fresh; },
     get current() { return connected ? sessions.current : undefined; },
     get title() { return sessions.title; },
     get busy() { return working || $("toggle").disabled; },
-    async deliver(id, title, text, canStart, stillActive) {
+    async deliver(id, title, text, canStart, stillActive, delivered, source) {
       if (connection.needsResume) throw Error("Reprends d’abord la conversation de cet agent.");
       if ($("toggle").disabled) throw Error("Cet agent est occupé.");
       if (!enabled && canStart) {
@@ -479,7 +663,7 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
       if (!connected || sessions.current !== id) await open("load", { id }, title);
       if (!connected || sessions.current !== id) throw Error("Impossible de reprendre le fil.");
       if (!stillActive()) throw Error("Échange suspendu.");
-      return send(text, true);
+      return send(text, true, undefined, false, delivered, source);
     },
     async openLinked(id, title) {
       if (!enabled || working) throw Error("Démarre cet agent et attends la fin de son action.");
@@ -495,12 +679,20 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
         return;
       }
       if (!enabled) return;
+      if (type === key + "-prompt-started") {
+        const turn = claudeTurn;
+        if (turn?.id === payload) {
+          turn.started = true;
+          if (turn.cancelling) interruptClaude(turn);
+        }
+        return;
+      }
       if (type === key + "-text") {
         if (typeof payload?.text !== "string") return;
+        if (relayReply?.suppressesUserEcho && payload.role === "user_message_chunk") return;
         if (relayReply && payload.role === "agent_message_chunk") {
-          if (relayReply.last != null && payload.messageId !== relayReply.last) relayReply.text += "\n";
-          relayReply.last = payload.messageId;
-          relayReply.text = (relayReply.text + payload.text).slice(-32_000);
+          relayReply.delivered?.();
+          relayReply.delivered = undefined;
         }
         if (draft?.role !== payload.role || draft?.messageId !== payload.messageId) {
           flush();
@@ -510,7 +702,10 @@ export function createAcpPanel({ key, name, api, report, root, sessionScope, can
         }
         const content = draft.node.firstChild;
         content.appendData(payload.text.slice(0, Math.max(0, 64_000 - content.length)));
-        scroll();
+        if (payload.role === "agent_message_chunk" && payload.text) scrolling.reply();
+        else scroll();
+      } else if (type === key + "-prompt-finished") {
+        flush();
       } else if (type === key + "-activity") {
         flush();
         block(payload || "Outil " + name, "tool activity");

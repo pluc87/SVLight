@@ -6,10 +6,12 @@ pub fn workspace_operation(route: &str) -> bool {
         "files"
             | "files/watch"
             | "files/create"
+            | "files/rename"
             | "files/quick"
             | "file"
             | "save"
             | "review/export"
+            | "session/export"
             | "resolve-file"
             | "semantic-project"
             | "search"
@@ -33,12 +35,15 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
         "files"
             | "files/watch"
             | "files/create"
+            | "files/rename"
             | "files/quick"
             | "file"
             | "save"
             | "review/export"
+            | "session/export"
             | "resolve-file"
             | "file/open-reference"
+            | "debug/memory"
             | "profile/shortcuts/read"
             | "profile/shortcuts/save"
             | "history/list"
@@ -51,8 +56,12 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
     );
     let privileged = workspace_operation(route)
         || match route.split_once('/') {
+            Some(("agent", "tab/open" | "tab/close" | "tab/request")) => true,
             Some(("profile", action)) => {
-                matches!(action, "select" | "identity" | "login" | "version")
+                matches!(
+                    action,
+                    "select" | "identity" | "login" | "version" | "latest-version" | "upgrade"
+                )
             }
             Some(("codex", action)) => matches!(
                 action,
@@ -69,8 +78,10 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
                     | "history"
                     | "compact"
                     | "new"
+                    | "prepare-thread"
+                    | "worktrees"
             ),
-            Some(("claude" | "vibe" | "opencode", action)) => matches!(
+            Some(("claude" | "vibe" | "opencode" | "zcode", action)) => matches!(
                 action,
                 "start"
                     | "stop"
@@ -84,12 +95,17 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
                     | "approve"
             ),
             Some(("editor", action)) => matches!(action, "act" | "cancel" | "models"),
+            Some(("shell", "reveal" | "open-url" | "executable-reference")) => true,
             Some(("tasks", action)) => matches!(action, "list" | "run" | "cancel"),
             Some(("git", action)) => matches!(
                 action,
                 "branches"
                     | "switch"
                     | "pull"
+                    | "fetch"
+                    | "tags"
+                    | "tag/create"
+                    | "clean/preview"
                     | "push"
                     | "push/info"
                     | "staged"
@@ -130,7 +146,13 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
             Some(("lsp", action)) => {
                 matches!(
                     action,
-                    "start" | "stop" | "sync" | "query" | "close-file" | "environment"
+                    "start"
+                        | "stop"
+                        | "sync"
+                        | "query"
+                        | "close-file"
+                        | "environment"
+                        | "rename-preview"
                 )
             }
             _ => false,
@@ -152,10 +174,12 @@ mod tests {
     fn restricted_mode_permits_editor_operations_only() {
         for route in [
             "files",
+            "session/export",
             "file",
             "save",
             "files/watch",
             "files/create",
+            "files/rename",
             "history/list",
             "history/read",
             "image/preview",
@@ -164,6 +188,7 @@ mod tests {
             "replace/preview",
             "replace/apply",
             "file/open-reference",
+            "debug/memory",
             "files/quick",
             "semantic-project",
             "search",
@@ -175,6 +200,8 @@ mod tests {
             "history/restore",
             "profile/identity",
             "profile/login",
+            "shell/open-url",
+            "shell/executable-reference",
             "profile/version",
             "git",
             "diff",
@@ -182,6 +209,10 @@ mod tests {
             "stage",
             "git/hunk",
             "git/push",
+            "git/fetch",
+            "git/tags",
+            "git/tag/create",
+            "git/clean/preview",
             "git/push/info",
             "git/worktree/create",
             "git/worktree/open",
@@ -209,16 +240,29 @@ mod tests {
             "terminal/start",
             "terminal/input",
             "terminal/elevated",
+            "shell/reveal",
             "editor/models",
             "editor/act",
             "notebook/run",
             "notebook/diff",
             "lsp/start",
             "lsp/environment",
+            "lsp/rename-preview",
             "codex/start",
+            "codex/prepare-thread",
+            "codex/worktrees",
+            "agent/tab/open",
+            "agent/tab/close",
+            "agent/tab/request",
             "codex/usage",
             "codex/steer",
             "claude/start",
+            "zcode/start",
+            "zcode/list",
+            "zcode/prompt",
+            "zcode/approve",
+            "profile/latest-version",
+            "profile/upgrade",
             "vibe/prompt",
             "opencode/approve",
         ] {

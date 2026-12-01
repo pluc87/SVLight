@@ -33,9 +33,14 @@ export function confirmAction(text) {
   const dialog = $("confirm-action");
   if (dialog.open) return Promise.resolve(false);
   $("confirm-text").textContent = text;
+  return modalChoice(dialog).then((choice) => choice === "continue");
+}
+
+export function modalChoice(dialog) {
+  if (dialog.open) return Promise.resolve("cancel");
   dialog.returnValue = "cancel";
   return new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "continue"), { once: true });
+    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
     dialog.showModal();
   });
 }

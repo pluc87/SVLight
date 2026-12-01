@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::BufReader;
+use std::io::{self, BufRead, BufReader};
 use std::process::{ChildStdin, Stdio};
 use std::sync::{
     Arc, Mutex,
@@ -46,6 +46,7 @@ enum ThreadSelection {
 
 const ACTIVE_WRITER: &str =
     "Ce fil Codex est en cours d’utilisation ailleurs. Réessaie après sa fermeture.";
+const OVERSIZED_REPLY: &str = "Réponse Codex trop volumineuse.";
 
 struct ThreadLease {
     id: String,
@@ -65,6 +66,7 @@ impl Codex {
         profile: &Profile,
         active_threads: Arc<Mutex<HashSet<String>>>,
         connection: Option<String>,
+        slot: crate::agent_slots::AgentSlot,
     ) -> Result<Arc<Self>> {
         let mut launch = scoped_command(executable(Some(&workspace.root))?, &workspace.root);
         profile.configure(&mut launch, "codex");
@@ -100,27 +102,63 @@ impl Codex {
         std::thread::spawn(move || {
             let mut reader = BufReader::new(output);
             let mut line = Vec::new();
-            while client.alive.load(Ordering::Acquire)
-                && matches!(
-                    crate::process_job::read_agent_line(&mut reader, &mut line),
-                    Ok(true)
-                )
-            {
-                if let Ok(message) = serde_json::from_slice(&line) {
-                    client.receive(message);
+            let mut reason = None;
+            while client.alive.load(Ordering::Acquire) {
+                match crate::process_job::read_agent_line(&mut reader, &mut line) {
+                    Ok(false) => break,
+                    Ok(true) => {
+                        if let Ok(message) = serde_json::from_slice(&line) {
+                            client.receive(message);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        let id = large_reply_id(&line);
+                        let complete = line.last() == Some(&b'\n');
+                        line = Vec::new();
+                        if !complete && let Err(error) = reader.skip_until(b'\n') {
+                            reason = Some(detail(error));
+                            break;
+                        }
+                        if let Some(id) = id {
+                            if let Some(sender) = client.pending.lock().unwrap().remove(&id) {
+                                let _ = sender.send(Err(OVERSIZED_REPLY.into()));
+                            }
+                            continue;
+                        }
+                        reason = Some(OVERSIZED_REPLY.into());
+                        break;
+                    }
+                    Err(error) => {
+                        reason = Some(detail(error));
+                        break;
+                    }
+                }
+                if line.capacity() > 1024 * 1024 {
+                    line = Vec::new();
                 }
             }
             let disconnected = client.alive.swap(false, Ordering::AcqRel);
             client.busy.store(false, Ordering::Release);
+            let exit_code = child
+                .try_wait()
+                .ok()
+                .flatten()
+                .and_then(|status| status.code());
             client.job.stop();
             let _ = child.wait();
             client.thread.lock().unwrap().take();
+            drop(slot);
             client.editor_threads.lock().unwrap().clear();
+            let failure = match (reason, exit_code) {
+                (Some(reason), _) => format!("Le canal Codex a été fermé. {reason}"),
+                (None, Some(code)) => format!("Le processus Codex s’est arrêté (code {code})."),
+                (None, None) => "Le processus Codex s’est arrêté.".into(),
+            };
             if disconnected {
-                client.event(json!({"type": "codex-disconnected"}));
+                client.event(json!({"type": "codex-disconnected", "text": failure}));
             }
             for (_, sender) in client.pending.lock().unwrap().drain() {
-                let _ = sender.send(Err("Le processus Codex s’est arrêté.".into()));
+                let _ = sender.send(Err(failure.clone()));
             }
         });
 
@@ -485,15 +523,7 @@ impl Codex {
                 self.resume(workspace, &id, false, false)?;
                 id
             } else {
-                let result = self.rpc(
-                    "thread/start",
-                    json!({
-                        "cwd": workspace.root, "model": body["model"]
-                    }),
-                )?;
-                let id = required(&result["thread"], "id")?.to_owned();
-                self.select_thread(workspace, self.lease(&id)?)?;
-                id
+                self.start_thread(workspace, &body["model"])?
             };
             let (policy, reviewer, sandbox) = match body["reviewer"].as_str().unwrap_or("user") {
                 "user" => ("on-request", "user", "workspaceWrite"),
@@ -605,6 +635,28 @@ impl Codex {
         }
     }
 
+    fn start_thread(&self, workspace: &Workspace, model: &Value) -> Result<String> {
+        let result = self.rpc(
+            "thread/start",
+            json!({"cwd": workspace.root, "model": model}),
+        )?;
+        let id = required(&result["thread"], "id")?.to_owned();
+        self.select_thread(workspace, self.lease(&id)?)?;
+        Ok(id)
+    }
+
+    pub fn prepare_thread(&self, workspace: &Workspace) -> Result<Value> {
+        self.exclusive(false, || {
+            if self.thread_id().is_some()
+                || self.observed_thread().is_some()
+                || saved_thread(workspace).is_some()
+            {
+                return Err("Cet onglet Codex est déjà associé à un fil.".into());
+            }
+            Ok(json!({"id": self.start_thread(workspace, &Value::Null)?}))
+        })
+    }
+
     pub fn new_thread(&self, workspace: &Workspace) -> Result<Value> {
         self.exclusive(false, || {
             match fs::remove_file(&workspace.thread_file) {
@@ -705,12 +757,13 @@ impl Codex {
     }
 
     pub fn sessions(&self, workspace: &Workspace, body: &Value) -> Result<Value> {
+        let external_exec = body["worktree"].is_string() && body["externalExec"] == true;
         self.rpc(
             "thread/list",
             json!({
                 "cwd": workspace.root,
-            "sourceKinds": ["cli", "vscode", "appServer", "exec"],
-                "currentAccountOnly": true,
+                "sourceKinds": if external_exec { &["exec"][..] } else { &["cli", "vscode", "appServer", "exec"][..] },
+                "currentAccountOnly": !external_exec,
                 "archived": body["archived"],
                 "searchTerm": body["search"],
                 "cursor": body["cursor"],
@@ -734,44 +787,59 @@ impl Codex {
             .thread_id()
             .or_else(|| self.observed_thread())
             .ok_or("Ouvre d’abord un fil Codex.")?;
-        let page = self.rpc(
-            "thread/turns/list",
-            json!({
-                "threadId": id, "itemsView": "full", "limit": 8, "cursor": body["cursor"]
-            }),
-        )?;
+        let request = |limit, items_view| {
+            self.rpc(
+                "thread/turns/list",
+                json!({
+                    "threadId": id, "itemsView": items_view, "limit": limit, "cursor": body["cursor"]
+                }),
+            )
+        };
+        let (page, condensed) = match request(8, "summary") {
+            Err(error) if error == OVERSIZED_REPLY => match request(1, "summary") {
+                Err(error) if error == OVERSIZED_REPLY => (request(1, "notLoaded")?, true),
+                result => (result?, false),
+            },
+            result => (result?, false),
+        };
+        let turns = page["data"].as_array().map_or(&[][..], Vec::as_slice);
+        let messages = Self::history_messages(turns.iter().rev());
+        Ok(
+            json!({ "id": id, "messages": messages, "nextCursor": page["nextCursor"], "condensed": condensed }),
+        )
+    }
+
+    fn history_messages<'a>(turns: impl Iterator<Item = &'a Value>) -> Vec<Value> {
         let mut messages = Vec::new();
-        if let Some(turns) = page["data"].as_array() {
-            for turn in turns.iter().rev() {
-                let Some(items) = turn["items"].as_array() else {
-                    continue;
-                };
-                for item in items {
-                    let (role, mut text) = match item["type"].as_str() {
-                        Some("userMessage") => {
-                            let text = item["content"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|part| part["text"].as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            ("user", Value::String(text))
-                        }
-                        Some("agentMessage") => ("assistant", item["text"].clone()),
-                        Some("commandExecution") => ("activity", item["command"].clone()),
-                        Some("reasoning") => ("activity", json!(reasoning_summary(item))),
-                        Some("contextCompaction") => ("tool", json!("Contexte compacté")),
-                        _ => continue,
-                    };
-                    shorten(&mut text, 32_000);
-                    if text.as_str().is_some_and(|text| !text.is_empty()) {
-                        messages.push(json!({ "id": item["id"], "role": role, "text": text }));
+        for turn in turns {
+            let Some(items) = turn["items"].as_array() else {
+                continue;
+            };
+            for item in items {
+                let (role, mut text) = match item["type"].as_str() {
+                    Some("userMessage") => {
+                        let text = item["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ("user", Value::String(text))
                     }
+                    Some("agentMessage") => ("assistant", item["text"].clone()),
+                    Some("commandExecution") => ("activity", item["command"].clone()),
+                    Some("reasoning") => ("activity", json!(reasoning_summary(item))),
+                    Some("contextCompaction") => ("tool", json!("Contexte compacté")),
+                    _ => continue,
+                };
+                shorten(&mut text, 32_000);
+                if text.as_str().is_some_and(|text| !text.is_empty()) {
+                    messages.push(json!({ "id": item["id"], "role": role, "text": text }));
                 }
             }
         }
-        Ok(json!({ "id": id, "messages": messages, "nextCursor": page["nextCursor"] }))
+        messages
     }
 
     pub fn compact(&self) -> Result<Value> {
@@ -817,6 +885,33 @@ impl Codex {
         if self.alive.swap(false, Ordering::AcqRel) {
             self.job.stop();
         }
+    }
+}
+
+// The app-server serializes reply envelopes as {"id":N,"result":…} or
+// {"id":N,"error":…}. A server request may also have an id and carries "method".
+fn large_reply_id(line: &[u8]) -> Option<u64> {
+    let prefix = line.get(..line.len().min(96))?.strip_prefix(b"{\"id\":")?;
+    let comma = prefix.iter().position(|byte| *byte == b',')?;
+    let field = &prefix[comma + 1..];
+    if !field.starts_with(b"\"result\":") && !field.starts_with(b"\"error\":") {
+        return None;
+    }
+    std::str::from_utf8(&prefix[..comma]).ok()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::large_reply_id;
+
+    #[test]
+    fn identifies_large_replies_without_confusing_server_requests() {
+        assert_eq!(large_reply_id(br#"{"id":63,"result":{"data":["#), Some(63));
+        assert_eq!(large_reply_id(br#"{"id":7,"error":{"message":"#), Some(7));
+        assert_eq!(
+            large_reply_id(br#"{"id":63,"method":"item/fileChange/requestApproval""#),
+            None
+        );
     }
 }
 

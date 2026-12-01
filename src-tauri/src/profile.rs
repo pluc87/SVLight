@@ -1,12 +1,71 @@
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use crate::{Result, codex, command, detail, managed_cli, scoped_command};
 
 const DEFAULT_PROFILE: &str = "";
+
+fn zcode_login_url(input: &mut impl BufRead) -> io::Result<String> {
+    const MAX_LINE: u64 = 16 * 1024;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Lien OAuth Z.ai invalide.");
+    let mut line = String::new();
+    let mut next_is_url = false;
+    for _ in 0..32 {
+        line.clear();
+        let bytes = input.take(MAX_LINE + 1).read_line(&mut line)?;
+        if bytes == 0 || bytes as u64 > MAX_LINE || !line.ends_with('\n') {
+            break;
+        }
+        let value = line.trim_end_matches(['\r', '\n']);
+        if next_is_url {
+            let url = tauri::Url::parse(value).map_err(|_| invalid())?;
+            if url.scheme() == "https"
+                && matches!(
+                    url.host_str(),
+                    Some("chat.z.ai" | "z.ai" | "zcode.z.ai" | "api.z.ai")
+                )
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none()
+                && !value.bytes().any(|byte| !byte.is_ascii_graphic())
+            {
+                return Ok(value.to_owned());
+            }
+            break;
+        }
+        next_is_url = value == "Open this URL to sign in:";
+    }
+    Err(invalid())
+}
+
+#[cfg(test)]
+mod zcode_login_tests {
+    use super::zcode_login_url;
+
+    #[test]
+    fn passes_full_oauth_url_to_browser_without_decoding() {
+        let url = "https://chat.z.ai/oauth/authorize?state=a%2Bb%3D&redirect_uri=https%3A%2F%2Fz.ai%2Fcallback%3Fa%3D1%26b%3D2";
+        let output = format!("Open this URL to sign in:\r\n{url}\r\n");
+        assert_eq!(zcode_login_url(&mut output.as_bytes()).unwrap(), url);
+    }
+
+    #[test]
+    fn rejects_incomplete_lines_and_urls_outside_zai() {
+        for suffix in [
+            "https://chat.z.ai/oauth/authorize?state=a",
+            "https://chat.z.ai.invalid/oauth/authorize?state=a\n",
+            "https://chat.z.ai@invalid.example/oauth/authorize?state=a\n",
+            "http://chat.z.ai/oauth/authorize?state=a\n",
+        ] {
+            let output = format!("Open this URL to sign in:\n{suffix}");
+            assert!(zcode_login_url(&mut output.as_bytes()).is_err());
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct Profile {
@@ -38,7 +97,7 @@ impl Profile {
         let Some(values) = save else {
             return Ok(fs::metadata(&path)
                 .ok()
-                .filter(|meta| meta.len() <= 4096)
+                .filter(|meta| meta.len() <= 8192)
                 .and_then(|_| fs::read(path).ok())
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .filter(Value::is_object)
@@ -46,7 +105,7 @@ impl Profile {
         };
         let values = values
             .as_object()
-            .filter(|values| values.len() <= 12)
+            .filter(|values| values.len() <= 64)
             .ok_or("Raccourcis invalides.")?;
         for (name, value) in values {
             if !matches!(
@@ -63,22 +122,58 @@ impl Profile {
                     | "occurrence"
                     | "allOccurrences"
                     | "gotoLine"
+                    | "newDraft"
+                    | "newWindow"
+                    | "closeWindow"
+                    | "closeTab"
+                    | "closeAll"
+                    | "nextTab"
+                    | "previousTab"
+                    | "saveAll"
+                    | "openFolder"
+                    | "shortcuts"
+                    | "explorer"
+                    | "sourceControl"
+                    | "sideBar"
+                    | "terminal"
+                    | "newTerminal"
+                    | "split"
+                    | "moveUp"
+                    | "moveDown"
+                    | "copyUp"
+                    | "copyDown"
+                    | "cursorUp"
+                    | "cursorDown"
+                    | "deleteLine"
+                    | "insertBelow"
+                    | "insertAbove"
+                    | "selectLine"
+                    | "lineComment"
+                    | "blockComment"
+                    | "matchingBracket"
+                    | "foldAll"
+                    | "unfoldAll"
+                    | "fold"
+                    | "unfold"
+                    | "find"
+                    | "replace"
+                    | "definition"
+                    | "implementation"
+                    | "references"
+                    | "symbols"
             ) {
                 return Err("Action de raccourci inconnue.".into());
             }
-            let key = value
+            value
                 .as_str()
                 .filter(|value| {
                     !value.is_empty()
-                        && value.len() <= 24
+                        && value.len() <= 48
                         && value
                             .bytes()
-                            .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"- /\\`[]".contains(&byte))
                 })
                 .ok_or("Combinaison de touches invalide.")?;
-            if !key.contains('-') {
-                return Err("Un modificateur est obligatoire.".into());
-            }
         }
         let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(detail)?;
         serde_json::to_writer(&mut temporary, &values).map_err(detail)?;
@@ -216,6 +311,56 @@ impl Profile {
         crate::platform::interactive_login(process)
     }
 
+    pub fn zcode_login(
+        &self,
+        root: &Path,
+        data: &Path,
+        jobs: &crate::process_job::CommandJobs,
+        opened: impl FnOnce(),
+    ) -> Result<()> {
+        use crate::process_job::with_deadline;
+
+        let mut command = scoped_command(managed_cli("zcode", Some(root))?, root);
+        if let Some(path) = self.zcode_home() {
+            command.env("ZCODE_DATA_BASE_DIR", path);
+        }
+        command
+            .args(["login", "zai", "--no-browser", "--no-color"])
+            .current_dir(data)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (mut child, job) = jobs.spawn(&mut command).map_err(detail)?;
+        let result = (|| {
+            let stdout = child.stdout.take().ok_or("Sortie ZCode indisponible.")?;
+            let mut stdout = BufReader::new(stdout);
+            let url = with_deadline(&job, Duration::from_secs(30), || {
+                zcode_login_url(&mut stdout)
+            })
+            .map_err(|_| "ZCode n’a pas fourni de lien de connexion Z.ai valide.")?;
+            crate::platform::open_url(&url)
+                .map_err(|_| "Impossible d’ouvrir la page de connexion Z.ai.")?;
+            opened();
+            let status = with_deadline(&job, Duration::from_secs(305), || {
+                io::copy(&mut stdout, &mut io::sink())?;
+                child.wait()
+            })
+            .map_err(|_| "La connexion Z.ai a été interrompue.")?;
+            if !status.success() {
+                return Err(
+                    "La connexion Z.ai a échoué ou a expiré. Relance-la depuis Compte et profil."
+                        .into(),
+                );
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            job.stop();
+            let _ = child.wait();
+        }
+        result
+    }
+
     pub fn claude_account(&self, root: &Path) -> Result<Value> {
         let mut process = command(managed_cli("claude", None)?);
         self.configure(&mut process, "claude");
@@ -268,33 +413,35 @@ impl Profile {
         )
     }
 
-    pub fn version(&self, root: &Path, data: &Path, agent: &str) -> Result<Value> {
-        let binary = match agent {
-            "codex" => codex::executable(Some(root))?,
-            "claude" | "vibe" | "opencode" | "zcode" => managed_cli(agent, Some(root))?,
-            _ => return Err("Agent inconnu.".into()),
-        };
-        let source = if binary
-            .components()
-            .any(|part| part.as_os_str().eq_ignore_ascii_case(".vscode"))
-        {
+    pub fn version(
+        &self,
+        root: &Path,
+        data: &Path,
+        jobs: &crate::process_job::CommandJobs,
+        agent: &str,
+    ) -> Result<Value> {
+        let binary = crate::cli_upgrade::binary(agent, root)?;
+        let source = if crate::cli_upgrade::vscode_binary(&binary) {
             "Extension VS Code"
         } else {
             if binary
                 .components()
                 .any(|part| part.as_os_str().eq_ignore_ascii_case("npm"))
             {
-                "npm"
+                if agent == "zcode" {
+                    "Chemin npm"
+                } else {
+                    "npm"
+                }
             } else {
                 "Installation locale"
             }
         };
         let mut process = scoped_command(&binary, root);
         self.configure(&mut process, agent);
-        let output = process
-            .arg("--version")
-            .current_dir(data)
-            .output()
+        process.arg("--version").current_dir(data);
+        let output = jobs
+            .output_with_timeout(&mut process, 4096, std::time::Duration::from_secs(8))
             .map_err(detail)?;
         if !output.status.success() {
             return Err("Version de la CLI indisponible.".into());
@@ -312,6 +459,8 @@ impl Profile {
         if version.is_empty() {
             return Err("Version de la CLI indisponible.".into());
         }
-        Ok(json!({ "version": version, "source": source }))
+        Ok(
+            json!({ "version": version, "source": source, "updatable": crate::cli_upgrade::supported(agent, &binary, root) }),
+        )
     }
 }

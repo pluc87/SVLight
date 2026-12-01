@@ -14,6 +14,31 @@ use windows_sys::Win32::{
 
 use crate::{Result, detail};
 
+pub fn zcode_source_install(launcher: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !launcher.file_name()?.eq_ignore_ascii_case("zcode.cmd") {
+        return None;
+    }
+    let content = std::fs::read_to_string(launcher).ok()?;
+    let [header, node, separator, cli, suffix]: [&str; 5] =
+        content.split('"').collect::<Vec<_>>().try_into().ok()?;
+    if header.trim() != "@echo off" || separator.trim() != "" || suffix.trim() != "%*" {
+        return None;
+    }
+    let node = dunce::canonicalize(node).ok()?;
+    let cli = dunce::canonicalize(cli).ok()?;
+    let source = cli.ancestors().nth(6)?;
+    let root = source.parent()?;
+    if root.file_name()? != "zai-zcode"
+        || !source.file_name()?.to_str()?.starts_with("source-v")
+        || !cli.ends_with("apps/zcode-cli/packages/cli/dist/zcode.cjs")
+        || !node.file_name()?.eq_ignore_ascii_case("node.exe")
+        || node.parent()?.parent()? != root
+    {
+        return None;
+    }
+    Some((node, root.to_path_buf()))
+}
+
 pub fn home_directory() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE").map(PathBuf::from)
 }
@@ -37,6 +62,10 @@ pub fn cli_names(name: &str) -> Vec<OsString> {
 
 pub fn npm_launcher(name: &str) -> OsString {
     format!("{name}.cmd").into()
+}
+
+pub fn npm_global_bin(prefix: &Path) -> PathBuf {
+    prefix.to_path_buf()
 }
 
 pub fn venv_python(venv: &Path) -> PathBuf {
@@ -178,6 +207,115 @@ pub fn elevated_shell(root: &Path) -> Result<()> {
     } else {
         format!("Windows n’a pas pu ouvrir PowerShell administrateur ({result}).")
     })
+}
+
+pub fn rename_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    let source = wide(source.as_os_str());
+    let target = wide(target.as_os_str());
+    if unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(source.as_ptr(), target.as_ptr(), 0)
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn set_webview_focus(window: &tauri::Window, focused: bool) {
+    use tauri::Manager;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+
+    let Some(webview) = window.get_webview_window(window.label()) else {
+        return;
+    };
+    let target = if focused {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    };
+    let _ = webview.with_webview(move |native| unsafe {
+        // Older WebView2 runtimes can omit this interface.
+        if let Ok(core) = native.controller().CoreWebView2()
+            && let Ok(memory) = core.cast::<ICoreWebView2_19>()
+        {
+            let _ = memory.SetMemoryUsageTargetLevel(target);
+        }
+    });
+}
+
+pub fn private_bytes() -> Option<usize> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+        Threading::GetCurrentProcess,
+    };
+    let mut info = PROCESS_MEMORY_COUNTERS_EX::default();
+    info.cb = std::mem::size_of_val(&info) as u32;
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut info as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            info.cb,
+        )
+    };
+    (ok != 0).then_some(info.PrivateUsage)
+}
+
+pub fn reveal(path: &Path, root: &Path) -> Result<()> {
+    let windows = std::env::var_os("SystemRoot").ok_or("Dossier système indisponible.")?;
+    let explorer =
+        crate::checked_executable(PathBuf::from(windows).join("explorer.exe"), Some(root))
+            .ok_or("Explorateur Windows introuvable.")?;
+    let program = wide(explorer.as_os_str());
+    let mut parameter = OsString::from(if path.is_dir() { "\"" } else { "/select,\"" });
+    parameter.push(path);
+    parameter.push("\"");
+    let argument = wide(&parameter);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::w!("open"),
+            program.as_ptr(),
+            argument.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        return Err("Impossible d’ouvrir l’Explorateur Windows.".into());
+    }
+    Ok(())
+}
+
+pub fn is_executable_link(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+}
+
+pub fn launch_executable(path: &Path) -> Result<()> {
+    let program = wide(path.as_os_str());
+    let directory = wide(
+        path.parent()
+            .ok_or("Dossier du programme introuvable.")?
+            .as_os_str(),
+    );
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::w!("open"),
+            program.as_ptr(),
+            std::ptr::null(),
+            directory.as_ptr(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        return Err("Windows n’a pas pu lancer ce programme.".into());
+    }
+    Ok(())
 }
 
 pub fn open_url(url: &str) -> Result<()> {

@@ -8,6 +8,7 @@ import { codexPanel } from "./codex-panel.js";
 import { initI18n, t } from "./i18n.js";
 import { quickFiles } from "./quick-files.js";
 import { commandPalette } from "./command-palette.js";
+import { skillLibrary } from "./skill-library.js";
 import { turnReview } from "./turn-review.js";
 import { workspaceLayout } from "./workspace-layout.js";
 import { languageServices } from "./language-services.js";
@@ -18,14 +19,19 @@ import { createAcpPanel } from "./acp-panel.js";
 import { editorActions } from "./editor-actions.js";
 import { cachedSessions } from "./session-cache.js";
 import { linkedThreads } from "./linked-threads.js";
+import { threadParticipants } from "./thread-participants.js";
 import { subagents } from "./subagents.js";
 import { agentLayout } from "./agent-layout.js";
+import { conversationTabs } from "./conversation-tabs.js";
 import { agentUsage } from "./agent-usage.js";
 import { editorPanels } from "./editor-panels.js";
 import { initAppearance } from "./appearance.js";
-import { initShortcuts, matchesShortcut } from "./shortcuts.js";
+import { memoryIndicator } from "./memory-indicator.js";
+import { bindWebLinks } from "./web-links.js";
+import { bindShortcuts, editorShortcutIds, initShortcuts, shortcut } from "./shortcuts.js";
 
 let workspace;
+bindWebLinks(api);
 let switchingWorkspace = false;
 let sidebar = "files";
 let activeAgent = "codex";
@@ -47,10 +53,11 @@ function updateTrust(trusted) {
   $("workspace-restricted").hidden = trusted;
   $("workspace-trust").hidden = false;
   $("workspace-trust").textContent = trusted ? "Dossier fiable" : "Mode restreint";
-  for (const id of ["open-shell", "new-terminal", "admin-terminal", "toggle-terminal", "toggle-codex", "vibe-toggle", "opencode-toggle", "claude-toggle", "launch-agent", "resume-agent", "commit"]) {
+  for (const id of ["open-shell", "new-terminal", "admin-terminal", "toggle-terminal", "toggle-codex", "vibe-toggle", "opencode-toggle", "claude-toggle", "zcode-toggle", "launch-agent", "resume-agent", "commit"]) {
     $(id).disabled = !trusted;
   }
   if (!trusted) {
+    agentTabs.clear();
     codex.setCodex(false);
     for (const panel of acpPanels.values()) panel.stop();
     quickActions.close();
@@ -91,7 +98,9 @@ async function api(route, data) {
         if (editorStartup.get(data?.requestId) === pending) editorStartup.delete(data?.requestId);
       }
     }
-    return await invoke("desktop_request", { route: name, params, body: data || {} });
+    const result = await invoke("desktop_request", { route: name, params, body: data || {} });
+    if (name === "save") document.dispatchEvent(new Event("vslight:filesaved"));
+    return result;
   } catch (error) {
     throw error instanceof Error ? error : new Error(String(error));
   }
@@ -100,8 +109,10 @@ async function api(route, data) {
 function selectSidebar(panel) {
   sidebar = panel;
   $("layout").classList.remove("sidebar-collapsed");
-  $("sidebar-heading").textContent = { files: "Fichiers", search: "Recherche", git: "Git",
+  $("sidebar-heading").textContent = { files: workspace?.name || "Fichiers", search: "Recherche", git: "Git",
     problems: "Problèmes", "file-history": "Historique local" }[panel];
+  $("sidebar-heading").toggleAttribute("data-i18n-content", panel === "files" && Boolean(workspace));
+  $("sidebar-heading").title = panel === "files" ? workspace?.root || "" : "";
   $("file-create-actions").hidden = panel !== "files";
   for (const tab of ["files", "search", "git", "problems", "file-history"]) $(tab).hidden = panel !== tab;
   for (const node of $("sidebar-tabs").querySelectorAll("[data-panel]")) {
@@ -117,8 +128,10 @@ const { terminals, detailedAgents, startTerminal, removeTerminal, closeTerminal,
 function renderAgents() {
   savedLayout.schedule();
   threadPanel.render();
+  queueMicrotask(syncLinkedParticipants);
   childPanel.render();
   agentView.render();
+  for (const agent of ["codex", ...acpPanels.keys()]) agentTabs.render(agent);
   const secondary = agentView.secondary;
   if (windowFocused && !document.hidden && !$("layout").classList.contains("agents-collapsed")) {
     if (!terminalModes.has(activeAgent)) unreadAgentTurns.delete(activeAgent);
@@ -132,8 +145,7 @@ function renderAgents() {
   for (const node of $("agent-tabs").querySelectorAll("button")) {
     node.classList.toggle("selected", node.dataset.agent === activeAgent);
     node.classList.toggle("pinned", node.dataset.agent === secondary);
-    const running = node.dataset.agent === "codex" ? codex.enabled :
-      acpPanels.get(node.dataset.agent)?.running ||
+    const running = agentTabs.entries(node.dataset.agent).some(({ panel }) => panel.enabled || panel.running) ||
       Array.from(terminals.values()).some((record) => record.kind === node.dataset.agent && !record.exited);
     node.classList.toggle("running", running);
     const unread = unreadAgentTurns.has(node.dataset.agent);
@@ -191,9 +203,10 @@ function resizePanel(handle) {
   const layout = $("layout");
   const horizontal = panel === "terminal";
   const direction = panel === "sidebar" ? 1 : -1;
-  const currentSize = () => parseFloat(getComputedStyle(layout).getPropertyValue(prop));
+  const currentSize = () => horizontal ? $("terminal-panel").clientHeight :
+    parseFloat(getComputedStyle(layout).getPropertyValue(prop));
   const update = (value) => {
-    const maximum = horizontal ? layout.clientHeight - 120 : layout.clientWidth * .56;
+    const maximum = horizontal ? layout.clientHeight - 124 : layout.clientWidth * .56;
     layout.style.setProperty(prop, Math.max(100, Math.min(maximum, value)) + "px");
   };
   handle.onpointerdown = (event) => {
@@ -236,6 +249,7 @@ async function start() {
   await getCurrentWebviewWindow().listen("vslight-event", ({ payload: event }) => {
     try {
       if (typeof event?.type !== "string") return;
+      if (event.type === "zcode-login-browser") { profiles.zcodeLoginBrowser(); return; }
       if (event.type === "open-file-change") { files.diskChanged(event.names); return; }
       if (event.type.startsWith("notebook-")) { files.notebookEvent(event); return; }
       if (event.type.startsWith("lsp-")) { lsp.event(event); return; }
@@ -243,11 +257,13 @@ async function start() {
         updateTrust(event.trusted);
         return;
       }
+      if (event.type === "agent-tab-closed") { agentTabs.closed(event.id); return; }
       const agent = event.type.split("-")[0];
-      const acp = acpPanels.get(agent);
-      if (acp && !acp.matches(event)) return;
-      if (agent === "codex" && !codex.matches(event)) return;
-      if (event.type === agent + "-disconnected" && (acp || agent === "codex")) childPanel.disconnect(agent);
+      const structured = agent === "codex" || acpPanels.has(agent);
+      const entry = structured && agentTabs.match(agent, event);
+      if (structured && !entry) return;
+      const client = entry?.panel;
+      if (event.type === agent + "-disconnected" && client) childPanel.disconnect(agent, client.current);
       if (event.type.endsWith("-subagent")) {
         childPanel.update(event.type.slice(0, -9), event.payload);
         return;
@@ -256,25 +272,27 @@ async function start() {
         usagePanel.update(event.type.slice(0, -6), event.payload);
         return;
       }
-      if (acp) {
-        if (event.type.endsWith("-permission")) revealApprovals(agent);
-        acp.handle(event);
+      if (client && agent !== "codex") {
+        if (event.type.endsWith("-permission")) agentTabs.approval(agent, entry);
+        client.handle(event);
         return;
       }
       terminal.handle(event);
-      if (event.type === "codex" && codex.enabled && typeof event.message?.method === "string") {
+      if (event.type === "codex" && client?.enabled && typeof event.message?.method === "string") {
         const params = event.message.params;
-        if (event.message.method?.endsWith("/requestApproval")) revealApprovals("codex");
+        if (event.message.method?.endsWith("/requestApproval")) agentTabs.approval("codex", entry);
         if (params?.item) childPanel.codex(params.threadId, params.item);
-        codex.receive(event.message);
+        client.receive(event.message);
+        if (event.message.method.startsWith("turn/")) agentTabs.render(agent);
       }
-      if (event.type === "codex-error") codex.message(event.text, "error");
-      if (event.type === "codex-disconnected") codex.disconnect();
+      if (event.type === "codex-error") client?.message(event.text, "error");
+      if (event.type === "codex-disconnected") client?.disconnect(event.text);
     } catch (error) {
       report(error);
     }
   });
   workspace = await api("info");
+  selectSidebar(sidebar);
   $("admin-terminal").hidden = workspace?.platform !== "windows";
   $("review-toggle").disabled = !workspace;
   $("split-toggle").disabled = !workspace;
@@ -282,7 +300,7 @@ async function start() {
   await profiles.load();
   await shortcuts.load();
   baseWindowTitle = [workspace ? `SVLight · ${workspace.name}` : "SVLight", profiles.active].filter(Boolean).join(" · ");
-  for (const id of ["refresh", "new-file", "new-folder", "open-shell", "new-terminal", "admin-terminal", "toggle-codex", "vibe-toggle", "opencode-toggle", "claude-toggle", "launch-agent", "resume-agent", "commit"]) {
+  for (const id of ["refresh", "new-file", "new-folder", "open-shell", "new-terminal", "admin-terminal", "toggle-codex", "vibe-toggle", "opencode-toggle", "claude-toggle", "zcode-toggle", "launch-agent", "resume-agent", "commit"]) {
     $(id).disabled = !workspace;
   }
   if (workspace) {
@@ -295,8 +313,9 @@ async function start() {
       activeAgent = workspace.initialAgent;
       terminalModes.delete(activeAgent);
       setAgentsVisible(true);
-      if (activeAgent === "zcode") await launchAgent(false);
-      else $(activeAgent === "codex" ? "toggle-codex" : activeAgent + "-toggle").click();
+      const agent = activeAgent === "codex" ? codex : acpPanels.get(activeAgent);
+      agent?.prefer(undefined, true);
+      $(activeAgent === "codex" ? "toggle-codex" : activeAgent + "-toggle").click();
     }
   }
   else {
@@ -304,15 +323,19 @@ async function start() {
     $("files").append(element("p", "Choisis un dossier de travail.", "group-label"));
     $("changes").append(element("p", "Choisis un dossier de travail.", "group-label"));
   }
+  threadPanel.wake();
   renderAgents();
+  profiles.checkForUpdates();
 }
 
-function revealApprovals(agent) {
+function revealConversation(agent) {
   setAgentsVisible(true);
   showAgentOverlay(null);
-  if (activeAgent === agent || agentView.secondary === agent) return;
-  agentView.selectPrimary(activeAgent, agent);
-  activeAgent = agent;
+  terminalModes.delete(agent);
+  if (activeAgent !== agent && agentView.secondary !== agent) {
+    agentView.selectPrimary(activeAgent, agent);
+    activeAgent = agent;
+  }
   renderAgents();
 }
 
@@ -411,7 +434,7 @@ async function openWorkspace(path) {
   showWorkspaceMenu(false);
   const consequences = [
     dirtyFiles() ? "fermer les fichiers non enregistrés" : "",
-    codex.enabled || [...acpPanels.values()].some((agent) => agent.running) || terminals.size || quickActions.running || files.notebookRunning() || lsp.running()
+    hasAgentProcesses() || terminals.size || quickActions.running || files.notebookRunning() || lsp.running()
       ? "arrêter les sessions de cette fenêtre" : "",
   ].filter(Boolean);
   if (consequences.length && !(await confirmAction("Changer de dossier et " + consequences.join(" et ") + " ?"))) return;
@@ -429,53 +452,35 @@ async function openWorkspace(path) {
   }
 }
 document.querySelectorAll("[data-resize]").forEach(resizePanel);
-document.addEventListener("keydown", (event) => {
-  if (event.defaultPrevented || document.querySelector("dialog[open]")) return;
-  if (matchesShortcut(event, "wordWrap") &&
-      !$("line-wrap").hidden && !event.target.closest(".xterm")) {
-    event.preventDefault();
-    event.stopPropagation();
-    if (!event.repeat) $("line-wrap").click();
-    return;
-  }
-  if (matchesShortcut(event, "problems") &&
-      workspace && !event.target.closest(".xterm")) {
-    event.preventDefault();
-    extraEditorPanels.showProblems();
-    return;
-  }
-  if (matchesShortcut(event, "reopen") &&
-      workspace && !event.target.closest(".xterm")) {
-    event.preventDefault();
-    files.reopenClosed();
-    return;
-  }
-  if (matchesShortcut(event, "quickOpen") &&
-      workspace && !event.target.closest(".xterm")) {
-    event.preventDefault();
-    event.stopPropagation();
-    quickOpen.show();
-    return;
-  }
-  if (matchesShortcut(event, "agents")) {
-    event.preventDefault();
-    event.stopPropagation();
-    if (!event.repeat) $("rail-agents").click();
-    return;
-  }
-  const handler = matchesShortcut(event, "search") ? searchProject
-    : matchesShortcut(event, "markdown") && event.target.closest("#code") && isMarkdown(tabs.get(files.activeFile)?.name)
-      ? openMarkdownPreview : null;
-  if (!handler) return;
-  event.preventDefault();
-  event.stopPropagation();
-  handler();
-}, { capture: true });
-document.addEventListener("keydown", (event) => {
-  if (!event.defaultPrevented && !document.querySelector("dialog[open]") && matchesShortcut(event, "save")) {
-    event.preventDefault();
-    save();
-  }
+const click = (id) => () => $(id).click();
+const inEditor = (event) => Boolean(event.target.closest("#code"));
+bindShortcuts({
+  ...Object.fromEntries(editorShortcutIds.map((id) => [id, [() => files.runEditorShortcut(id),
+    (event) => inEditor(event) && shortcut(id).includes(" ")]])),
+  commands: [click("command-open")], shortcuts: [click("shortcuts-open")],
+  save: [() => save()], saveAll: [() => files.saveAll()],
+  quickOpen: [() => quickOpen.show(), () => Boolean(workspace)],
+  search: [() => searchProject(), () => Boolean(workspace)],
+  problems: [() => extraEditorPanels.showProblems(), () => Boolean(workspace)],
+  reopen: [() => files.reopenClosed(), () => Boolean(workspace)],
+  markdown: [() => openMarkdownPreview(), (event) => inEditor(event) && isMarkdown(tabs.get(files.activeFile)?.name)],
+  wordWrap: [click("line-wrap"), () => !$("line-wrap").hidden],
+  agents: [click("rail-agents"), null, true],
+  newDraft: [() => files.newDraft()], newWindow: [click("new-window")], closeWindow: [click("window-close")],
+  closeTab: [() => files.closeActive()], closeAll: [() => files.closeAll()],
+  nextTab: [() => files.cycleTab(1)], previousTab: [() => files.cycleTab(-1)],
+  openFolder: [click("open-workspace")],
+  explorer: [() => selectSidebar("files")], sourceControl: [() => selectSidebar("git")],
+  sideBar: [() => {
+    const selected = $("sidebar-tabs").querySelector('[data-panel="' + sidebar + '"]');
+    if (selected) selected.click();
+    else $("layout").classList.toggle("sidebar-collapsed");
+  }],
+  terminal: [() => showTerminal($("terminal-panel").hidden), () => Boolean(workspace?.trusted), true],
+  newTerminal: [click("new-terminal"), () => Boolean(workspace?.trusted), true],
+  split: [click("split-toggle"), () => !$("split-toggle").disabled],
+  foldAll: [() => files.setAllFolds(true), inEditor],
+  unfoldAll: [() => files.setAllFolds(false), inEditor],
 });
 $("markdown-open").onclick = () => files.openMarkdownPreview();
 document.addEventListener("pointerdown", (event) => {
@@ -488,7 +493,7 @@ window.addEventListener("beforeunload", (event) => {
   savedLayout.save();
   if (!switchingWorkspace && dirtyFiles()) event.preventDefault();
 });
-for (const key of ["opencode", "claude"]) {
+for (const key of ["opencode", "claude", "zcode"]) {
   const view = $("vibe-chat").cloneNode(true);
   view.id = key + "-chat";
   const name = agentNames[key];
@@ -503,22 +508,45 @@ for (const key of ["opencode", "claude"]) {
   $(key + "-terminal-mode").textContent = "Terminal " + name;
   $(key + "-terminal-mode").hidden = key === "claude";
 }
-const acpPanels = new Map(["vibe", "opencode", "claude"].map((key) => {
-  $(key + "-terminal-mode").onclick = () => {
-    agentView.selectPrimary(activeAgent, key);
-    activeAgent = key;
-    terminalModes.add(key);
-    renderAgents();
-  };
-  return [key, createAcpPanel({
+const usageButtons = new Map();
+const agentTabs = conversationTabs({
+  api, reveal: revealConversation, changed: renderAgents,
+  mounted(agent, body) {
+    childPanel.mount(agent, body);
+    const usage = usageButtons.get(agent);
+    if (usage) body.querySelector(".session-bar").append(usage);
+  },
+});
+const selectedPanel = (agent) => agentTabs.selected(agent)?.panel;
+function hasAgentProcesses() {
+  return ["codex", ...acpPanels.keys()].some((key) =>
+    agentTabs.entries(key).some(({ panel }) => panel.enabled || panel.running));
+}
+const acpPanels = new Map(["vibe", "opencode", "claude", "zcode"].map((key) => {
+  const panel = agentTabs.register(key, $(key + "-chat"), ({ lookup, ...context }) => {
+    const openTerminal = () => {
+      agentView.selectPrimary(activeAgent, key);
+      activeAgent = key;
+      terminalModes.add(key);
+      renderAgents();
+      if (key === "zcode") launchAgent(false);
+    };
+    quickOpenForPane(key + "-prompt", lookup);
+    return createAcpPanel({
+    ...context,
+    lookup,
     key, name: key === "vibe" ? "Vibe" : agentNames[key],
-    api, report, root: () => workspace.root, sessionScope, canUseTerminal: () => !profiles.active,
+    report, root: () => workspace.root, sessionScope, canUseTerminal: () => key === "zcode" || !profiles.active, openTerminal,
+    pasteCommand: terminal.pasteCommand,
     openReference: (...args) => files.openReference(...args), changed: renderAgents,
     withMentions: (text) => quickOpen.withMentions(text), previewImage: (data) => files.previewClipboardImage(data),
     reviews: () => reviews,
     modelsChanged: (agent, models) => quickActions.models(agent, models),
     turnFinished: () => { markTurnFinished(key); refreshGit().catch(report); },
-  })];
+    linkedReply: (id, text) => threadPanel.receive({ agent: key, id }, text),
+    });
+  });
+  return [key, panel];
 }));
 $("agent-chat-mode").onclick = () => {
   terminalModes.delete(activeAgent);
@@ -547,13 +575,13 @@ function explainTerminal(text) {
 
 function askAgent(text) {
   if (!workspace?.trusted) return;
-  const agent = Object.hasOwn(agentNames, activeAgent) && activeAgent !== "zcode"
+  const agent = Object.hasOwn(agentNames, activeAgent)
     ? activeAgent : quickActions.settings().agent;
   agentView.selectPrimary(activeAgent, agent);
   activeAgent = agent;
   terminalModes.delete(agent);
   setAgentsVisible(true);
-  return (agent === "codex" ? codex : acpPanels.get(agent)).sendPrompt(text);
+  return selectedPanel(agent).sendPrompt(text);
 }
 
 function addEditorContext(agent, text) {
@@ -563,12 +591,12 @@ function addEditorContext(agent, text) {
   setAgentsVisible(true);
   renderAgents();
   if (agent !== "codex") {
-    if (!acpPanels.get(agent).addContext(text)) {
+    if (!selectedPanel(agent).addContext(text)) {
       status("Contexte prêt. Ouvre " + agentNames[agent] + " avec ▶ pour retrouver le brouillon.");
     }
     return;
   }
-  codex.addContext(text);
+  selectedPanel("codex").addContext(text);
 }
 
 const lsp = languageServices({ api, trusted: () => Boolean(workspace?.trusted), root: () => workspace?.root,
@@ -578,6 +606,7 @@ const { searchProject, semanticNavigation } = projectNavigation({ api, files: ()
 });
 const files = workspaceFiles({ api, workspace: () => workspace, searchProject, semanticNavigation, lsp,
   layoutChanged: () => savedLayout.schedule(),
+  terminalHere: (cwd) => startTerminal("shell", false, cwd),
   showHistory: (name) => extraEditorPanels.showHistory(name),
   quickAction: (...args) => quickActions.open(...args), reviewSettings: () => quickActions.settings(), refreshGit,
   async sendReview(member, text) {
@@ -586,13 +615,16 @@ const files = workspaceFiles({ api, workspace: () => workspace, searchProject, s
   },
 });
 const { tabs, save, selectFile, refreshFiles, openReference, openMarkdownPreview, isMarkdown } = files;
-const extraEditorPanels = editorPanels({ api, workspace: () => workspace, files, lsp, selectSidebar, refreshGit, askAgent });
+const extraEditorPanels = editorPanels({ api, workspace: () => workspace, files, lsp, selectSidebar, refreshGit, askAgent, sessionScope });
 const quickOpen = quickFiles({ api, open: files.openFile, canOpen: () => Boolean(workspace),
   recent: () => [...tabs.values()].filter((tab) => tab.state && !tab.draft).map(({ name }) => name).reverse(),
   async read(name) { return tabs.get(name)?.state?.sliceDoc() ?? (await api("file" + query({ name }))).text; },
 });
 const hasWorkspace = () => Boolean(workspace);
+skillLibrary({ api, agentNames, activeAgent: () => activeAgent, insert: addEditorContext,
+  canInsert: () => Boolean(workspace?.trusted) });
 commandPalette([
+  ["Bibliothèque de skills", "Skill library", () => $("skills-open").click()],
   ["Nouveau fichier vierge", "New untitled file", files.newDraft],
   ["Nouveau fichier", "New file", () => files.createEntry("file"), hasWorkspace],
   ["Nouveau dossier", "New folder", () => files.createEntry("directory"), hasWorkspace],
@@ -608,25 +640,38 @@ commandPalette([
   ["Basculer le serveur LSP", "Toggle language server", () => $("lsp-toggle").click(),
     () => !$("lsp-toggle").hidden && !$("lsp-toggle").disabled],
 ]);
-for (const id of ["prompt", ...[...acpPanels.keys()].map((key) => key + "-prompt")]) quickOpen.bindMentions($(id));
+function quickOpenForPane(id, lookup) {
+  const input = lookup(id);
+  queueMicrotask(() => quickOpen.bindMentions(input));
+}
 const git = gitPanel({ api, workspace: () => workspace, files, dirty: dirtyFiles,
   currentAgent: () => activeAgent, askAgent });
 function refreshGit() { return git.refresh(); }
 const reviews = turnReview({ api, enabled: () => Boolean(workspace?.trusted && workspace.gitEnabled),
   files, gitChanged: refreshGit, names: agentNames, dirty: dirtyFiles, explainDiff: (...args) => quickActions.explainDiff(...args) });
-const codex = codexPanel({ api, workspace: () => workspace, isActive: () => activeAgent === "codex" || agentView.secondary === "codex",
-  withMentions: quickOpen.withMentions, reviews,
-  models: (...args) => quickActions.models(...args), openReference, refreshGit, renderAgents, sessionScope,
-  showDiff: files.openCodexDiff, turnFinished: () => markTurnFinished("codex"), previewImage: files.previewClipboardImage,
+const codex = agentTabs.register("codex", $("codex"), ({ lookup, isSelected, worktree, ...context }) => {
+  if (!worktree) quickOpenForPane("prompt", lookup);
+  return codexPanel({
+    ...context, $: lookup, worktree, workspace: () => worktree ? { ...workspace, root: worktree } : workspace,
+    pasteCommand: terminal.pasteCommand,
+    isActive: () => isSelected() && (activeAgent === "codex" || agentView.secondary === "codex") &&
+      $("linked-threads").hidden && !$("layout").classList.contains("agents-collapsed"),
+    withMentions: worktree ? (text) => text : quickOpen.withMentions,
+    reviews: worktree ? undefined : reviews,
+    models: (...args) => quickActions.models(...args), openReference, refreshGit, renderAgents,
+    sessionScope: worktree ? () => JSON.stringify([worktree, profiles.active]) : sessionScope,
+    showDiff: worktree ? undefined : files.openCodexDiff,
+    turnFinished: () => markTurnFinished("codex"), previewImage: files.previewClipboardImage,
+    linkedReply: worktree ? undefined : (id, text) => threadPanel.receive({ agent: "codex", id }, text),
+  });
 });
 
 const quickActions = editorActions({
   api, status, addToChat: addEditorContext, apply: (...args) => files.apply(...args),
 });
 const profiles = profileControls({ api, workspace: () => workspace, agentNames, selectedAgent: () => activeAgent,
-  agentRunning: (key) => key === "codex" ? codex.enabled : acpPanels.get(key)?.running, dirtyFiles,
-  hasProcesses: () => codex.enabled || [...acpPanels.values()].some((agent) => agent.running) ||
-    quickActions.running || terminals.size || files.notebookRunning() || lsp.running(),
+  agentRunning: (key) => agentTabs.entries(key).some(({ panel }) => panel.enabled || panel.running), dirtyFiles,
+  hasProcesses: () => hasAgentProcesses() || quickActions.running || terminals.size || files.notebookRunning() || lsp.running(),
   beforeChange: () => savedLayout.save(), reload() { switchingWorkspace = true; location.reload(); },
 });
 const lastThreads = {};
@@ -636,8 +681,10 @@ const savedLayout = workspaceLayout({
   tabsScope: sessionScope,
   snapshot() {
     const layout = $("layout");
-    if (codex.current) lastThreads.codex = codex.current;
-    for (const [agent, panel] of acpPanels) if (panel.current) lastThreads[agent] = panel.current;
+    for (const agent of ["codex", ...acpPanels.keys()]) {
+      const entry = agentTabs.selected(agent);
+      if (!entry.worktree && entry.panel.current) lastThreads[agent] = entry.panel.current;
+    }
     return { files: files.snapshotLayout(), activeAgent, secondaryAgent: agentView.secondary, threads: lastThreads, sidebar,
       sidebarHidden: layout.classList.contains("sidebar-collapsed"),
       agentsHidden: layout.classList.contains("agents-collapsed"), terminal: !$("terminal-panel").hidden,
@@ -676,63 +723,101 @@ new MutationObserver(() => savedLayout.schedule()).observe($("layout"), { attrib
 document.addEventListener("pointerup", () => savedLayout.schedule());
 document.addEventListener("keyup", () => savedLayout.schedule());
 function currentConversation() {
-  const sessions = activeAgent === "codex" ? codex.sessions : acpPanels.get(activeAgent);
+  const entry = agentTabs.selected(activeAgent);
+  const sessions = entry?.worktree ? undefined : entry?.panel;
   return sessions?.current ? { agent: activeAgent, id: sessions.current, title: sessions.title } : null;
 }
 
 async function openLinkedConversation(member) {
   if (!workspace?.trusted) throw Error("Ce dossier est en mode restreint.");
   const linkedScope = sessionScope();
-  const panel = acpPanels.get(member.agent);
-  if (member.agent === "codex") {
-    if (!codex.enabled || codex.busy()) throw Error("Démarre Codex et attends la fin de son action.");
-    await codex.openSession(member.id, false, member.title);
-    if (codex.current !== member.id) throw Error("Impossible d’ouvrir ce fil.");
-  } else {
-    if (!panel) throw Error("Cet agent ne fournit pas de fils structurés.");
-    await panel.openLinked(member.id, member.title);
+  const selected = linkedTarget(member);
+  if (!selected) throw Error("Cet agent ne fournit pas de fils structurés.");
+  let entry = linkedEntries(member.agent).find(({ panel }) => panel.current === member.id);
+  if (!entry) {
+    if (agentTabs.busy(selected) || !(selected.panel.enabled || selected.panel.running)) {
+      entry = await agentTabs.open(member.agent, member.id);
+    } else {
+      entry = selected;
+      if (member.agent === "codex") await entry.panel.openSession(member.id, false, member.title);
+      else await entry.panel.openLinked(member.id, member.title);
+    }
   }
   if (!workspace?.trusted || sessionScope() !== linkedScope ||
-      (member.agent === "codex" ? codex.current !== member.id : panel.current !== member.id)) {
+      entry.panel.current !== member.id) {
     throw Error("Le fil ou son accès a changé. Ouvre de nouveau la passation.");
   }
-  agentView.selectPrimary(activeAgent, member.agent);
-  activeAgent = member.agent;
-  terminalModes.delete(member.agent);
-  showAgentOverlay(null);
-  renderAgents();
+  agentTabs.select(member.agent, entry);
   const prompt = $(member.agent === "codex" ? "prompt" : member.agent + "-prompt");
   prompt.focus();
 }
 
-function linkedAgentBusy(member) {
-  return member.agent === "codex"
-    ? codex.busy() || $("toggle-codex").disabled
-    : acpPanels.get(member.agent)?.busy;
+const participants = threadParticipants(() => "vslight.linkedThreads:" + sessionScope());
+
+function syncLinkedParticipants() {
+  const active = [];
+  if (workspace?.trusted && !switchingWorkspace) {
+    for (const agent of ["codex", ...acpPanels.keys()]) {
+      for (const { panel } of linkedEntries(agent)) {
+        if (panel.current && (agent !== "codex" || panel.writable)) active.push({ agent, id: panel.current });
+      }
+    }
+  }
+  participants.update(active);
 }
 
-async function deliverLinked(member, text, canStart, stillActive) {
+function linkedAgentBusy(member, held, storage) {
+  if (participants.elsewhere(member, held, storage)) return true;
+  const entry = linkedTarget(member);
+  return entry && agentTabs.busy(entry);
+}
+
+function linkedEntries(agent) {
+  return agentTabs.entries(agent).filter((entry) => !entry.worktree);
+}
+
+function linkedTarget({ agent, id }) {
+  const selected = agentTabs.selected(agent);
+  const entries = linkedEntries(agent);
+  return entries.find(({ panel }) => panel.current === id) || (selected?.worktree ? entries[0] : selected);
+}
+
+async function deliverLinked(member, text, canStart, stillActive, delivered, source, owner) {
   if (!stillActive()) throw Error("Échange suspendu.");
+  const panel = owner?.panel;
+  if (!panel) throw Error("Cet agent ne fournit pas de fils structurés.");
   if (member.agent !== "codex") {
-    const panel = acpPanels.get(member.agent);
-    if (!panel) throw Error("Cet agent ne fournit pas de fils structurés.");
-    return panel.deliver(member.id, member.title, text, canStart, stillActive);
+    return panel.deliver(member.id, member.title, text, canStart, stillActive, delivered, source);
   }
-  return codex.deliver(member, text, canStart, stillActive);
+  return panel.deliver(member, text, canStart, stillActive, delivered, source);
 }
 
 const threadPanel = linkedThreads({
   scope: sessionScope, current: currentConversation, open: openLinkedConversation,
+  async openWorker(agent, task, initialMode, background) {
+    const title = task.replace(/\s+/g, " ").trim().slice(0, 75);
+    const entry = await agentTabs.open(agent, undefined, { prepare: true, title, initialMode, background });
+    return {
+      member: { agent, id: entry.panel.current, title },
+      close: () => agentTabs.close(agent, entry),
+    };
+  },
   enabled: () => Boolean(workspace?.trusted) && !switchingWorkspace,
-  deliver: deliverLinked, busy: linkedAgentBusy,
+  deliver: deliverLinked, busy: linkedAgentBusy, dispatchKey: linkedTarget,
+  coordinatorPanes: () => ["codex", ...acpPanels.keys()].flatMap((agent) => {
+    const entry = agentTabs.selected(agent);
+    if (!entry || entry.worktree) return [];
+    return [{ body: entry.body, member: entry.panel.current ? { agent, id: entry.panel.current } : undefined }];
+  }),
   available: () => {
     const entries = new Map();
     for (const agent of ["codex", ...acpPanels.keys()]) {
       for (const { id, title } of cachedSessions(sessionScope(), agent)) {
         entries.set(JSON.stringify([agent, id]), { agent, id, title });
       }
-      const panel = agent === "codex" ? codex.sessions : acpPanels.get(agent);
-      if (panel.current) entries.set(JSON.stringify([agent, panel.current]), { agent, id: panel.current, title: panel.title });
+      for (const { panel } of linkedEntries(agent)) {
+        if (panel.current) entries.set(JSON.stringify([agent, panel.current]), { agent, id: panel.current, title: panel.title });
+      }
     }
     return [...entries.values()];
   },
@@ -740,13 +825,16 @@ const threadPanel = linkedThreads({
 });
 const agentView = agentLayout({ names: agentNames, chats: new Set(["codex", ...acpPanels.keys()]),
   current: () => activeAgent, changed: renderAgents });
-const currentAgentThread = (agent) => (agent === "codex" ? codex : acpPanels.get(agent))?.current;
+const currentAgentThread = (agent) => selectedPanel(agent)?.current;
 const childPanel = subagents({ current: currentAgentThread });
-const usagePanel = agentUsage({ api, names: agentNames, current: currentAgentThread, codexRunning: () => codex.enabled });
+const usagePanel = agentUsage({
+  api: (route, data) => agentTabs.selected("codex").api(route, data),
+  names: agentNames, current: currentAgentThread, codexRunning: () => selectedPanel("codex").enabled,
+});
 for (const agent of ["codex", ...acpPanels.keys()]) {
   const body = $(agent === "codex" ? agent : agent + "-chat");
   childPanel.connect(agent, body);
-  usagePanel.connect(agent, body.querySelector(".session-bar"));
+  usageButtons.set(agent, usagePanel.connect(agent, body.querySelector(".session-bar")));
 }
 usagePanel.connect(() => activeAgent, $("terminal-agent-usage"));
 const overlays = { "linked-threads": "agent-threads" };
@@ -773,5 +861,6 @@ window.addEventListener("blur", () => setWindowFocused(false));
 document.addEventListener("visibilitychange", renderAgents);
 const shortcuts = initShortcuts(api);
 initAppearance();
+memoryIndicator(api);
 initI18n();
 start().catch(report);

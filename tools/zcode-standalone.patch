@@ -1,0 +1,24 @@
+diff --git a/apps/zcode-cli/packages/bootstrap/src/zcode-protocol-entrypoint.ts b/apps/zcode-cli/packages/bootstrap/src/zcode-protocol-entrypoint.ts
+index 53b13be4..643276b7 100644
+--- a/apps/zcode-cli/packages/bootstrap/src/zcode-protocol-entrypoint.ts
++++ b/apps/zcode-cli/packages/bootstrap/src/zcode-protocol-entrypoint.ts
+@@ -212,7 +212,8 @@ export async function runZCodeProtocolAgent(
+     providerRegistryRuntime = await acquireProtocolStartupResource({
+       signal: options.lifecycle?.signal,
+       logger,
+-      create: () => startProcessProviderRegistryRuntime(runtimeEnv),
++      create: () => startProcessProviderRegistryRuntime(runtimeEnv,
++        runtimeEnv.ZCODE_SVLIGHT_STANDALONE === "1" ? { standalone: {} } : {}),
+       disposeLate: (runtime) => runtime.dispose(),
+     });
+     options.lifecycle?.signal.throwIfAborted();
+@@ -371,6 +372,9 @@ export async function runZCodeProtocolAgent(
+             activeProviderRegistryRuntime.runtime.registryService,
+             activeProviderRegistryRuntime.configuredDefaultModelSelection,
+           ),
++          ...(activeProviderRegistryRuntime.providerRuntimeHeadersPort
++            ? { providerRuntimeHeadersPort: activeProviderRegistryRuntime.providerRuntimeHeadersPort }
++            : {}),
+           // 只读同进程已应用快照；不为子任务另发 Host RPC，也不在 ModelFactory 偷换模型。
+           resolveEffectiveModelSelection: (selection) => {
+             const view = modelSelectionFacade.getView(undefined, undefined, { selection });

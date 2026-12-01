@@ -39,7 +39,7 @@ pub fn history(root: &Path, jobs: &CommandJobs) -> Result<Value> {
     let mut git = git_command(root)?;
     let (records, _) = capture(
         git.current_dir(root)
-            .args(["log", "-30", "--format=%H%x1f%aI%x1f%s"]),
+            .args(["log", "-30", "--format=%H%x1f%cI%x1f%s"]),
         jobs,
         48_000,
     )?;

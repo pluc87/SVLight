@@ -13,13 +13,14 @@ const liveChrome = [
   "#thread-run", "#thread-views", "#thread-member-hint", "#thread-existing",
   "#thread-group-members", "#thread-messages",
   "#review-list", "#editor-action-form", "#editor-action-result",
-  ...["codex", "vibe", "claude", "opencode"].flatMap((agent) => [
+  ...["codex", "vibe", "claude", "opencode", "zcode"].flatMap((agent) => [
     agent === "codex" ? "#toggle-codex" : "#" + agent + "-toggle",
     "#" + agent + "-state", "#" + agent + "-settings",
     "#" + agent + "-settings-summary", "#" + agent + "-terminal-mode",
     "#" + agent + "-history-results",
   ]),
   "#codex-options", "#history-results",
+  ".composer-permissions",
 ];
 
 const opaqueContent = [
@@ -33,7 +34,7 @@ const opaqueContent = [
 ].join(",");
 
 const userOption = "option[value]:not([value=''])";
-const staticOptions = "#profiles-agent, #editor-action-agent, #codex-reviewer, #ui-language, #appearance-theme, #appearance-accent";
+const staticOptions = "#profiles-agent, #editor-action-agent, #codex-reviewer, #ui-language, #appearance-theme, #appearance-accent, [data-zcode-modes]";
 const agentName = "(Codex|Vibe|Mistral Vibe|Claude Code|OpenCode|ZCode)";
 const agentLabels = [
   ["Démarrer " + agentName, "Start $1"],

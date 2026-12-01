@@ -1,6 +1,5 @@
 import { $, button, element, report } from "./dom.js";
 import { t } from "./i18n.js";
-import { matchesShortcut } from "./shortcuts.js";
 
 export function commandPalette(commands) {
   const dialog = $("command-palette");
@@ -50,11 +49,5 @@ export function commandPalette(commands) {
       run(items[selected][2]);
     }
   };
-  document.addEventListener("keydown", (event) => {
-    if (!event.defaultPrevented && matchesShortcut(event, "commands") && !event.target.closest(".xterm")) {
-      event.preventDefault();
-      open();
-    }
-  });
   document.addEventListener("vslight:languagechange", () => { if (dialog.open) render(); });
 }

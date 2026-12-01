@@ -83,7 +83,7 @@ pub(crate) fn command(jobs: &CommandJobs, root: &Path, args: &[&str]) -> Result<
 fn command_output(jobs: &CommandJobs, root: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut command = git_command(root)?;
     command.current_dir(root).stdin(Stdio::null()).args(args);
-    let timeout = if matches!(args.first(), Some(&("push" | "pull"))) {
+    let timeout = if matches!(args.first(), Some(&("push" | "pull" | "fetch"))) {
         300
     } else {
         45
@@ -352,6 +352,30 @@ pub fn request(
             }
             command(jobs, root, &["switch", "--no-guess", "--", branch]).map(Value::String)
         }
+        "git/fetch" => command(jobs, root, &["fetch", "--tags"]).map(Value::String),
+        "git/tags" => Ok(json!(
+            command(jobs, root, &["tag", "--list", "--sort=-version:refname"])?
+                .lines()
+                .take(500)
+                .collect::<Vec<_>>()
+        )),
+        "git/tag/create" => {
+            let name = required(body, "name")?;
+            if name.is_empty()
+                || name.len() > 240
+                || name.starts_with('-')
+                || name.chars().any(char::is_control)
+            {
+                return Err("Nom du tag invalide.".into());
+            }
+            command(
+                jobs,
+                root,
+                &["check-ref-format", &format!("refs/tags/{name}")],
+            )?;
+            command(jobs, root, &["tag", "--", name]).map(Value::String)
+        }
+        "git/clean/preview" => command(jobs, root, &["clean", "-nd"]).map(Value::String),
         "git/pull" => command(jobs, root, &["pull", "--ff-only"]).map(Value::String),
         "git/merge/finish" => {
             command(jobs, root, &["rev-parse", "--verify", "MERGE_HEAD"])?;

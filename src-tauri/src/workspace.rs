@@ -255,7 +255,8 @@ impl Workspace {
     }
 
     pub(crate) fn read(&self, name: &str) -> Result<(String, String)> {
-        read_text(&self.local_path(name)?)
+        let (text, version, _) = read_text(&self.local_path(name)?)?;
+        Ok((text, version))
     }
 
     pub fn quick_files(&self, trusted: bool) -> Result<Value> {
@@ -321,18 +322,12 @@ impl Workspace {
     pub(crate) fn save(&self, body: &Value) -> Result<Value> {
         let path = self.local_path(required(body, "name")?)?;
         let text = required(body, "text")?;
-        if text.len() as u64 > file_limit(&path) {
-            return Err("Fichier trop volumineux pour l’éditeur.".into());
-        }
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(path.parent().ok_or("Chemin invalide.")?)
-                .map_err(detail)?;
-        temporary
-            .as_file()
-            .set_permissions(path.metadata().map_err(detail)?.permissions())
-            .map_err(detail)?;
-        temporary.write_all(text.as_bytes()).map_err(detail)?;
-        let (previous, previous_version) = read_text(&path)?;
+        let (previous, previous_version, previous_encoding) = read_text(&path)?;
+        let encoding = body["encoding"]
+            .as_str()
+            .map(crate::file_encoding::Encoding::parse)
+            .transpose()?
+            .unwrap_or(previous_encoding);
         let expected = required(body, "version")?;
         if previous_version != expected {
             return Err(
@@ -340,18 +335,26 @@ impl Workspace {
                     .into(),
             );
         }
-        if previous != text {
+        let bytes = encoding.encode(text, file_limit(&path))?;
+        if previous != text || encoding != previous_encoding {
+            let mut temporary =
+                tempfile::NamedTempFile::new_in(path.parent().ok_or("Chemin invalide.")?)
+                    .map_err(detail)?;
+            temporary
+                .as_file()
+                .set_permissions(path.metadata().map_err(detail)?.permissions())
+                .map_err(detail)?;
+            temporary.write_all(&bytes).map_err(detail)?;
             crate::local_history::record(self, &self.reference_name(&path)?, &previous)?;
             if read_text(&path)?.1 != expected {
                 return Err("Le fichier a changé pendant l’enregistrement.".into());
             }
             temporary.persist(&path).map_err(detail)?;
         }
-        Ok(json!({ "version": version(text.as_bytes()) }))
+        Ok(json!({ "version": version(&bytes), "encoding": encoding.label() }))
     }
 
-    fn create_entry(&self, body: &Value) -> Result<Value> {
-        let name = required(body, "name")?;
+    pub(crate) fn new_entry_path(&self, name: &str) -> Result<(PathBuf, PathBuf)> {
         if name.contains('\\') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Err("Chemin invalide.".into());
         }
@@ -367,8 +370,40 @@ impl Workspace {
         {
             return Err("Nom de fichier ou de dossier invalide.".into());
         }
+        Ok((parent, path))
+    }
+
+    fn rename_file(&self, body: &Value) -> Result<Value> {
+        let old = required(body, "from")?;
+        let name = required(body, "name")?;
+        let (_, source) = self.watch_path(old)?;
+        let (_, target) = self.new_entry_path(name)?;
+        if source == target
+            || !fs::symlink_metadata(&source)
+                .map_err(detail)?
+                .file_type()
+                .is_file()
+        {
+            return Err("Choisis un autre nom pour un fichier ordinaire.".into());
+        }
+        if let Some(expected) = body["version"].as_str()
+            && self.read(old)?.1 != expected
+        {
+            return Err("Le fichier a changé depuis son ouverture.".into());
+        }
+        crate::platform::rename_file(&source, &target).map_err(detail)?;
+        Ok(json!({"name":name}))
+    }
+
+    fn create_entry(&self, body: &Value) -> Result<Value> {
+        let name = required(body, "name")?;
+        let (parent, path) = self.new_entry_path(name)?;
         let result = match required(body, "kind")? {
             "directory" => fs::create_dir(path),
+            "file" if body["copyFrom"].is_string() => {
+                self.copy_file(required(body, "copyFrom")?, &parent, &path)?;
+                return Ok(json!({"name":name}));
+            }
             "file" => {
                 let text = required(body, "text")?;
                 if text.len() as u64 > file_limit(&path) {
@@ -396,7 +431,29 @@ impl Workspace {
         }))
     }
 
-    fn export_review(&self, body: &Value) -> Result<Value> {
+    fn copy_file(&self, name: &str, parent: &Path, destination: &Path) -> Result<()> {
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        let file = fs::File::open(self.local_path(name)?).map_err(file_error)?;
+        let metadata = file.metadata().map_err(detail)?;
+        if !metadata.is_file() || metadata.len() > LIMIT {
+            return Err("La duplication est limitée aux fichiers de 32 Mio.".into());
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(detail)?;
+        let copied = std::io::copy(&mut file.take(LIMIT + 1), &mut temporary).map_err(detail)?;
+        if copied > LIMIT {
+            return Err("La duplication est limitée aux fichiers de 32 Mio.".into());
+        }
+        temporary
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(detail)?;
+        temporary
+            .persist_noclobber(destination)
+            .map_err(|error| detail(error.error))?;
+        Ok(())
+    }
+
+    fn export_review(&self, body: &Value, prefix: &str) -> Result<Value> {
         let date = required(body, "date")?;
         if date.len() != 10
             || !date.bytes().enumerate().all(|(index, byte)| {
@@ -422,7 +479,7 @@ impl Workspace {
             } else {
                 format!("-{index}")
             };
-            let name = format!("revue-{date}{suffix}.md");
+            let name = format!("{prefix}-{date}{suffix}.md");
             match temporary.persist_noclobber(root.join(&name)) {
                 Ok(_) => return Ok(json!({ "name": name })),
                 Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -440,8 +497,13 @@ impl Workspace {
         }
         match route {
             "files" => self.files(params["name"].as_str().unwrap_or_default()),
-            "file" => match self.read(required(params, "name")?) {
-                Ok((text, version)) => Ok(json!({ "text": text, "version": version })),
+            "file" => match self
+                .local_path(required(params, "name")?)
+                .and_then(|path| read_text(&path))
+            {
+                Ok((text, version, encoding)) => {
+                    Ok(json!({ "text": text, "version": version, "encoding": encoding.label() }))
+                }
                 Err(error) if params["disk"] == "1" && error == FILE_NOT_FOUND => Ok(Value::Null),
                 Err(error) => Err(error),
             },
@@ -467,8 +529,10 @@ impl Workspace {
                 crate::project_replace::request(self, route, body)
             }
             "files/create" => self.create_entry(body),
+            "files/rename" => self.rename_file(body),
             "image/preview" => crate::image_preview::request(self, body),
-            "review/export" => self.export_review(body),
+            "review/export" => self.export_review(body, "revue"),
+            "session/export" => self.export_review(body, "conversation"),
             "search" => self.search(body),
             "semantic-project" => self.semantic_project(required(body, "name")?),
             "git" => self.git_status(),
@@ -495,6 +559,9 @@ impl Workspace {
     }
 
     pub fn search_restricted(&self, body: &Value) -> Result<Value> {
+        if body["regex"] == true {
+            return crate::project_replace::regex_search(self, body, false);
+        }
         let query = required(body, "text")?;
         if query.is_empty() || query.len() > 500 || query.contains(['\r', '\n', '\0']) {
             return Err("Saisis un texte à rechercher sur une seule ligne.".into());
@@ -548,7 +615,7 @@ impl Workspace {
                 if metadata.len() > (256 * 1024).min(budget) {
                     continue;
                 }
-                let Ok((text, _)) = read_text(&path) else {
+                let Ok((text, _, _)) = read_text(&path) else {
                     continue;
                 };
                 budget = budget.saturating_sub(text.len() as u64);
@@ -687,6 +754,9 @@ impl Workspace {
     }
 
     fn search(&self, body: &Value) -> Result<Value> {
+        if body["regex"] == true {
+            return crate::project_replace::regex_search(self, body, true);
+        }
         let query = required(body, "text")?;
         if query.is_empty() || query.len() > 500 || query.contains(['\r', '\n', '\0']) {
             return Err("Saisis un texte à rechercher sur une seule ligne.".into());
@@ -849,7 +919,7 @@ fn file_error(error: std::io::Error) -> String {
     }
 }
 
-fn read_text(path: &Path) -> Result<(String, String)> {
+fn read_text(path: &Path) -> Result<(String, String, crate::file_encoding::Encoding)> {
     let limit = file_limit(path);
     let file = fs::File::open(path).map_err(file_error)?;
     let metadata = file.metadata().map_err(detail)?;
@@ -860,13 +930,12 @@ fn read_text(path: &Path) -> Result<(String, String)> {
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(detail)?;
-    if bytes.len() as u64 > limit || bytes.contains(&0) {
+    if bytes.len() as u64 > limit {
         return Err("Fichier binaire ou trop volumineux pour l’éditeur.".into());
     }
     let version = version(&bytes);
-    let text =
-        String::from_utf8(bytes).map_err(|_| "L’éditeur prend en charge les fichiers UTF-8.")?;
-    Ok((text, version))
+    let (text, encoding) = crate::file_encoding::Encoding::decode(&bytes)?;
+    Ok((text, version, encoding))
 }
 
 pub(crate) fn file_limit(path: &Path) -> u64 {
@@ -907,6 +976,46 @@ pub(crate) fn git_command(root: &Path) -> Result<std::process::Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_explicit_encoding_and_renames_without_overwriting() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let workspace = Workspace::open(&root, fixture.path()).unwrap();
+        fs::write(root.join("source.txt"), "🚀\r\n").unwrap();
+        fs::write(root.join("existing.txt"), "keep").unwrap();
+        let (_, before) = workspace.read("source.txt").unwrap();
+        let converted = workspace.save(&json!({"name":"source.txt","text":"🚀\r\n","version":before,"encoding":"UTF-16 BE"})).unwrap();
+        assert_ne!(converted["version"], before);
+        assert_eq!(
+            &fs::read(root.join("source.txt")).unwrap()[..2],
+            &[0xfe, 0xff]
+        );
+        assert_eq!(workspace.read("source.txt").unwrap().0, "🚀\r\n");
+        for (name, version) in [
+            ("existing.txt", converted["version"].as_str().unwrap()),
+            ("moved.txt", before.as_str()),
+        ] {
+            assert!(
+                workspace
+                    .rename_file(&json!({"from":"source.txt","name":name,"version":version}))
+                    .is_err()
+            );
+        }
+        workspace
+            .rename_file(
+                &json!({"from":"source.txt","name":"moved.txt","version":converted["version"]}),
+            )
+            .unwrap();
+        assert!(!root.join("source.txt").exists());
+        assert_eq!(workspace.read("existing.txt").unwrap().0, "keep");
+        let file = workspace
+            .request("file", &json!({"name":"moved.txt"}), &Value::Null)
+            .unwrap();
+        assert_eq!(file["encoding"], "UTF-16 BE");
+        assert_eq!(file["text"], "🚀\r\n");
+    }
 
     #[test]
     fn keeps_the_selected_directory_inside_a_parent_repository() {

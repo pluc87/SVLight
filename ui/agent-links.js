@@ -1,23 +1,22 @@
-const references = /\[([^\]\n]+)\]\((<[^>\n]+>|[^)\n]+)\)|`([^`\n]+)`|(?<![\w:/\\.-])((?:[a-zA-Z]:[/\\]|\.\.?[/\\]|\/)?(?:[\w.-]+[/\\])*[\w.-]+\.[\w-]+:\d+(?::\d+)?)/g;
+const references = /\[([^\]\n]+)\]\((<[^>\n]+>|[^)\n]+)\)|`([^`\n]+)`|(?<![\w:/\\.-])((?:\/?[a-zA-Z]:[/\\]|\.\.?[/\\]|\/)?(?:[\w.-]+[/\\])*[\w.-]+\.[\w-]+:\d+(?::\d+|-\d+)?)/g;
 
 export function fileReference(value) {
   let source = value.trim().replace(/^<(.+)>$/, "$1");
   if (/^(?:file:\/\/|vscode:\/\/file\/)/i.test(source)) {
     try {
       source = decodeURIComponent(source.replace(/^vscode:\/\/file\/|^file:\/\/(?=\/)/i, ""));
-      if (/^\/[a-z]:/i.test(source)) source = source.slice(1);
     } catch {
       return null;
     }
   }
   if (source.includes("://")) return null;
-  const [, path, line, column] = /^(.*?)(?::(\d+)(?::(\d+))?|#L(\d+)(?:-L\d+)?)?$/i.exec(source) || [];
+  const [, path, line, column, fragmentLine] = /^(.*?)(?::(\d+)(?::(\d+)|-\d+)?|#L(\d+)(?:-L\d+)?)?$/i.exec(source) || [];
   if (!path) return null;
-  const name = path.replaceAll("\\", "/").replace(/^\.\//, "");
+  const name = path.replaceAll("\\", "/").replace(/^\.\/|^\/(?=[a-z]:\/)/i, "");
   const parts = name.replace(/^[a-z]:\/|^\/{1,2}/i, "").split("/");
   if (!parts.every((part) => part && !part.includes(":") && !/[\x00-\x1f]/.test(part))) return null;
   if (!/\.[\w-]+$|^(?:readme|makefile|dockerfile|license|gemfile)$/i.test(parts.at(-1))) return null;
-  const sourceLine = line || source.match(/#L(\d+)(?:-L\d+)?$/i)?.[1];
+  const sourceLine = line || fragmentLine;
   return { name, line: Number(sourceLine) || 0, column: Number(column) || 1 };
 }
 

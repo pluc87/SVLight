@@ -1,6 +1,6 @@
 import { t } from "./i18n.js";
 
-export function agentConnection({ start, toggle, disconnected }) {
+export function agentConnection({ start, toggle, disconnected, recover, signal }) {
   let id;
   const notice = document.createElement("div");
   notice.className = "agent-recovery";
@@ -10,20 +10,21 @@ export function agentConnection({ start, toggle, disconnected }) {
   const resume = document.createElement("button");
   resume.type = "button";
   resume.className = "outline";
-  resume.onclick = () => retry ? retry() : toggle.click();
+  resume.onclick = () => retry ? retry() : recover ? recover() : toggle.click();
   notice.append(text, resume);
   toggle.parentElement.after(notice);
 
   let interrupted = false;
+  let disconnectReason;
   let retry;
   const label = () => {
     text.textContent = retry ? t("Impossible de rouvrir le fil. Tu peux réessayer ou choisir un autre fil.")
-      : t("Le processus de l’agent s’est arrêté.") + (interrupted
+      : (disconnectReason || t("Le processus de l’agent s’est arrêté.")) + (interrupted
         ? " " + t("Le tour en cours a été interrompu. Le dernier message peut déjà figurer dans le fil.")
         : "");
     resume.textContent = t("Reprendre la conversation");
   };
-  document.addEventListener("vslight:languagechange", label);
+  document.addEventListener("vslight:languagechange", label, { signal });
 
   return {
     async start() {
@@ -57,8 +58,9 @@ export function agentConnection({ start, toggle, disconnected }) {
       label();
       notice.hidden = false;
     },
-    lost() {
+    lost(reason) {
       interrupted = disconnected();
+      disconnectReason = reason;
       label();
       notice.hidden = false;
     },

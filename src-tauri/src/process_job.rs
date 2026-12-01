@@ -333,7 +333,8 @@ impl CommandJobs {
             Ok(bytes)
         }
 
-        let (mut process, job) = self.spawn(command)?;
+        let (mut process, job) =
+            self.spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
         drop(process.stdin.take());
         let stdout = process
             .stdout
@@ -358,11 +359,8 @@ impl CommandJobs {
         })
     }
 
-    fn spawn(&self, command: &mut Command) -> io::Result<(std::process::Child, Arc<ProcessJob>)> {
-        let mut process = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+    pub(crate) fn spawn(&self, command: &mut Command) -> io::Result<(Child, Arc<ProcessJob>)> {
+        let mut process = command.spawn()?;
         let job = Arc::new(ProcessJob::for_child(&mut process)?);
         {
             let mut slots = self.0.lock().unwrap();

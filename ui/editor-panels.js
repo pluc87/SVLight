@@ -1,6 +1,7 @@
 import { $, button, confirmAction, element, query, report, status } from "./dom.js";
 import { t } from "./i18n.js";
 import { projectTasks } from "./project-tasks.js";
+import { validProjectPattern } from "./project-navigation.js";
 
 function versionDiff(name, previous, current) {
   const before = current.split(/\r?\n/);
@@ -20,9 +21,9 @@ function versionDiff(name, previous, current) {
   ].join("\n");
 }
 
-export function editorPanels({ api, workspace, files, lsp, selectSidebar, refreshGit, askAgent }) {
+export function editorPanels({ api, workspace, files, lsp, selectSidebar, refreshGit, askAgent, sessionScope }) {
   const problems = $("problem-list");
-  projectTasks({ api, workspace, askAgent });
+  projectTasks({ api, workspace, askAgent, scope: sessionScope });
   const history = $("file-history");
   const replaces = $("project-replace-results");
   let historyRevision = 0;
@@ -97,13 +98,17 @@ export function editorPanels({ api, workspace, files, lsp, selectSidebar, refres
   function invalidate() {
     if (!applying) { replaceRevision++; replaces.replaceChildren(); }
   }
-  for (const id of ["project-search-input", "project-search-case", "project-replace-input"]) $(id).addEventListener("input", invalidate);
+  for (const id of ["project-search-input", "project-search-case", "project-search-regex", "project-replace-input"]) $(id).addEventListener("input", invalidate);
   $("project-replace-form").onsubmit = async (event) => {
     event.preventDefault();
     const text = $("project-search-input").value;
     if (!text || applying || !workspace()) return;
-    const payload = { text, replace: $("project-replace-input").value, caseSensitive: $("project-search-case").checked };
+    const payload = { text, replace: $("project-replace-input").value, caseSensitive: $("project-search-case").checked, regex: $("project-search-regex").checked };
     const revision = ++replaceRevision;
+    if (payload.regex && !validProjectPattern(text)) {
+      replaces.textContent = t("Expression régulière invalide.");
+      return;
+    }
     replaces.textContent = t("Chargement…");
     try {
       const preview = await api("replace/preview", payload);

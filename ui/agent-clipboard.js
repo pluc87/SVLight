@@ -1,13 +1,78 @@
-import { button, status } from "./dom.js";
+import { button, report, status } from "./dom.js";
 import { t } from "./i18n.js";
 import { actionPopover } from "./action-popover.js";
 
-export function agentClipboard({ bar, log, prompt, name, scope }) {
+const shellCode = "pre > code:is(.language-powershell, .language-ps1, .language-pwsh, .language-bash, .language-sh, .language-shell, .language-zsh, .language-fish, .language-cmd, .language-bat, .language-batch)";
+const pasteShape = "M9 4H5v16h14V4h-4M9 3h6v4H9z";
+
+export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, signal, pasteCommand }) {
   const menu = actionPopover();
   const title = () => t("Actions de la conversation");
-  const toolbar = button("⋯", () => show(toolbar), "session-icon", title());
+  const toolbar = button("⋯", () => show(toolbar), "icon composer-tool", title());
   toolbar.setAttribute("aria-expanded", "false");
-  bar.append(toolbar);
+  const copyShape = "M10 8h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM16 5V4H6a2 2 0 0 0-2 2v10h1";
+  const all = icon("Copier la conversation", copyShape, async () => copy(fullTranscript && scope() ? await fullTranscript() : transcript()));
+  all.disabled = !navigator.clipboard?.writeText;
+  const composer = prompt.closest("form")?.querySelector(".composer-actions");
+  if (composer) {
+    const copyPrompt = icon("Copier le prompt", copyShape,
+      () => copy(prompt.value.slice(prompt.selectionStart, prompt.selectionEnd) || prompt.value));
+    const pastePrompt = icon("Coller dans le prompt", pasteShape,
+      () => insert(() => navigator.clipboard.readText()));
+    const tools = document.createElement("div");
+    tools.className = "composer-clipboard";
+    tools.append(copyPrompt, pastePrompt, all, toolbar);
+    composer.querySelector('[type="submit"]').before(tools);
+    pastePrompt.disabled = !navigator.clipboard?.readText;
+    copyPrompt.disabled = !navigator.clipboard?.writeText;
+  }
+
+  function icon(label, path, action) {
+    const control = button("", () => Promise.resolve().then(action).catch(report), "icon composer-tool", t(label));
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    const shape = document.createElementNS(ns, "path");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    shape.setAttribute("d", path);
+    svg.append(shape);
+    control.append(svg);
+    return control;
+  }
+
+  function addMessageCopy(message) {
+    if (!message.matches(".message:not(.tool, .activity, .error)") ||
+        message.querySelector(":scope > .message-copy") || !navigator.clipboard?.writeText || !message.textContent.trim()) return;
+    const actions = document.createElement("div");
+    actions.className = "message-copy";
+    actions.append(icon("Copier le message", copyShape, () => copy(textOf(message))));
+    message.append(actions);
+  }
+
+  function addCommandActions(message) {
+    if (!pasteCommand || message.matches(".user, .tool, .activity, .error")) return;
+    for (const code of message.querySelectorAll(shellCode)) {
+      const block = code.parentElement;
+      if (block.nextElementSibling?.classList.contains("shell-command-action")) continue;
+      const paste = icon("Coller dans le terminal", pasteShape, () => pasteCommand(code.textContent));
+      paste.classList.add("shell-command-action");
+      block.after(paste);
+    }
+  }
+
+  const observer = new MutationObserver((records) => {
+    const pending = new Set();
+    for (const { target, addedNodes } of records) {
+      const owner = target.closest?.(".message");
+      if (owner) pending.add(owner);
+      for (const node of addedNodes) if (node.matches?.(".message")) pending.add(node);
+    }
+    for (const message of pending) if (log.contains(message)) {
+      addMessageCopy(message);
+      addCommandActions(message);
+    }
+  });
+  observer.observe(log, { childList: true, subtree: true });
 
   const visible = (node) => node.isConnected && node.getClientRects().length > 0;
   const textOf = (node) => node.innerText.trim();
@@ -33,14 +98,21 @@ export function agentClipboard({ bar, log, prompt, name, scope }) {
     prompt.focus();
   }
 
-  function transcript() {
+  function transcript(markdown = false) {
     return messages().map((message) => {
       const text = textOf(message);
       if (!text) return "";
       const author = message.classList.contains("user") ? t("Toi")
         : message.matches(".tool, .activity, .error") ? t("Activité") : name;
-      return author + "\n" + text;
+      return markdown ? "## " + author + "\n\n" + text : author + "\n" + text;
     }).filter(Boolean).join("\n\n");
+  }
+
+  async function exportMarkdown(content) {
+    const text = "# " + name + "\n\n" + content + "\n";
+    const date = new Date().toISOString().slice(0, 10);
+    const result = await api("session/export", { date, text });
+    status(result.name);
   }
 
   function show(control, message, pointer) {
@@ -51,6 +123,9 @@ export function agentClipboard({ bar, log, prompt, name, scope }) {
       if (selection && message.contains(selection.anchorNode) && message.contains(selection.focusNode) && selection.toString()) {
         const text = selection.toString();
         actions.push([t("Copier la sélection"), () => copy(text), Boolean(clipboard?.writeText)]);
+        if (pasteCommand && !message.matches(".user, .tool, .activity, .error")) {
+          actions.push([t("Coller dans le terminal"), () => pasteCommand(text), true]);
+        }
       }
       actions.push([t("Copier le message"), () => copy(textOf(message)), Boolean(clipboard?.writeText && textOf(message))]);
       actions.push([t("Insérer ce message dans le prompt"), () => insert(() => textOf(message)), visible(prompt)]);
@@ -59,11 +134,17 @@ export function agentClipboard({ bar, log, prompt, name, scope }) {
       [t("Copier le prompt"), () => copy(prompt.value), Boolean(clipboard?.writeText && visible(prompt) && prompt.value.trim())],
       [t("Coller dans le prompt"), () => insert(() => clipboard.readText()), Boolean(clipboard?.readText && visible(prompt))],
       [t("Copier la discussion affichée"), () => copy(transcript()), Boolean(clipboard?.writeText && messages().length)],
+      [t("Exporter la discussion affichée en Markdown"), () => exportMarkdown(transcript(true)), Boolean(messages().length)],
+    );
+    if (fullTranscript && scope()) actions.push(
+      [t("Copier la conversation"), async () => copy(await fullTranscript()), Boolean(clipboard?.writeText)],
+      [t("Exporter l’historique du fil en Markdown"), async () => exportMarkdown(await fullTranscript()), true],
     );
     menu.open(control, title(), actions, pointer);
   }
 
   function messageMenu(event) {
+    if (event.target.closest("a.web-link")) return;
     const message = event.target.closest(".message");
     if (!message) return;
     event.preventDefault();
@@ -73,5 +154,11 @@ export function agentClipboard({ bar, log, prompt, name, scope }) {
   log.addEventListener("keydown", (event) => {
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) messageMenu(event);
   });
-  document.addEventListener("vslight:languagechange", () => { toolbar.title = toolbar.ariaLabel = title(); });
+  document.addEventListener("vslight:languagechange", () => {
+    toolbar.title = toolbar.ariaLabel = title();
+    for (const paste of log.querySelectorAll(".shell-command-action")) {
+      paste.title = paste.ariaLabel = t("Coller dans le terminal");
+    }
+  }, { signal });
+  signal?.addEventListener("abort", () => { observer.disconnect(); menu.dispose(); }, { once: true });
 }

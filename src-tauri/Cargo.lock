@@ -3372,6 +3372,7 @@ dependencies = [
  "libc",
  "notify",
  "portable-pty",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3379,6 +3380,8 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tempfile",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

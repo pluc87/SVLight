@@ -38,7 +38,14 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
     review.showModal();
     try {
       const recent = await api("git/commits", {});
-      if (review.open) commits.append(...recent.map(({ id, title }) => new Option(id.slice(0, 9) + " · " + title, id)));
+      if (review.open) {
+        const format = new Intl.DateTimeFormat(document.documentElement.lang || "fr", { dateStyle: "short", timeStyle: "short" });
+        commits.append(...recent.map(({ id, title, date }) => {
+          const timestamp = Date.parse(date);
+          const time = Number.isFinite(timestamp) ? format.format(timestamp) : "";
+          return new Option([time, title, id.slice(0, 9)].filter(Boolean).join(" · "), id);
+        }));
+      }
     } catch (error) {
       if (review.open) reviewError.textContent = error.message;
     }
@@ -75,6 +82,8 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
       $("commit-form").hidden = true;
       $("git-toolbar").hidden = true;
       integration.refresh(null);
+      $("git-extras").hidden = true;
+      $("git-extras-toggle").setAttribute("aria-expanded", "false");
       $("changes").replaceChildren(element("p", "Git est désactivé en mode restreint.", "group-label"));
       return;
     }
@@ -137,7 +146,7 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
   async function perform(route, data) {
     if (changing) return;
     changing = true;
-    const changesFiles = !["git/push", "git/worktree/remove"].includes(route);
+    const changesFiles = !["git/push", "git/worktree/remove", "git/fetch", "git/tag/create"].includes(route);
     for (const id of ["git-branch", "git-pull", "git-push"]) $(id).disabled = true;
     try {
       if (changesFiles && dirty()) throw Error(t("Enregistre d’abord tes fichiers ouverts.", "Save your open files first."));
@@ -162,6 +171,34 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
 
   $("git-branch").onchange = () => perform("git/switch", { branch: $("git-branch").value });
   $("git-pull").onclick = () => perform("git/pull");
+  $("git-fetch").onclick = () => perform("git/fetch");
+
+  async function refreshTags() {
+    const tags = await api("git/tags", {});
+    $("git-tags").replaceChildren(...tags.map((name) => element("div", name, "history-row")));
+    if (!tags.length) $("git-tags").textContent = t("Aucun tag.");
+  }
+  $("git-extras-toggle").onclick = () => {
+    const panel = $("git-extras");
+    panel.hidden = !panel.hidden;
+    $("git-extras-toggle").setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden) refreshTags().catch(report);
+  };
+  $("git-tag-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const input = $("git-tag-name");
+    if (await perform("git/tag/create", { name: input.value.trim() })) {
+      input.value = "";
+      await refreshTags().catch(report);
+    }
+  };
+  $("git-clean-preview").onclick = async () => {
+    try {
+      const result = await api("git/clean/preview", {});
+      $("git-clean-output").hidden = false;
+      $("git-clean-output").textContent = result.trim() || t("Aucun fichier à nettoyer.");
+    } catch (error) { report(error); }
+  };
   $("git-push").onclick = async () => {
     try {
       const target = await api("git/push/info", {});

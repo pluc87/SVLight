@@ -25,16 +25,16 @@ export function fileCreation(api) {
   cancel.onclick = () => dialog.close();
   dialog.oncancel = (event) => { if (submit.disabled) event.preventDefault(); };
 
-  return function create(kind, directory, draft) {
+  return function create(kind, directory, draft, operation) {
     if (document.querySelector("dialog[open]")) return Promise.resolve(null);
     const title = kind === "directory" ? t("Nouveau dossier", "New folder") :
       kind === "notebook" ? t("Nouveau notebook", "New notebook") :
         draft ? t("Enregistrer sous", "Save as") : t("Nouveau fichier", "New file");
-    $("entry-title").textContent = title;
+    $("entry-title").textContent = operation?.title || title;
     submit.textContent = draft ? t("Enregistrer", "Save") : t("Créer", "Create");
     $("entry-error").textContent = "";
     const prefix = directory ? directory + "/" : "";
-    field.value = prefix + (kind === "notebook" ? "Untitled.ipynb" : "");
+    field.value = operation?.name ?? (prefix + (kind === "notebook" ? "Untitled.ipynb" : ""));
     let result = null;
     form.onsubmit = async (event) => {
       event.preventDefault();
@@ -49,7 +49,7 @@ export function fileCreation(api) {
       try {
         let text = draft?.state.sliceDoc() ?? "";
         if (!text && kind !== "directory" && /\.ipynb$/i.test(name)) text = notebookTemplate();
-        result = await api("files/create", { name, kind: kind === "directory" ? kind : "file", text });
+        result = operation ? await operation.run(name) : await api("files/create", { name, kind: kind === "directory" ? kind : "file", text });
         dialog.close();
       } catch (error) {
         $("entry-error").textContent = error.message;

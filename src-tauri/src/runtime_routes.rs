@@ -24,6 +24,13 @@ pub(super) struct RuntimeRequest<'a> {
 }
 
 impl Desktop {
+    fn agent_slot(&self, state: &mut WindowState) -> Result<crate::agent_slots::AgentSlot> {
+        state
+            .agent_reservation
+            .take()
+            .map_or_else(|| self.agent_slots.reserve(), Ok)
+    }
+
     fn same_runtime(
         &self,
         state: &WindowState,
@@ -51,11 +58,15 @@ impl Desktop {
                 "vibe" => Some(Agent::Vibe),
                 "opencode" => Some(Agent::OpenCode),
                 "claude" => Some(Agent::Claude),
+                "zcode" => Some(Agent::ZCode),
                 _ => None,
             }
         {
             return match action {
                 "start" => {
+                    let _guard = crate::cli_upgrade::gate(name)?
+                        .try_read()
+                        .map_err(|_| "Attends la fin de la mise à jour de cette CLI.")?;
                     if state.terminals.values().any(|(kind, terminal)| {
                         kind == name && terminal.alive.load(Ordering::Acquire)
                     }) {
@@ -73,6 +84,7 @@ impl Desktop {
                         return Ok(serde_json::json!({ "connection": client.connection,
                             "images":client.prompt_images.load(Ordering::Acquire) }));
                     }
+                    let slot = self.agent_slot(&mut state)?;
                     let jobs = state.git_jobs.clone();
                     drop(state);
                     let client = Acp::start(
@@ -82,6 +94,7 @@ impl Desktop {
                         &profile,
                         self.active_acp_sessions.clone(),
                         Some(required(body, "connection")?.to_owned()),
+                        slot,
                     )?;
                     let mut state = window_state.lock().unwrap();
                     if !self.same_runtime(&state, &jobs, &workspace)
@@ -144,6 +157,28 @@ impl Desktop {
             }
             "profile/login" => {
                 let agent = required(body, "agent")?;
+                if agent == "zcode" {
+                    if state.zcode_login {
+                        return Err("Une connexion Z.ai est déjà en cours.".into());
+                    }
+                    if state.cli_running(agent) {
+                        return Err(
+                            "Arrête ZCode dans cette fenêtre avant de reconnecter le compte."
+                                .into(),
+                        );
+                    }
+                    state.zcode_login = true;
+                    let jobs = state.git_jobs.clone();
+                    drop(state);
+                    let result = profile.zcode_login(&workspace.root, &self.data, &jobs, || {
+                        crate::emit(&window, serde_json::json!({"type":"zcode-login-browser"}));
+                    });
+                    let mut state = window_state.lock().unwrap();
+                    if Arc::ptr_eq(&jobs, &state.git_jobs) {
+                        state.zcode_login = false;
+                    }
+                    return result.map(|()| Value::Null);
+                }
                 if (agent == "codex"
                     && state
                         .codex
@@ -181,13 +216,40 @@ impl Desktop {
                     profile.opencode_account(&self.data)
                 }
                 "vibe" => Ok(serde_json::json!({ "method": "Connexion gérée par Vibe" })),
-                "zcode" => Ok(serde_json::json!({ "method": "Connexion dans le terminal ZCode" })),
+                "zcode" => Ok(Value::Null),
                 _ => Err("Agent inconnu.".into()),
             },
             "profile/version" => {
                 let agent = required(body, "agent")?;
+                let jobs = state.git_jobs.clone();
                 drop(state);
-                profile.version(&workspace.root, &self.data, agent)
+                profile.version(&workspace.root, &self.data, &jobs, agent)
+            }
+            "profile/latest-version" => {
+                let agent = required(body, "agent")?;
+                let jobs = state.git_jobs.clone();
+                drop(state);
+                crate::cli_releases::latest(&workspace.root, &self.data, &jobs, agent)
+                    .map(|release| serde_json::json!({ "version": release.version }))
+            }
+            "profile/upgrade" => {
+                let agent = required(body, "agent")?;
+                let jobs = state.git_jobs.clone();
+                drop(state);
+                let _guard = crate::cli_upgrade::gate(agent)?
+                    .try_write()
+                    .map_err(|_| "Cette CLI démarre ou se met déjà à jour.")?;
+                let windows: Vec<_> = self.windows.lock().unwrap().values().cloned().collect();
+                if windows
+                    .iter()
+                    .any(|window| window.lock().unwrap().cli_running(agent))
+                {
+                    return Err(
+                        "Arrête cet agent et ses terminaux dans SVLight avant la mise à jour."
+                            .into(),
+                    );
+                }
+                crate::cli_upgrade::install(&profile, &workspace.root, &self.data, &jobs, agent)
             }
             "terminal/elevated" => {
                 drop(state);
@@ -252,6 +314,9 @@ impl Desktop {
                 Ok(Value::Null)
             }
             "codex/start" => {
+                let _guard = crate::cli_upgrade::gate("codex")?
+                    .try_read()
+                    .map_err(|_| "Attends la fin de la mise à jour de cette CLI.")?;
                 let client = if let Some(client) = state
                     .codex
                     .as_ref()
@@ -262,6 +327,7 @@ impl Desktop {
                     drop(state);
                     client
                 } else {
+                    let slot = self.agent_slot(&mut state)?;
                     let jobs = state.git_jobs.clone();
                     drop(state);
                     let client = Codex::start(
@@ -270,6 +336,7 @@ impl Desktop {
                         &profile,
                         self.active_threads.clone(),
                         Some(required(body, "connection")?.to_owned()),
+                        slot,
                     )?;
                     let mut state = window_state.lock().unwrap();
                     if !self.same_runtime(&state, &jobs, &workspace)
@@ -298,13 +365,32 @@ impl Desktop {
                 }
                 Ok(Value::Null)
             }
-            "codex/prompt" | "codex/steer" | "codex/interrupt" | "codex/approve"
-            | "codex/models" | "codex/sessions" | "codex/open" | "codex/history"
-            | "codex/compact" | "codex/new" | "codex/usage" => {
+            "codex/worktrees" => {
+                let jobs = state.git_jobs.clone();
+                drop(state);
+                if !workspace.git_enabled {
+                    return Ok(serde_json::json!([]));
+                }
+                crate::agent_worktree::project_worktrees(&workspace.root, &jobs)
+                    .map(|paths| serde_json::json!(paths))
+            }
+            "codex/prompt"
+            | "codex/steer"
+            | "codex/interrupt"
+            | "codex/approve"
+            | "codex/models"
+            | "codex/sessions"
+            | "codex/open"
+            | "codex/history"
+            | "codex/compact"
+            | "codex/new"
+            | "codex/prepare-thread"
+            | "codex/usage" => {
                 let codex = state
                     .codex
                     .clone()
                     .ok_or("Démarre Codex dans cette fenêtre.")?;
+                let jobs = state.git_jobs.clone();
                 drop(state);
                 codex.require_ready()?;
                 match route {
@@ -312,18 +398,38 @@ impl Desktop {
                     "codex/steer" => codex.steer(body),
                     "codex/interrupt" => codex.interrupt(),
                     "codex/models" => codex.models(),
-                    "codex/sessions" => codex.sessions(&workspace, body),
+                    "codex/sessions" => {
+                        let mut workspace = workspace;
+                        if let Some(path) = body["worktree"].as_str() {
+                            workspace.root = crate::agent_worktree::project_worktree(
+                                &workspace.root,
+                                &jobs,
+                                path,
+                            )?;
+                        }
+                        codex.sessions(&workspace, body)
+                    }
                     "codex/open" => codex.open_session(&workspace, body),
                     "codex/history" => codex.history(body),
                     "codex/compact" => codex.compact(),
                     "codex/usage" => codex.usage(),
                     "codex/new" => codex.new_thread(&workspace),
+                    "codex/prepare-thread" => codex.prepare_thread(&workspace),
                     _ => codex.approve(body),
                 }
             }
             "terminal/start" => {
                 let id = required(body, "id")?.to_owned();
                 let kind = required(body, "kind")?;
+                let _guard = if kind == "shell" {
+                    None
+                } else {
+                    Some(
+                        crate::cli_upgrade::gate(kind)?
+                            .try_read()
+                            .map_err(|_| "Attends la fin de la mise à jour de cette CLI.")?,
+                    )
+                };
                 if !matches!(kind, "shell" | "zcode") && !profile.id.is_empty() {
                     return Err("Utilise le panneau de conversation avec un profil isolé.".into());
                 }
@@ -332,7 +438,18 @@ impl Desktop {
                 }
                 let jobs = state.git_jobs.clone();
                 drop(state);
-                let program = Terminal::prepare(&workspace.root, &profile, body, &jobs)?;
+                let cwd = match body["cwd"].as_str() {
+                    Some(name) if kind == "shell" => workspace.local_path(name)?,
+                    Some(_) => {
+                        return Err("Le dossier du terminal d’agent est fixé à la racine.".into());
+                    }
+                    None => workspace.root.clone(),
+                };
+                if !cwd.is_dir() {
+                    return Err("Le chemin du terminal doit être un dossier.".into());
+                }
+                let mut program = Terminal::prepare(&workspace.root, &profile, body, &jobs)?;
+                program.cwd(cwd);
                 let mut state = window_state.lock().unwrap();
                 if !self.same_runtime(&state, &jobs, &workspace) {
                     return Err(

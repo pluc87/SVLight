@@ -6,6 +6,10 @@ use std::process::Command;
 use crate::{Result, detail};
 use portable_pty::CommandBuilder;
 
+pub fn zcode_source_install(_launcher: &Path) -> Option<(PathBuf, PathBuf)> {
+    None
+}
+
 pub fn private_directory(path: &Path, create: bool) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if create {
@@ -49,6 +53,10 @@ pub fn cli_names(name: &str) -> Vec<OsString> {
 }
 pub fn npm_launcher(name: &str) -> OsString {
     name.into()
+}
+
+pub fn npm_global_bin(prefix: &Path) -> PathBuf {
+    prefix.join("bin")
 }
 
 pub fn venv_python(venv: &Path) -> PathBuf {
@@ -114,6 +122,31 @@ pub fn pty_program(path: PathBuf) -> Result<CommandBuilder> {
 
 pub fn elevated_shell(_root: &Path) -> Result<()> {
     Err("L’ouverture d’un terminal administrateur n’est disponible que sous Windows.".into())
+}
+
+pub fn rename_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(source, target)?;
+    if let Err(error) = std::fs::remove_file(source) {
+        let _ = std::fs::remove_file(target);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn private_bytes() -> Option<usize> {
+    None
+}
+
+pub fn reveal(_path: &Path, _root: &Path) -> Result<()> {
+    Err("Cette action nécessite l’Explorateur Windows.".into())
+}
+
+pub fn is_executable_link(_: &Path) -> bool {
+    false
+}
+
+pub fn launch_executable(_: &Path) -> Result<()> {
+    Err("L’ouverture de ce programme est indisponible sur cette plateforme.".into())
 }
 
 pub fn open_url(url: &str) -> Result<()> {

@@ -5,10 +5,15 @@ export function subagents({ current }) {
   const threads = new Map();
   const views = new Map();
   let frame;
-  const statusLabels = {
-    pending: "En attente", in_progress: "En cours", running: "En cours",
-    completed: "Terminé", failed: "Échec", unknown: "État inconnu",
+  const statuses = {
+    pending: ["waiting", "En attente"], initializing: ["waiting", "En attente"],
+    in_progress: ["active", "En cours"], inProgress: ["active", "En cours"], running: ["active", "En cours"],
+    requires_action: ["waiting", "Action requise"], interrupted: ["stopped", "Interrompu"],
+    shutdown: ["stopped", "Arrêté"], cancelled: ["stopped", "Annulé"], closed: ["stopped", "Arrêté"],
+    completed: ["done", "Terminé"], failed: ["error", "Échec"], errored: ["error", "Échec"],
   };
+  const order = ["waiting", "active", "error", "done", "stopped", "unknown"];
+  const stateOf = (record) => Object.hasOwn(statuses, record.status) ? statuses[record.status] : ["unknown", "État inconnu"];
   const key = (agent, id) => JSON.stringify([agent, id]);
 
   function render() {
@@ -19,33 +24,76 @@ export function subagents({ current }) {
     });
   }
 
-  function renderView(agent, { panel, list, toggle }) {
+  function renderView(agent, view) {
+    const { panel, list, toggle, cards, empty, heading } = view;
     const id = current(agent);
     const records = id && threads.get(key(agent, id));
     toggle.hidden = !id;
-    toggle.textContent = records?.size ? "♧ " + records.size : "♧";
-    toggle.title = toggle.ariaLabel = t("Sous-agents du fil", "Conversation subagents");
+    const entries = [...(records?.values() || [])];
+    const pending = entries.filter((record) => ["waiting", "active"].includes(stateOf(record)[0])).length;
+    toggle.textContent = records?.size ? "♧ " + (pending ? pending + "/" : "") + records.size : "♧";
+    toggle.title = toggle.ariaLabel = t("Sous-agents du fil") + (records?.size ? " (" + records.size + ")" : "");
+    toggle.classList.toggle("subagents-active", pending > 0);
+    heading.textContent = toggle.title;
     if (!id) panel.hidden = true;
     toggle.setAttribute("aria-expanded", String(!panel.hidden));
     if (panel.hidden) return;
-    const expanded = new Set([...list.querySelectorAll("details[open]")].map((node) => node.dataset.child));
-    if (!records?.size) {
-      list.textContent = t("Aucun sous-agent signalé dans ce fil.", "No subagents reported for this conversation.");
-      return;
+    if (view.rendered !== id) {
+      list.replaceChildren();
+      cards.clear();
+      view.rendered = id;
     }
-    list.replaceChildren(...[...records.values()].map((record) => {
-      const details = document.createElement("details");
-      details.dataset.child = record.id;
-      details.open = expanded.has(record.id);
-      const summary = document.createElement("summary");
-      const status = statusLabels[record.status];
-      summary.textContent = [record.title || record.id, record.model, status ? t(status) : record.status].filter(Boolean).join(" · ");
-      const context = document.createElement("pre");
-      context.textContent = [record.description, record.text, record.result].filter(Boolean).join("\n\n")
-        || t("Cet agent n’a transmis aucun extrait pour le moment.", "No excerpt reported by this agent yet.");
-      details.append(summary, context);
-      return details;
-    }));
+    empty.hidden = entries.length > 0;
+    empty.textContent = t("Aucun sous-agent signalé dans ce fil.", "No subagents reported for this conversation.");
+    for (const [child, card] of cards) if (!records?.has(child)) {
+      card.details.remove();
+      cards.delete(child);
+    }
+    entries.sort((a, b) => order.indexOf(stateOf(a)[0]) - order.indexOf(stateOf(b)[0]));
+    for (const [index, record] of entries.entries()) {
+      if (!cards.has(record.id)) cards.set(record.id, createCard());
+      const { details, title, badge, model, task, output, result, none } = cards.get(record.id);
+      if (list.children[index] !== details) list.insertBefore(details, list.children[index] || null);
+      const [state, label] = stateOf(record);
+      badge.dataset.state = state;
+      write(badge, t(label));
+      write(title, record.title || t("Sous-agent") + " " + record.id.slice(0, 8));
+      title.title = record.title ? record.title + " · " + record.id : record.id;
+      model.hidden = !record.model;
+      write(model, record.model || "");
+      none.hidden = Boolean(record.description || record.text || record.result);
+      write(none, t("Cet agent n’a transmis aucun extrait pour le moment.", "No excerpt reported by this agent yet."));
+      task.set("Tâche", record.description);
+      output.set("Activité", record.result === record.text ? "" : record.text);
+      result.set("Résultat", record.result);
+    }
+  }
+
+  function write(node, value) {
+    if (node.textContent !== value) node.textContent = value;
+  }
+
+  function createCard() {
+    const details = element("details", "", "subagent-card");
+    const summary = element("summary");
+    const title = element("strong", "", "subagent-card-title");
+    const badge = element("span", "", "subagent-status");
+    const model = element("small", "", "subagent-model");
+    const none = element("p", "", "linked-meta");
+    summary.append(title, badge);
+    details.append(summary, model, none);
+    function section() {
+      const block = element("div", "", "subagent-output");
+      const heading = element("strong");
+      const text = element("pre");
+      block.append(heading, text);
+      details.append(block);
+      return { set(label, value) {
+        block.hidden = !value;
+        if (value) { write(heading, t(label)); write(text, value); }
+      } };
+    }
+    return { details, title, badge, model, none, task: section(), output: section(), result: section() };
   }
 
   function connect(agent, host) {
@@ -54,6 +102,7 @@ export function subagents({ current }) {
     panel.ariaLabel = title;
     panel.hidden = true;
     const list = element("div");
+    const empty = element("p", "", "linked-meta");
     const heading = element("div", "", "overlay-heading");
     const toggle = button("♧", () => show(panel.hidden), "session-icon subagent-toggle", title);
     toggle.hidden = true;
@@ -63,16 +112,22 @@ export function subagents({ current }) {
       renderView(agent, views.get(agent));
       if (visible) close.focus();
     }
-    heading.append(element("strong", title), close);
-    panel.append(heading, list);
+    const headingLabel = element("strong", title);
+    heading.append(headingLabel, close);
+    panel.append(heading, empty, list);
     panel.onkeydown = (event) => { if (event.key === "Escape") close.click(); };
+    views.set(agent, { panel, list, toggle, empty, heading: headingLabel, cards: new Map() });
+    mount(agent, host);
+  }
+
+  function mount(agent, host) {
+    const { panel, toggle } = views.get(agent);
     host.querySelector(".session-bar").append(toggle);
     host.append(panel);
-    views.set(agent, { panel, list, toggle });
   }
 
   function update(agent, entry) {
-    if (!entry.root || !entry.id) return;
+    if (typeof entry?.root !== "string" || typeof entry.id !== "string" || !entry.root || !entry.id) return;
     const root = key(agent, entry.root);
     if (!threads.has(root) && threads.size >= 24) threads.delete(threads.keys().next().value);
     const records = threads.get(root) || new Map();
@@ -98,8 +153,8 @@ export function subagents({ current }) {
       }
     }
   }
-  function disconnect(agent) {
-    const records = threads.get(key(agent, current(agent)));
+  function disconnect(agent, id) {
+    const records = threads.get(key(agent, id));
     for (const record of records?.values() || []) {
       if (["pending", "in_progress", "running", "requires_action"].includes(record.status)) record.status = "unknown";
     }
@@ -107,5 +162,5 @@ export function subagents({ current }) {
   }
 
   document.addEventListener("vslight:languagechange", render);
-  return { render, update, codex, connect, disconnect };
+  return { render, update, codex, connect, mount, disconnect };
 }

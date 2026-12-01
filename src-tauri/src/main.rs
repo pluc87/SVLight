@@ -1,9 +1,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod acp;
+mod acp_reply;
+mod agent_slots;
 mod agent_worktree;
+mod cli_releases;
+mod cli_upgrade;
 mod codex;
 mod editor_action;
+mod file_encoding;
 mod file_watch;
 mod git_conflicts;
 mod git_review;
@@ -12,6 +17,7 @@ mod image_preview;
 mod ipc;
 mod local_history;
 mod lsp;
+mod lsp_rename;
 mod notebook;
 mod platform;
 mod process_job;
@@ -19,6 +25,7 @@ mod profile;
 mod project_replace;
 mod project_tasks;
 mod runtime_routes;
+mod skill_library;
 mod terminal;
 mod turn_review;
 mod workspace;
@@ -51,6 +58,8 @@ struct WindowState {
     workspace: Option<Workspace>,
     initial_reference: Option<Value>,
     initial_agent: Option<String>,
+    agent_reservation: Option<agent_slots::AgentSlot>,
+    agent_tabs: HashMap<u64, AgentTab>,
     task_running: Option<(String, Arc<process_job::CommandJobs>)>,
     file_watch: Option<file_watch::FileWatch>,
     turn_reviews: Arc<Mutex<turn_review::TurnReviews>>,
@@ -61,12 +70,46 @@ struct WindowState {
     codex: Option<Arc<Codex>>,
     editor_actions: HashMap<String, Arc<EditorAction>>,
     profile: Profile,
+    zcode_login: bool,
     acp: HashMap<&'static str, Arc<Acp>>,
     closed: bool,
 }
 
+struct AgentTab {
+    agent: String,
+    state: Arc<Mutex<WindowState>>,
+}
+
 impl WindowState {
+    fn cli_running(&self, agent: &str) -> bool {
+        (agent == "zcode" && self.zcode_login)
+            || (agent == "codex"
+                && self
+                    .codex
+                    .as_ref()
+                    .is_some_and(|client| client.alive.load(Ordering::Acquire)))
+            || self
+                .acp
+                .get(agent)
+                .is_some_and(|client| client.alive.load(Ordering::Acquire))
+            || self
+                .terminals
+                .values()
+                .any(|(kind, process)| kind == agent && process.alive.load(Ordering::Acquire))
+            || self
+                .agent_tabs
+                .values()
+                .any(|tab| tab.agent == agent && tab.state.lock().unwrap().cli_running(agent))
+    }
+
     fn stop(&mut self) {
+        self.agent_reservation = None;
+        self.zcode_login = false;
+        for (_, tab) in self.agent_tabs.drain() {
+            let mut state = tab.state.lock().unwrap();
+            state.closed = true;
+            state.stop();
+        }
         std::mem::take(&mut self.git_jobs).stop();
         if let Some((_, task)) = self.task_running.take() {
             task.stop();
@@ -96,9 +139,12 @@ impl WindowState {
 struct Desktop {
     data: PathBuf,
     next_window: AtomicU64,
+    next_agent_tab: AtomicU64,
+    agent_tab_scope: u128,
     windows: Mutex<HashMap<String, Arc<Mutex<WindowState>>>>,
     active_threads: Arc<Mutex<HashSet<String>>>,
     active_acp_sessions: Arc<Mutex<HashSet<String>>>,
+    agent_slots: agent_slots::AgentSlots,
     turn_activity: turn_review::TurnActivity,
     editor_writes: Mutex<()>,
     worktree_windows: Mutex<()>,
@@ -151,6 +197,30 @@ impl Desktop {
             .collect();
         for (label, entry) in windows {
             let mut state = entry.lock().unwrap();
+            if !trusted {
+                let removed: Vec<_> = state
+                    .agent_tabs
+                    .extract_if(|_, tab| {
+                        tab.state
+                            .lock()
+                            .unwrap()
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|current| current.root == workspace.root)
+                    })
+                    .collect();
+                for (id, tab) in removed {
+                    let mut tab = tab.state.lock().unwrap();
+                    tab.closed = true;
+                    tab.stop();
+                    if let Some(target) = window.app_handle().get_webview_window(&label) {
+                        emit(
+                            &target,
+                            serde_json::json!({"type": "agent-tab-closed", "id": id}),
+                        );
+                    }
+                }
+            }
             if state
                 .workspace
                 .as_ref()
@@ -235,6 +305,24 @@ impl Desktop {
             .cloned()
             .ok_or("Fenêtre fermée.")?;
         match route {
+            "skills/list" => return Ok(skill_library::list(&self.data.join("skills"))),
+            "skills/read" => {
+                return skill_library::open(&self.data.join("skills"), required(body, "id")?);
+            }
+            "skills/import" => {
+                let path = window
+                    .dialog()
+                    .file()
+                    .add_filter("SKILL.md", &["md"])
+                    .blocking_pick_file();
+                return match path {
+                    Some(path) => skill_library::import(
+                        &self.data.join("skills"),
+                        &path.into_path().map_err(detail)?,
+                    ),
+                    None => Ok(Value::Null),
+                };
+            }
             "agent/install" => {
                 terminal::open_install_page(required(body, "agent")?)?;
                 return Ok(Value::Null);
@@ -329,6 +417,11 @@ impl Desktop {
         if state.closed {
             return Err("Fenêtre fermée.".into());
         }
+        if route == "debug/memory" {
+            ipc::authorize(route, false)?;
+            drop(state);
+            return Ok(serde_json::json!(platform::private_bytes()));
+        }
         if route == "info" {
             let reference = state.initial_reference.take();
             let agent = state.initial_agent.take();
@@ -383,10 +476,114 @@ impl Desktop {
         }
         let trusted = workspace.trusted(&self.data);
         ipc::authorize(route, trusted)?;
-        if route == "file/open-reference" {
+        if route == "agent/tab/open" {
+            let name = required(body, "agent")?;
+            if !matches!(name, "codex" | "vibe" | "claude" | "opencode" | "zcode") {
+                return Err("Cet agent ne propose pas de conversation graphique.".into());
+            }
+            let tab_workspace = if let Some(path) = body["worktree"].as_str() {
+                if name != "codex" {
+                    return Err(
+                        "L’ouverture d’un fil dans un autre worktree est réservée à Codex.".into(),
+                    );
+                }
+                let jobs = state.git_jobs.clone();
+                drop(state);
+                let target = agent_worktree::project_worktree(&workspace.root, &jobs, path)?;
+                let target = Workspace::open(&target, &self.data)?;
+                if !target.trusted(&self.data)
+                    && self.change_trust(&window, &target, true)? != Value::Bool(true)
+                {
+                    return Err("Le worktree reste en mode restreint.".into());
+                }
+                state = window_state.lock().unwrap();
+                if state.closed
+                    || !Arc::ptr_eq(&jobs, &state.git_jobs)
+                    || !workspace.trusted(&self.data)
+                    || !target.trusted(&self.data)
+                {
+                    return Err("Le dossier a changé pendant l’ouverture de l’onglet.".into());
+                }
+                Some(target)
+            } else {
+                None
+            };
+            if state.agent_tabs.len() >= agent_slots::LIMIT {
+                return Err(
+                    "10 onglets d’agent sont déjà ouverts. Ferme un onglet pour libérer une place."
+                        .into(),
+                );
+            }
+            let slot = self.agent_slots.reserve()?;
+            let id = self.next_agent_tab.fetch_add(1, Ordering::Relaxed);
+            let tab = AgentTab {
+                agent: name.to_owned(),
+                state: Arc::new(Mutex::new(WindowState {
+                    agent_reservation: Some(slot),
+                    workspace: tab_workspace,
+                    ..Default::default()
+                })),
+            };
+            state.agent_tabs.insert(id, tab);
+            return Ok(serde_json::json!(id));
+        }
+        if matches!(route, "agent/tab/close" | "agent/tab/request") {
+            let id = body["id"].as_u64().ok_or("Onglet d’agent invalide.")?;
+            if route == "agent/tab/close" {
+                let tab = state.agent_tabs.remove(&id);
+                drop(state);
+                if let Some(tab) = tab {
+                    let mut tab_state = tab.state.lock().unwrap();
+                    tab_state.closed = true;
+                    tab_state.stop();
+                }
+                return Ok(Value::Null);
+            }
+            let tab = state.agent_tabs.get(&id).ok_or("Onglet d’agent fermé.")?;
+            let inner = required(body, "route")?;
+            if !inner
+                .split_once('/')
+                .is_some_and(|(agent, _)| agent == tab.agent)
+            {
+                return Err("Action indisponible dans cet onglet.".into());
+            }
+            ipc::authorize(inner, trusted)?;
+            let tab_state = tab.state.clone();
             drop(state);
+            let state = tab_state.lock().unwrap();
+            let runtime_workspace = state.workspace.as_ref().unwrap_or(&workspace);
+            if state.closed
+                || !workspace.trusted(&self.data)
+                || !runtime_workspace.trusted(&self.data)
+            {
+                return Err("Onglet d’agent fermé ou dossier restreint.".into());
+            }
+            // A lane has its own resumption cursor. The provider's canonical
+            // history and account remain shared with the other tabs.
+            let workspace = runtime_workspace.clone().for_window(&format!(
+                "{}.tab-{}-{id}.profile-{}",
+                window.label(),
+                self.agent_tab_scope,
+                profile.id
+            ));
+            return self.runtime_request(
+                runtime_routes::RuntimeRequest {
+                    window,
+                    route: inner,
+                    body: &body["body"],
+                    workspace,
+                    profile,
+                    window_state: &tab_state,
+                },
+                state,
+            );
+        }
+        if matches!(route, "file/open-reference" | "shell/executable-reference") {
+            drop(state);
+            let name = required(body, "name")?;
+            let from = body["from"].as_str();
             let file = workspace
-                .reference_path(required(body, "name")?, body["from"].as_str(), trusted)
+                .reference_path(name, from, trusted)
                 .map_err(|error| {
                     if trusted {
                         error
@@ -394,6 +591,64 @@ impl Desktop {
                         "Le fichier du lien est indisponible dans ce dossier.".into()
                     }
                 })?;
+            let executable = platform::is_executable_link(&file);
+            if route == "shell/executable-reference" {
+                if !executable {
+                    return Err("Le lien ne désigne plus un exécutable Windows.".into());
+                }
+                if file
+                    .to_str()
+                    .is_none_or(|path| body["expectedPath"].as_str() != Some(path))
+                {
+                    return Err("Le lien a changé depuis son ouverture.".into());
+                }
+                let action = required(body, "action")?;
+                match action {
+                    "reveal" => platform::reveal(&file, &workspace.root)?,
+                    "launch" => {
+                        let confirmed = window
+                            .dialog()
+                            .message(format!("Lancer ce programme ?\n\n{}", file.display()))
+                            .title("Confirmer le lancement")
+                            .kind(MessageDialogKind::Warning)
+                            .buttons(MessageDialogButtons::OkCancelCustom(
+                                "Lancer".into(),
+                                "Annuler".into(),
+                            ))
+                            .blocking_show();
+                        if !confirmed {
+                            return Ok(Value::Null);
+                        }
+                        let state = window_state.lock().unwrap();
+                        if state.closed
+                            || state
+                                .workspace
+                                .as_ref()
+                                .is_none_or(|current| current.root != workspace.root)
+                            || !workspace.trusted(&self.data)
+                        {
+                            return Err(
+                                "Le dossier de travail a changé ou n’est plus fiable.".into()
+                            );
+                        }
+                        drop(state);
+                        if workspace.reference_path(name, from, true)? != file {
+                            return Err("Le lien a changé depuis la confirmation.".into());
+                        }
+                        platform::launch_executable(&file)?;
+                    }
+                    _ => return Err("Action inconnue pour ce programme.".into()),
+                }
+                return Ok(Value::Null);
+            }
+            if executable {
+                return Ok(serde_json::json!({
+                    "executable": true,
+                    "fileName": file.file_name().and_then(|part| part.to_str()),
+                    "directory": file.parent().and_then(Path::to_str),
+                    "path": file.to_str(),
+                }));
+            }
             if let Ok(name) = workspace.reference_name(&file) {
                 return Ok(serde_json::json!({ "name": name }));
             }
@@ -421,6 +676,33 @@ impl Desktop {
                     None,
                 )?;
             }
+            return Ok(Value::Null);
+        }
+        if route == "shell/open-url" {
+            drop(state);
+            let address = required(body, "url")?;
+            let invalid = || "Seuls les liens Web HTTP et HTTPS peuvent être ouverts.".to_owned();
+            if address.len() > 16_384
+                || address.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(invalid());
+            }
+            let url = tauri::Url::parse(address).map_err(|_| invalid())?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.has_host()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(invalid());
+            }
+            platform::open_url(url.as_str())
+                .map_err(|_| "Impossible d’ouvrir le lien dans le navigateur.")?;
+            return Ok(Value::Null);
+        }
+        if route == "shell/reveal" {
+            drop(state);
+            let path = workspace.local_path(required(body, "name")?)?;
+            platform::reveal(&path, &workspace.root)?;
             return Ok(Value::Null);
         }
         if route == "files/quick" {
@@ -600,6 +882,17 @@ impl Desktop {
             }
             return client.run(body);
         }
+        if route == "lsp/rename-preview" {
+            let name = required(body, "from")?;
+            let server = lsp::language_for(name)
+                .and_then(|(language, _)| state.language_servers.get(language))
+                .cloned();
+            drop(state);
+            return match server {
+                Some(server) => server.rename_preview(&workspace, name, required(body, "name")?),
+                None => Ok(serde_json::json!([])),
+            };
+        }
         if route.starts_with("lsp/") {
             if route == "lsp/environment" {
                 drop(state);
@@ -662,8 +955,9 @@ impl Desktop {
         if ipc::workspace_operation(route) {
             if matches!(
                 route,
-                "save" | "files/create" | "history/restore" | "replace/apply"
+                "save" | "files/create" | "files/rename" | "history/restore" | "replace/apply"
             ) {
+                drop(state);
                 let _write = self.editor_writes.lock().unwrap();
                 let result = workspace.request(route, params, body);
                 if result.is_ok() {
@@ -728,14 +1022,18 @@ fn checked_executable(path: impl AsRef<Path>, workspace: Option<&Path>) -> Optio
         .then_some(path)
 }
 
-fn cli_for_workspace(name: &str, workspace: Option<&Path>) -> Option<PathBuf> {
+fn cli_directories() -> Vec<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut directories: Vec<_> = std::env::split_paths(&path)
         .filter(|path| path.is_absolute())
         .collect();
     directories.extend(platform::cli_directories());
-    let names = platform::cli_names(name);
     directories
+}
+
+fn cli_for_workspace(name: &str, workspace: Option<&Path>) -> Option<PathBuf> {
+    let names = platform::cli_names(name);
+    cli_directories()
         .into_iter()
         .find_map(|directory| {
             names
@@ -911,9 +1209,15 @@ fn main() {
             let desktop = Arc::new(Desktop {
                 data,
                 next_window: AtomicU64::new(0),
+                next_agent_tab: AtomicU64::new(1),
+                agent_tab_scope: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
                 windows: Mutex::default(),
                 active_threads: Arc::default(),
                 active_acp_sessions: Arc::default(),
+                agent_slots: Default::default(),
                 turn_activity: Default::default(),
                 editor_writes: Mutex::default(),
                 worktree_windows: Mutex::default(),
@@ -925,6 +1229,9 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(focused) = event {
+                platform::set_webview_focus(window, *focused);
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 let desktop = window.state::<Arc<Desktop>>();
                 let state = desktop.windows.lock().unwrap().remove(window.label());

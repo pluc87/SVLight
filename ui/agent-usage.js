@@ -71,8 +71,10 @@ export function agentUsage({ api, names, current, codexRunning }) {
 
   return {
     connect(name, bar) {
-      bar.append(button("◎", () => open(typeof name === "function" ? name() : name),
-        "session-icon", t("Utilisation et quotas", "Usage and limits")));
+      const control = button("◎", () => open(typeof name === "function" ? name() : name),
+        "session-icon", t("Utilisation et quotas", "Usage and limits"));
+      bar.append(control);
+      return control;
     },
     update(name, record) {
       if (typeof record?.id !== "string") return;

@@ -1,23 +1,46 @@
-import { createThreadExchange, enroll, exchangeBudget, initializeExchange, memberKey, unlink } from "./thread-exchange.js";
+import { assignAliases, answerDecision, automaticTasks, automaticWorkerModes, canExchange, clearDecisions, createThreadExchange, enroll, initializeExchange, launchWorker, memberKey, missionLimit, pairKey, pendingWorker, retryDelivery, setAutomaticTasks, setCoordinator, setMission, unlink, workerNames } from "./thread-exchange.js";
+import { t } from "./i18n.js";
 
 const $ = (id) => document.getElementById(id);
 const pageSize = 40;
 
-export function linkedThreads({ scope, current, available, open, name, enabled, deliver, busy, report }) {
+export function linkedThreads({ scope, current, available, open, openWorker, name, enabled, deliver, busy, dispatchKey, coordinatorPanes, report }) {
   let selected;
   let view = "journal";
   let creating = false;
+  let confirmingClear;
   let limit = pageSize;
   const timerDrafts = new Map();
+  const coordinatorViews = new WeakMap();
+  const decisionDrafts = new Map();
   const date = new Intl.DateTimeFormat("fr-FR", { dateStyle: "short", timeStyle: "short" });
   const key = () => "vslight.linkedThreads:" + scope();
   const label = (member) => name(member.agent) + " · " + (member.title || member.id);
+  const missionInput = $("thread-mission");
+  const creationMission = $("thread-group-mission");
+  missionInput.maxLength = creationMission.maxLength = missionLimit;
+  let missionGroup;
+  let savedMission = "";
+
+  function updateMissionButton() {
+    $("thread-save-mission").disabled = !enabled() || missionInput.value.trim() === savedMission;
+  }
+
+  function renderMission(group) {
+    const mission = group.mission || "";
+    if (missionGroup !== group.id || missionInput.value.trim() === savedMission) missionInput.value = mission;
+    missionGroup = group.id;
+    savedMission = mission;
+    missionInput.disabled = !enabled();
+    updateMissionButton();
+  }
 
   function read(storage = key()) {
     const groups = JSON.parse(localStorage.getItem(storage) ?? "[]");
     if (!Array.isArray(groups) || groups.some((group) => !Array.isArray(group?.members) || !Array.isArray(group.notes))) {
       throw Error("Le format des fils liés est illisible.");
     }
+    groups.forEach(assignAliases);
     return groups;
   }
 
@@ -26,6 +49,25 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
     node.textContent = text;
     node.hidden = !text;
     node.classList.toggle("linked-error", error);
+  }
+
+  function refreshRelayBadge() {
+    const control = $("agent-threads");
+    let workers = 0, failures = 0;
+    try {
+      for (const group of read()) {
+        workers += group.exchange?.workers?.filter((item) => !item.worker && item.from === group.coordinator).length || 0;
+        failures += group.exchange?.journal?.filter((item) => item.error && !item.retried).length || 0;
+      }
+    } catch { /* The overlay reports invalid persisted data. */ }
+    if (workers) control.dataset.pendingWorkers = String(workers);
+    else delete control.dataset.pendingWorkers;
+    control.toggleAttribute("data-relay-failed", Boolean(failures));
+    control.title = [
+      t("Fils liés"),
+      workers ? t("Tâches à valider") + " (" + workers + ")" : "",
+      failures ? t("Échanges à vérifier") + " (" + failures + ")" : "",
+    ].filter(Boolean).join(" · ");
   }
 
   async function mutate(storage, id, change) {
@@ -40,18 +82,20 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
     return navigator.locks ? navigator.locks.request(storage, save) : save();
   }
 
-  async function edit(task) {
+  async function edit(task, onError = (error) => feedback(error.message, true)) {
     try {
       if (!enabled()) throw Error("Ouvre un dossier de confiance pour piloter les échanges.");
       await task();
       feedback();
+      refreshRelayBadge();
       render();
       exchange.wake();
-    } catch (error) { feedback(error.message, true); }
+    } catch (error) { onError(error); }
   }
 
   const exchange = createThreadExchange({
-    key, read, mutate, enabled, deliver, busy, label, changed: render,
+    key, read, mutate, enabled, deliver, busy, dispatchKey, label,
+    changed() { refreshRelayBadge(); render(); },
     failed(error) { feedback(error.message, true); report(error); },
   });
 
@@ -75,6 +119,7 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
   }
 
   function renderMembers(group) {
+    renderMission(group);
     const list = $("thread-group-members");
     const active = document.activeElement;
     if (list.contains(active) && active.tagName === "INPUT") return;
@@ -105,9 +150,27 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
         await mutate(key(), group.id, (entry) => unlink(entry, id));
         timerDrafts.delete(group.id + id);
       }));
+      const alias = node("input", "");
+      alias.value = member.alias;
+      alias.maxLength = 24;
+      alias.setAttribute("aria-label", t("Alias du fil") + " " + label(member));
+      alias.title = t("Alias du fil");
+      alias.disabled = !enabled();
+      alias.onchange = () => edit(async () => {
+        const value = alias.value.trim().toUpperCase();
+        await mutate(key(), group.id, (entry) => {
+          if (!/^[A-Z][A-Z0-9-]{0,23}$/.test(value) || value === "TOUS" ||
+              entry.members.some((item) => memberKey(item) !== id && item.alias === value)) {
+            alias.value = member.alias;
+            throw Error(t("Alias invalide ou déjà utilisé."));
+          }
+          const target = entry.members.find((item) => memberKey(item) === id);
+          if (target) target.alias = value;
+        });
+      });
       remove.setAttribute("aria-label", "Délier " + label(member));
       remove.disabled = !enabled();
-      row.append(show, remove);
+      row.append(show, alias, remove);
       card.append(row);
       if (group.members.length > 1 && ex) card.append(timerForm(group, member));
       list.append(card);
@@ -146,7 +209,7 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
           entry.exchange.timers[id] = { minutes: value, due: Date.now() + value * 60_000 };
         });
         timerDrafts.delete(draftKey);
-        exchange.watch(group.id);
+        exchange.wake();
       });
     };
     if (timer || queued) {
@@ -169,10 +232,27 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
     const scroll = list.scrollTop;
     const openCards = new Set([...list.querySelectorAll("details[open]")].map((item) => item.dataset.note));
     list.replaceChildren();
-    const logs = view === "archive" ? group.notes : group.exchange?.journal || [];
-    if (!logs.length) {
+    const ex = group.exchange;
+    const waiting = view === "journal" ? ex?.queue || [] : [];
+    for (const job of waiting) {
+      const member = group.members.find((item) => memberKey(item) === job.to);
+      if (!member) continue;
+      const card = node("details", "", "linked-note");
+      card.dataset.note = job.id;
+      const heading = node("summary", "");
+      const until = job.kind === "relay" ? ex.pairs?.[pairKey(job.from, job.to)]?.until : undefined;
+      const title = (job.kind === "task" ? t("Tâche") + " · " : "") + label(member);
+      heading.append(node("strong", title, "linked-note-title"),
+        node("span", until > Date.now() ? t("Paire en pause jusqu’à") + " " + date.format(until) : t("En file"), "linked-meta"));
+      card.append(heading);
+      if (job.text) card.append(node("pre", job.text, "linked-note-body"));
+      card.open = openCards.has(job.id);
+      list.append(card);
+    }
+    const logs = view === "archive" ? group.notes : ex?.journal || [];
+    if (!logs.length && !waiting.length) {
       list.append(node("span", view === "archive" ? "Aucune ancienne passation." :
-        group.members.length < 2 ? "Lie deux fils pour lancer l’échange." : "Aucun échange pour le moment.", "linked-empty"));
+        !canExchange(group) ? "Lie deux fils pour lancer l’échange." : "Aucun échange pour le moment.", "linked-empty"));
     }
     for (const entry of logs.slice(-limit).reverse()) {
       const card = node("details", "", "linked-note");
@@ -183,31 +263,184 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
         card.append(heading, node("pre", entry.text, "linked-note-body"));
       } else {
         const from = group.members.find((member) => memberKey(member) === entry.from);
-        const source = entry.kind === "intro" ? "Consigne" : entry.kind === "timer" ? "Minuterie" :
+        const source = entry.kind === "mission" ? t("Objectif commun") :
+          ["intro", "coordinator"].includes(entry.kind) ? "Consigne" : entry.kind === "timer" ? "Minuterie" : entry.kind === "decision" ? "Luc" :
           entry.source || (from ? label(from) : "Un autre fil");
-        const state = entry.error ? " · Échec" : entry.reply === undefined ? " · En cours" : entry.relayed ? " · Relais demandé" : "";
-        heading.append(node("strong", entry.target, "linked-note-title"),
+        const cancelled = entry.cancelled || entry.error?.endsWith("cancelled.");
+        const state = " · " + (cancelled ? t("Tour annulé") : entry.error ? t("Échec") : entry.reply !== undefined ? t("Répondu") :
+          entry.delivered ? t("Remis") : t("Envoi en cours"));
+        const title = (entry.kind === "task" ? t("Tâche") + " · " : "") + entry.target;
+        heading.append(node("strong", title, "linked-note-title"),
           node("span", source + state + " · " + date.format(entry.at), "linked-meta"));
         card.append(heading);
         if (entry.text) card.append(node("pre", entry.text, "linked-note-body"));
         if (entry.reply !== undefined) card.append(node("pre", entry.reply || "Aucun texte reçu.", "linked-note-body"));
         if (entry.relayed) card.append(node("p", "Relais vers " + entry.relayed, "linked-meta"));
-        if (entry.error) card.append(node("p", entry.error, "linked-note-body"));
+        if (entry.error) {
+          card.append(node("p", entry.error, "linked-note-body"));
+          if (!entry.retried && enabled()) card.append(button(t("Remettre en file"), () => edit(() =>
+            mutate(key(), group.id, (current) => retryDelivery(current, entry.id)))));
+        }
       }
-      card.open = openCards.has(entry.id) || (view === "journal" && entry === logs.at(-1) && scroll === 0 && !openCards.size);
+      card.open = openCards.has(entry.id);
       list.append(card);
     }
     if (logs.length > limit) list.append(button("Afficher plus", () => { limit += pageSize; render(); }));
     list.scrollTop = scroll;
   }
 
+  function renderDecisions(group) {
+    const list = $("thread-messages");
+    if (list.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA") return;
+    list.replaceChildren();
+    appendDecisions(list, group);
+  }
+
+  function appendDecisions(list, group, pendingOnly = false, onError) {
+    const decisions = (group.exchange?.decisions || []).filter((item) => !pendingOnly || !item.answer);
+    const workers = (group.exchange?.workers || []).filter((item) =>
+      !item.dismissed && (item.worker ? !pendingOnly : item.from === group.coordinator));
+    if (!decisions.length && !workers.length) list.append(node("p", t("Aucune décision en attente."), "linked-empty"));
+    for (const request of workers.slice().reverse()) {
+      const card = node("details", "", "linked-note");
+      card.dataset.note = request.id;
+      const title = request.to
+        ? t(request.worker ? "Tâche mise en file pour" : "Tâche proposée pour") + " " + request.alias
+        : request.worker ? t("Couloir ouvert") + " · " + workerNames[request.provider || "codex"] + " · " + request.alias
+          : t("Couloir demandé") + " · " + workerNames[request.provider || "codex"];
+      const brief = request.text.replace(/\s+/g, " ").trim();
+      card.append(node("summary", title + " · " + brief.slice(0, 105) + (brief.length > 105 ? "…" : "")),
+        node("pre", request.text, "linked-note-body"));
+      if (request.worker) {
+        const member = group.members.find((item) => memberKey(item) === request.worker);
+        if (member) card.append(button(t("Afficher le couloir"), () => open(member).catch(report)));
+      } else {
+        const mode = !request.to && automaticTasks(group) && automaticWorkerModes[request.provider || "codex"];
+        if (mode) card.append(node("p", t("Mode du nouveau couloir") + " · " + t(mode.label), "linked-meta"));
+        const launch = button(t(request.to ? "Approuver et envoyer la tâche" : "Ouvrir le couloir et envoyer la tâche"), () => {
+          launch.disabled = true;
+          edit(() => approveWorker(group.id, request.id, pendingOnly), onError).finally(() => { launch.disabled = false; });
+        });
+        launch.disabled = !enabled() || !pendingWorker(group, request.id);
+        card.append(launch);
+      }
+      list.append(card);
+    }
+    for (const decision of decisions.slice().reverse()) {
+      const member = group.members.find((item) => memberKey(item) === decision.from);
+      if (!member) continue;
+      const card = node("div", "", "linked-note");
+      card.append(node("strong", label(member)), node("p", decision.question));
+      if (decision.answer) card.append(node("p", decision.answer));
+      else {
+        const form = node("form", "", "linked-decision");
+        const answer = node("textarea", "");
+        answer.placeholder = t("Ta décision…");
+        answer.setAttribute("aria-label", t("Ta décision…"));
+        answer.required = true;
+        answer.maxLength = 4000;
+        answer.disabled = !enabled();
+        answer.value = decisionDrafts.get(decision.id) || "";
+        answer.oninput = () => {
+          if (decisionDrafts.size >= 80) decisionDrafts.delete(decisionDrafts.keys().next().value);
+          decisionDrafts.set(decision.id, answer.value);
+        };
+        const send = node("button", t("Envoyer la décision"), "outline");
+        send.disabled = !enabled();
+        form.append(answer, send);
+        form.onsubmit = (event) => {
+          event.preventDefault();
+          if (!answer.value.trim()) return;
+          edit(async () => {
+            await mutate(key(), group.id, (entry) => answerDecision(entry, decision.id, answer.value.trim()));
+            decisionDrafts.delete(decision.id);
+            answer.blur();
+          }, onError);
+        };
+        card.append(form);
+      }
+      list.append(card);
+    }
+  }
+
+  function renderCoordinatorPanes(groups) {
+    for (const { body, member } of coordinatorPanes()) {
+      const led = member ? groups.filter((group) => group.coordinator === memberKey(member)) : [];
+      const pending = led.map((group) => ({
+        group,
+        questions: group.exchange?.decisions?.filter((item) => !item.answer) || [],
+        proposals: group.exchange?.workers?.filter((item) => !item.worker && !item.dismissed && item.from === group.coordinator) || [],
+      })).filter(({ questions, proposals }) => questions.length || proposals.length);
+      let pane = coordinatorViews.get(body);
+      if (!pending.length || !enabled()) {
+        if (pane) { pane.details.hidden = true; pane.signature = undefined; }
+        continue;
+      }
+      if (!pane) {
+        const details = node("details", "", "coordinator-decisions");
+        const heading = node("summary", "");
+        const list = node("div", "", "coordinator-decision-list");
+        const error = node("p", "", "linked-error");
+        error.hidden = true;
+        error.setAttribute("role", "alert");
+        details.append(heading, error, list);
+        body.querySelector(".conversation").before(details);
+        pane = { details, heading, list, error };
+        coordinatorViews.set(body, pane);
+      }
+      pane.details.hidden = false;
+      const total = pending.reduce((sum, { questions, proposals }) => sum + questions.length + proposals.length, 0);
+      pane.heading.textContent = t("Décisions en attente") + " (" + total + ")";
+      const signature = JSON.stringify([document.documentElement.lang, pending.map(({ group, questions, proposals }) =>
+        [group.id, group.name, group.exchange.paused, automaticTasks(group), questions, proposals])]);
+      if (pane.signature === signature || pane.list.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA") continue;
+      pane.signature = signature;
+      pane.error.hidden = true;
+      pane.list.replaceChildren();
+      for (const { group } of pending) {
+        const section = node("section", "", "coordinator-decision-group");
+        section.append(node("strong", group.name));
+        appendDecisions(section, group, true, (error) => {
+          pane.error.textContent = error.message;
+          pane.error.hidden = false;
+          report(error);
+        });
+        pane.list.append(section);
+      }
+    }
+  }
+
+  async function approveWorker(groupId, id, background) {
+    const storage = key();
+    if (!navigator.locks) throw Error(t("Le partage entre fenêtres est indisponible dans cette WebView."));
+    await navigator.locks.request(storage + ":worker:" + id, async () => {
+      const group = read(storage).find((group) => group.id === groupId);
+      const request = pendingWorker(group, id);
+      if (!request || !enabled() || key() !== storage) throw Error(t("Cette demande de couloir n’est plus disponible."));
+      const automatic = automaticTasks(group);
+      const mode = automatic ? automaticWorkerModes[request.provider || "codex"] : undefined;
+      const opened = request.to ? undefined : await openWorker(request.provider || "codex", request.text, mode?.value, background);
+      try {
+        await mutate(storage, groupId, (group) => {
+          if (!enabled() || key() !== storage) throw Error(t("Cette demande de couloir n’est plus disponible."));
+          if (opened && automatic !== automaticTasks(group)) throw Error(t("Le réglage Tâches auto a changé. Vérifie le mode du couloir puis rouvre-le."));
+          launchWorker(group, id, opened?.member);
+        });
+      } catch (error) {
+        await opened?.close().catch(report);
+        throw error;
+      }
+    });
+  }
+
   function render() {
     const panel = $("linked-threads");
-    if (panel.hidden) return;
-    const previousFocus = panel.contains(document.activeElement) ? document.activeElement : null;
     let groups;
     try { groups = read(); }
     catch (error) { feedback(error.message, true); return; }
+    renderCoordinatorPanes(groups);
+    if (panel.hidden) { confirmingClear = undefined; return; }
+    const previousFocus = panel.contains(document.activeElement) ? document.activeElement : null;
     const group = groups.find((entry) => entry.id === selected) || groups.at(-1);
     const ex = group?.exchange;
     selected = group?.id;
@@ -217,27 +450,49 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
     $("thread-new-group").hidden = !group;
     $("thread-group-form").hidden = Boolean(group) && !creating;
     $("thread-views").hidden = !group;
-    $("thread-run").hidden = !group || group.members.length < 2;
+    const coordinator = $("thread-coordinator");
+    $("thread-coordinator-row").hidden = !group?.members.length;
+    coordinator.disabled = !enabled();
+    options(coordinator, [new Option(t("Sans coordinateur"), ""), ...(group?.members || []).map((member) =>
+      new Option(member.alias + " · " + label(member), memberKey(member)))], group?.coordinator);
+    $("thread-auto-task-control").hidden = !group?.coordinator;
+    $("thread-auto-task").checked = automaticTasks(group);
+    $("thread-auto-task").disabled = !enabled();
+    $("thread-auto-task-label").textContent = t("Tâches auto");
+    $("thread-auto-task-control").title = t("Le coordinateur peut envoyer de nouvelles tâches aux fils de ce groupe sans validation.");
+    const clear = $("thread-clear-decisions");
+    clear.hidden = view !== "decisions" || !(ex?.decisions?.length || ex?.workers?.some((item) => !item.dismissed));
+    clear.disabled = !enabled();
+    clear.textContent = t(confirmingClear === selected ? "Confirmer" : "Vider");
+    clear.setAttribute("aria-label", t(confirmingClear === selected ? "Confirmer le vidage des décisions" : "Vider les décisions"));
+    clear.title = t("Retire les décisions et les propositions en attente de cette liste. Les tâches déjà envoyées ou en file restent au journal.");
+    $("thread-run").hidden = !group || !canExchange(group);
     $("thread-members-view").hidden = !group || view !== "members";
     $("thread-messages").hidden = Boolean(group) && view === "members";
     if (!group) {
       $("thread-messages").replaceChildren(node("span", "Crée un groupe pour relier des conversations.", "linked-empty"));
       return;
     }
-    const active = enabled() && exchange.watched(group.id) && ex && !ex.paused;
+    const active = enabled() && ex && !ex.paused;
     $("thread-toggle-run").textContent = active ? "Pause" : ex ? "Reprendre" : "Lancer l’échange";
     $("thread-toggle-run").disabled = !enabled();
     const pending = ex?.queue.length || 0;
     $("thread-run-state").textContent = ex?.paused === "limit" ? "Limite de tours atteinte" :
       ex?.paused === "interrupted" ? "Envoi interrompu" :
       active ? pending ? pending + " en attente" : ex.inFlight ? "En cours" : "À l’écoute" : "En pause";
-    for (const tab of $("thread-views").querySelectorAll("button")) {
+    for (const tab of $("thread-views").querySelectorAll("[data-thread-view]")) {
       const tabView = tab.dataset.threadView;
       tab.setAttribute("aria-pressed", String(view === tabView));
       if (tabView === "members") tab.textContent = "Fils (" + group.members.length + ")";
+      if (tabView === "decisions") {
+        const pending = (ex?.decisions?.filter((decision) => !decision.answer).length || 0) +
+          (ex?.workers?.filter((request) => !request.worker && request.from === group.coordinator).length || 0);
+        tab.textContent = t("Décisions") + (pending ? " (" + pending + ")" : "");
+      }
       if (tabView === "archive") tab.hidden = !group.notes.length;
     }
     if (view === "members") renderMembers(group);
+    else if (view === "decisions") renderDecisions(group);
     else renderJournal(group);
     if (previousFocus && !previousFocus.isConnected) {
       const tab = $("thread-views").querySelector('[aria-pressed="true"]');
@@ -256,7 +511,7 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
       });
       if (count >= 2) {
         view = "journal";
-        exchange.watch(id);
+        exchange.wake();
       }
     });
   }
@@ -264,21 +519,41 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
   $("thread-toggle-run").onclick = () => edit(async () => {
     const id = selected;
     await mutate(key(), id, (group) => {
-      if (!group || group.members.length < 2) return;
+      if (!group || !canExchange(group)) return;
+      const existed = !!group.exchange;
       initializeExchange(group);
       const ex = group.exchange;
-      if (exchange.watched(id) && !ex.paused) ex.paused = "user";
-      else {
-        if (ex.remaining <= 0) ex.remaining = exchangeBudget;
-        delete ex.paused;
-      }
+      if (existed && !ex.paused) ex.paused = "user";
+      else delete ex.paused;
     });
-    exchange.watch(id);
+    exchange.wake();
   });
+  $("thread-coordinator").onchange = (event) => {
+    const id = selected;
+    const lead = event.target.value;
+    edit(() => mutate(key(), id, (group) => setCoordinator(group, lead)));
+  };
+  $("thread-auto-task").onchange = async (event) => {
+    const id = selected;
+    const checked = event.target.checked;
+    await edit(() => mutate(key(), id, (group) => setAutomaticTasks(group, checked)));
+    render();
+  };
+  $("thread-clear-decisions").onclick = () => {
+    const id = selected;
+    if (confirmingClear !== id) {
+      confirmingClear = id;
+      render();
+      return;
+    }
+    confirmingClear = undefined;
+    edit(() => mutate(key(), id, clearDecisions));
+  };
 
   $("thread-views").onclick = (event) => {
     const next = event.target.closest("[data-thread-view]")?.dataset.threadView;
     if (!next) return;
+    confirmingClear = undefined;
     view = next;
     limit = pageSize;
     $("thread-messages").replaceChildren();
@@ -286,6 +561,7 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
     render();
   };
   $("thread-group").onchange = (event) => {
+    confirmingClear = undefined;
     selected = event.target.value;
     creating = false;
     limit = pageSize;
@@ -306,11 +582,21 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
       const title = input.value.trim();
       if (!title) return;
       selected = crypto.randomUUID();
-      await mutate(key(), selected, (_, groups) => groups.push({ id: selected, name: title, members: [], notes: [] }));
+      const mission = creationMission.value.trim().slice(0, missionLimit);
+      await mutate(key(), selected, (_, groups) => groups.push({ id: selected, name: title, mission, members: [], notes: [] }));
       creating = false;
       view = "members";
       input.value = "";
+      creationMission.value = "";
     });
+  };
+  missionInput.oninput = updateMissionButton;
+  $("thread-mission-form").onsubmit = (event) => {
+    event.preventDefault();
+    const id = selected;
+    const value = missionInput.value.trim();
+    if (value === savedMission) return;
+    edit(() => mutate(key(), id, (group) => setMission(group, value)));
   };
   $("thread-link-current").onclick = () => link(current());
   $("thread-existing").onchange = (event) => { $("thread-add-existing").disabled = !enabled() || !event.target.value; };
@@ -319,7 +605,12 @@ export function linkedThreads({ scope, current, available, open, name, enabled, 
     link(available().find((member) => memberKey(member) === $("thread-existing").value));
   };
   window.addEventListener("storage", (event) => {
-    if (event.key === key()) { render(); exchange.wake(); }
+    if (event.key === key()) { refreshRelayBadge(); render(); exchange.wake(); }
   });
-  return { render };
+  document.addEventListener("vslight:languagechange", render);
+  return {
+    render,
+    wake() { refreshRelayBadge(); exchange.wake(); },
+    receive: exchange.receive,
+  };
 }

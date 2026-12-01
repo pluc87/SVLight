@@ -5,6 +5,81 @@ use std::collections::HashSet;
 const MAX_FILES: usize = 100;
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 
+pub fn regex_search(workspace: &Workspace, body: &Value, trusted: bool) -> Result<Value> {
+    let regex = pattern(required(body, "text")?, body["caseSensitive"] == true)?;
+    let listing = workspace.quick_files(trusted)?;
+    let names = listing["files"]
+        .as_array()
+        .ok_or("Liste de fichiers indisponible.")?;
+    let mut budget = 12 * 1024 * 1024;
+    let mut hits = Vec::new();
+    let mut truncated = listing["truncated"] == true || names.len() > 2000;
+    for name in names.iter().filter_map(Value::as_str).take(2000) {
+        let Ok((text, _)) = workspace.read(name) else {
+            continue;
+        };
+        if budget < text.len() {
+            truncated = true;
+            break;
+        }
+        budget -= text.len();
+        for (line, value) in text.lines().enumerate() {
+            let Some(found) = regex.find(value) else {
+                continue;
+            };
+            if hits.len() == 200 {
+                return Ok(json!({"hits":hits,"truncated":true}));
+            }
+            hits.push(json!({"name":name,"line":line+1,"column":value[..found.start()].encode_utf16().count()+1,
+                "preview":value.trim().chars().take(250).collect::<String>()}));
+        }
+    }
+    Ok(json!({"hits":hits,"truncated":truncated}))
+}
+
+fn pattern(query: &str, sensitive: bool) -> Result<regex::Regex> {
+    if query.is_empty() || query.len() > 500 || query.contains(['\r', '\n', '\0']) {
+        return Err("Saisis une expression régulière sur une seule ligne.".into());
+    }
+    regex::RegexBuilder::new(query)
+        .case_insensitive(!sensitive)
+        .size_limit(256 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()
+        .map_err(|_| "Expression régulière invalide ou trop complexe.".into())
+}
+
+fn substitute_regex(
+    text: &str,
+    regex: &regex::Regex,
+    replacement: &str,
+) -> Result<(String, usize)> {
+    let mut result = String::new();
+    let mut count = 0;
+    for raw in text.split_inclusive('\n') {
+        let line = raw
+            .strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\n'))
+            .unwrap_or(raw);
+        let mut cursor = 0;
+        for captures in regex.captures_iter(line) {
+            let found = captures.get(0).expect("capture complète");
+            result.push_str(&line[cursor..found.start()]);
+            captures.expand(replacement, &mut result);
+            cursor = found.end();
+            count += 1;
+            if result.len() > MAX_TEXT {
+                return Err("Le résultat dépasse la taille maximale d’un fichier.".into());
+            }
+        }
+        result.push_str(&raw[cursor..]);
+        if result.len() > MAX_TEXT {
+            return Err("Le résultat dépasse la taille maximale d’un fichier.".into());
+        }
+    }
+    Ok((result, count))
+}
+
 fn substitute(
     text: &str,
     query: &str,
@@ -54,6 +129,13 @@ pub fn request(workspace: &Workspace, route: &str, body: &Value) -> Result<Value
         );
     }
     let sensitive = body["caseSensitive"] == true;
+    let regex = (body["regex"] == true)
+        .then(|| pattern(query, sensitive))
+        .transpose()?;
+    let replace = |source: &str| match &regex {
+        Some(regex) => substitute_regex(source, regex, replacement),
+        None => substitute(source, query, replacement, sensitive),
+    };
     if route == "replace/apply" {
         let candidates = body["files"]
             .as_array()
@@ -71,7 +153,7 @@ pub fn request(workspace: &Workspace, route: &str, body: &Value) -> Result<Value
                 if version != expected {
                     return Err("Le fichier a changé depuis l’aperçu.".into());
                 }
-                let (text, count) = substitute(&source, query, replacement, sensitive)?;
+                let (text, count) = replace(&source)?;
                 if count == 0 || source == text {
                     return Ok(0);
                 }
@@ -101,7 +183,7 @@ pub fn request(workspace: &Workspace, route: &str, body: &Value) -> Result<Value
             break;
         }
         budget -= source.len();
-        let Ok((text, count)) = substitute(&source, query, replacement, sensitive) else {
+        let Ok((text, count)) = replace(&source) else {
             truncated = true;
             continue;
         };
@@ -123,6 +205,22 @@ pub fn request(workspace: &Workspace, route: &str, body: &Value) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regex_search_and_replacement_share_matches_and_capture_groups() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file.txt"), "🚀 cat = 42\r\nbird\n").unwrap();
+        let workspace = Workspace::open(&root, fixture.path()).unwrap();
+        let mut body = json!({"text":r"(\w+) = (\d+)$","replace":"$2:$1","regex":true});
+        let found = regex_search(&workspace, &body, false).unwrap();
+        assert_eq!(found["hits"][0]["column"], 4);
+        let preview = request(&workspace, "replace/preview", &body).unwrap();
+        body["files"] = preview["files"].clone();
+        request(&workspace, "replace/apply", &body).unwrap();
+        assert_eq!(workspace.read("file.txt").unwrap().0, "🚀 42:cat\r\nbird\n");
+    }
 
     #[test]
     fn bulk_replace_preserves_case_rules_and_skips_stale_files() {

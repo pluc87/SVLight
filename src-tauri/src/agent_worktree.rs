@@ -46,6 +46,11 @@ mod tests {
         let list = request(&project, &state, &jobs, "git/worktree/list", &Value::Null).unwrap();
         let branch = list[0]["branch"].as_str().unwrap();
         assert_eq!(
+            project_worktree(&project.root, &jobs, tree.root.to_str().unwrap()).unwrap(),
+            tree.root,
+        );
+        assert!(project_worktree(&project.root, &jobs, fixture.path().to_str().unwrap()).is_err());
+        assert_eq!(
             open(
                 &project,
                 &state,
@@ -122,6 +127,28 @@ mod tests {
 }
 
 const PREFIX: &str = "refs/heads/svlight/";
+
+pub fn project_worktrees(root: &Path, jobs: &CommandJobs) -> Result<Vec<PathBuf>> {
+    let listing = command(jobs, root, &["worktree", "list", "--porcelain", "-z"])?;
+    if !listing.ends_with("\0\0") {
+        return Err("La liste des worktrees est trop volumineuse.".into());
+    }
+    Ok(listing
+        .split("\0\0")
+        .filter_map(|item| item.split('\0').next()?.strip_prefix("worktree "))
+        .filter_map(|path| dunce::canonicalize(path).ok())
+        .filter(|path| path.is_dir() && path != root)
+        .collect())
+}
+
+pub fn project_worktree(root: &Path, jobs: &CommandJobs, path: &str) -> Result<PathBuf> {
+    let path = dunce::canonicalize(path).map_err(detail)?;
+    if path == root || project_worktrees(root, jobs)?.contains(&path) {
+        Ok(path)
+    } else {
+        Err("Ce dossier n’est pas un worktree du dépôt courant.".into())
+    }
+}
 
 struct Worktree {
     branch: String,

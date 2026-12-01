@@ -13,17 +13,21 @@ use std::time::Duration;
 use tauri::WebviewWindow;
 
 use crate::{
-    Result, checked_executable, cli_for_workspace, detail, emit, managed_cli,
+    Result, acp_reply::AcpReply, checked_executable, cli_for_workspace, detail, emit, managed_cli,
     process_job::ProcessJob, profile::Profile, required, scoped_command, workspace::Workspace,
 };
 
 type Reply = mpsc::SyncSender<Result<Value>>;
+
+#[path = "zcode_protocol.rs"]
+mod zcode;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Agent {
     Vibe,
     OpenCode,
     Claude,
+    ZCode,
 }
 
 impl Agent {
@@ -32,6 +36,7 @@ impl Agent {
             Self::Vibe => "vibe",
             Self::OpenCode => "opencode",
             Self::Claude => "claude",
+            Self::ZCode => "zcode",
         }
     }
 }
@@ -46,6 +51,9 @@ pub struct Acp {
     pending: Mutex<HashMap<u64, Reply>>,
     approvals: Mutex<HashMap<String, (Value, Vec<String>)>>,
     session: Mutex<Option<SessionLease>>,
+    reply: Mutex<Option<(u64, AcpReply)>>,
+    zcode_plan: AtomicBool,
+    claude_turn: Mutex<Option<String>>,
     children: Mutex<HashMap<String, String>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
     busy: AtomicBool,
@@ -74,11 +82,13 @@ impl Acp {
         profile: &Profile,
         active_sessions: Arc<Mutex<HashSet<String>>>,
         connection: Option<String>,
+        slot: crate::agent_slots::AgentSlot,
     ) -> Result<Arc<Self>> {
         let (variable, binary) = match agent {
             Agent::Vibe => ("VSLIGHT_VIBE_ACP", "vibe-acp"),
             Agent::OpenCode => ("VSLIGHT_OPENCODE", "opencode"),
             Agent::Claude => ("VSLIGHT_CLAUDE_ACP", "claude-agent-acp"),
+            Agent::ZCode => ("VSLIGHT_ZCODE", "zcode"),
         };
         let executable = if let Some(explicit) = std::env::var_os(variable) {
             checked_executable(explicit, Some(&workspace.root))
@@ -98,6 +108,13 @@ impl Acp {
         profile.configure(&mut process, agent.key());
         if agent == Agent::OpenCode {
             process.arg("acp");
+        } else if agent == Agent::ZCode {
+            process
+                .args(["app-server", "--stdio"])
+                .env("ZCODE_SVLIGHT_STANDALONE", "1");
+            if let Some(path) = profile.zcode_home() {
+                process.env("ZCODE_DATA_BASE_DIR", path);
+            }
         } else if is_claude_shim
             && std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none()
             && let Ok(claude) = managed_cli("claude", Some(&workspace.root))
@@ -123,6 +140,9 @@ impl Acp {
             pending: Mutex::default(),
             approvals: Mutex::default(),
             session: Mutex::default(),
+            reply: Mutex::default(),
+            zcode_plan: AtomicBool::new(false),
+            claude_turn: Mutex::default(),
             children: Mutex::default(),
             active_sessions,
             busy: AtomicBool::new(false),
@@ -142,13 +162,18 @@ impl Acp {
                 )
             {
                 if let Ok(message) = serde_json::from_slice(&line) {
-                    client.receive(message);
+                    if agent == Agent::ZCode {
+                        client.receive_zcode(message);
+                    } else {
+                        client.receive(message);
+                    }
                 }
             }
             let disconnected = client.alive.swap(false, Ordering::AcqRel);
             client.job.stop();
             let _ = child.wait();
             client.session.lock().unwrap().take();
+            drop(slot);
             if disconnected {
                 client.event("disconnected", Value::Null);
             }
@@ -207,10 +232,23 @@ impl Acp {
     }
 
     fn send(&self, message: &Value) -> Result<()> {
-        crate::process_job::write_agent_line(&self.job, &self.stdin, message).map_err(detail)
+        if self.agent == Agent::ZCode && message.get("jsonrpc").is_some() {
+            let mut wire = message.clone();
+            wire.as_object_mut().unwrap().remove("jsonrpc");
+            crate::process_job::write_agent_line(&self.job, &self.stdin, &wire).map_err(detail)
+        } else {
+            crate::process_job::write_agent_line(&self.job, &self.stdin, message).map_err(detail)
+        }
     }
 
     fn rpc(&self, method: &str, params: Value, seconds: Option<u64>) -> Result<Value> {
+        if self.agent == Agent::ZCode {
+            return self.zcode_rpc(method, params);
+        }
+        self.wire_rpc(method, params, seconds)
+    }
+
+    fn wire_rpc(&self, method: &str, params: Value, seconds: Option<u64>) -> Result<Value> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::sync_channel(1);
         {
@@ -220,18 +258,23 @@ impl Acp {
             }
             pending.insert(id, tx);
         }
+        let tracking = method == "session/prompt";
+        if tracking {
+            *self.reply.lock().unwrap() = Some((id, AcpReply::default()));
+        }
         let result = self
             .send(&json!({ "jsonrpc":"2.0", "id":id, "method":method, "params":params }))
             .and_then(|_| {
+                if tracking
+                    && self.agent == Agent::Claude
+                    && let Some(turn) = self.claude_turn.lock().unwrap().as_ref()
+                {
+                    self.event("prompt-started", json!(turn));
+                }
                 if let Some(seconds) = seconds {
                     rx.recv_timeout(Duration::from_secs(seconds))
                         .map_err(|error| match error {
-                            mpsc::RecvTimeoutError::Timeout => {
-                                if method == "session/prompt" {
-                                    self.job.stop();
-                                }
-                                format!("Délai dépassé ({method}).")
-                            }
+                            mpsc::RecvTimeoutError::Timeout => format!("Délai dépassé ({method})."),
                             mpsc::RecvTimeoutError::Disconnected => {
                                 "Le processus de l’agent s’est arrêté.".to_owned()
                             }
@@ -242,7 +285,18 @@ impl Acp {
                 }
             });
         self.pending.lock().unwrap().remove(&id);
+        if tracking {
+            self.take_reply(id);
+        }
         result
+    }
+
+    fn take_reply(&self, id: u64) -> Option<AcpReply> {
+        let mut reply = self.reply.lock().unwrap();
+        if reply.as_ref().is_some_and(|(request, _)| *request == id) {
+            return reply.take().map(|(_, reply)| reply);
+        }
+        None
     }
 
     fn receive(&self, message: Value) {
@@ -264,6 +318,12 @@ impl Acp {
                 match update["sessionUpdate"].as_str() {
                     Some("agent_message_chunk" | "user_message_chunk") => {
                         if update["content"]["type"] == "text" {
+                            if update["sessionUpdate"] == "agent_message_chunk"
+                                && let Some(text) = update["content"]["text"].as_str()
+                                && let Some((_, reply)) = self.reply.lock().unwrap().as_mut()
+                            {
+                                reply.push(update["messageId"].as_str(), text);
+                            }
                             self.event("text", json!({ "role": update["sessionUpdate"], "text": update["content"]["text"], "messageId": update["messageId"] }));
                         }
                     }
@@ -329,10 +389,10 @@ impl Acp {
                 }));
             }
             None => {
-                if let Some(id) = message["id"].as_u64()
-                    && let Some(reply) = self.pending.lock().unwrap().remove(&id)
-                {
-                    let result = if message["error"].is_null() {
+                if let Some(id) = message["id"].as_u64() {
+                    let reply = self.pending.lock().unwrap().remove(&id);
+                    let Some(reply) = reply else { return };
+                    let mut result = if message["error"].is_null() {
                         Ok(message["result"].clone())
                     } else {
                         let error = &message["error"];
@@ -344,6 +404,12 @@ impl Acp {
                             .map(|context| format!("{text} · {context}"))
                             .unwrap_or_else(|| text.to_owned()))
                     };
+                    if let Some(captured) = self.take_reply(id) {
+                        if let Ok(Value::Object(fields)) = &mut result {
+                            fields.insert("vslightReply".into(), json!(captured.into_parts()));
+                        }
+                        self.event("prompt-finished", Value::Null);
+                    }
                     let _ = reply.send(result);
                 }
             }
@@ -425,6 +491,14 @@ impl Acp {
     }
 
     fn permission(&self, id: &Value, option: Option<&str>) -> Result<()> {
+        if self.agent == Agent::ZCode {
+            let decision = if option == Some("allow") {
+                "allow"
+            } else {
+                "deny"
+            };
+            return self.send(&json!({"id":id, "result":{"decision":decision}}));
+        }
         let outcome = if let Some(option) = option {
             json!({"outcome":"selected", "optionId":option})
         } else {
@@ -514,6 +588,9 @@ impl Acp {
                     Err(error) if self.agent == Agent::OpenCode && error.contains("session not found:") => {
                         self.open(workspace, None)
                     }
+                    Err(error) if self.agent == Agent::ZCode && error.contains("Session not found:") => {
+                        self.open(workspace, None)
+                    }
                     result => result,
                 }
             }),
@@ -545,15 +622,33 @@ impl Acp {
                 if body["expectedSessionId"].as_str().is_some_and(|expected| expected != id) {
                     return Err("Le fil destinataire a changé.".into());
                 }
+                if self.agent == Agent::Claude {
+                    *self.claude_turn.lock().unwrap() = body["turnId"].as_str().map(str::to_owned);
+                }
                 let result = self.rpc("session/prompt", json!({
                     "sessionId":id, "prompt":prompt
-                }), Some(30 * 60));
+                }), None);
+                if self.agent == Agent::Claude {
+                    self.claude_turn.lock().unwrap().take();
+                }
                 self.approvals.lock().unwrap().clear();
                 result
             }),
             "cancel" => {
-                self.send(&json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":self.current()?}}))?;
-                for (_, (id, _)) in self.approvals.lock().unwrap().drain() {
+                let claude_turn = (self.agent == Agent::Claude).then(|| self.claude_turn.lock().unwrap());
+                if let Some(active) = &claude_turn
+                    && (active.is_none() || active.as_deref() != body["turnId"].as_str())
+                {
+                    return Ok(Value::Null);
+                }
+                let session_id = self.current()?;
+                if self.agent == Agent::ZCode {
+                    self.wire_rpc("session/stop", json!({"sessionId":session_id}), Some(15))?;
+                } else {
+                    self.send(&json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":session_id}}))?;
+                }
+                let approvals = std::mem::take(&mut *self.approvals.lock().unwrap());
+                for (_, (id, _)) in approvals {
                     let _ = self.permission(&id, None);
                 }
                 Ok(Value::Null)

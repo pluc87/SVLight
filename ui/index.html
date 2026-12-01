@@ -51,12 +51,16 @@
           </label>
           <p id="profile-identity" class="settings-wide" aria-live="polite"></p>
           <p id="profile-version" class="settings-wide" aria-live="polite"></p>
+          <p id="profile-latest-version" class="settings-wide" aria-live="polite"></p>
+          <button id="profile-upgrade" class="outline settings-wide" type="button" hidden>Mettre à jour</button>
           <button id="profile-login" class="outline settings-wide" type="button">Se connecter…</button>
           <button id="agent-install" class="outline settings-wide" type="button">Installation officielle…</button>
           <label>Thème <select id="appearance-theme"><option value="dark">Sombre</option><option value="light">Clair</option></select></label>
           <label>Accent <select id="appearance-accent"><option value="mint">Menthe</option><option value="blue">Bleu</option><option value="violet">Violet</option><option value="amber">Ambre</option></select></label>
           <label class="quiet-toggle settings-wide"><input id="appearance-secrets" type="checkbox"> Masquer les secrets détectés dans l’éditeur</label>
+          <label class="quiet-toggle settings-wide"><input id="debug-memory" type="checkbox"> Afficher la mémoire privée de SVLight</label>
           <button id="shortcuts-open" class="outline settings-wide" type="button">Raccourcis clavier…</button>
+          <button id="skills-open" class="outline settings-wide" type="button">Bibliothèque de skills</button>
         </div>
       </details>
     </nav>
@@ -74,6 +78,7 @@
         <form id="project-search-form" class="commit-form">
           <input id="project-search-input" type="search" placeholder="Dans le dossier" aria-label="Rechercher dans le projet" required maxlength="500">
           <label class="quiet-toggle"><input id="project-search-case" type="checkbox"> Respecter la casse</label>
+          <label class="quiet-toggle"><input id="project-search-regex" type="checkbox"> Expression régulière</label>
           <button class="primary" type="submit">Rechercher</button>
         </form>
         <form id="project-replace-form" class="commit-form">
@@ -95,9 +100,20 @@
           <button id="git-pull" class="outline" type="button" title="Pull en avance rapide uniquement">Pull</button>
           <button id="git-push" class="outline" type="button" title="Push de la branche active">Push</button>
           <button id="git-worktrees-toggle" class="outline" type="button" aria-controls="git-worktrees" aria-expanded="false">Worktrees</button>
+          <button id="git-fetch" class="outline" type="button">Fetch</button>
+          <button id="git-extras-toggle" class="outline" type="button" aria-controls="git-extras" aria-expanded="false">Tags et nettoyage</button>
           <button id="git-stash-toggle" class="outline" type="button" aria-controls="git-stashes" aria-expanded="false">Stash</button>
           <button id="turn-review-toggle" class="outline" type="button" aria-controls="turn-review" hidden>Revue</button>
         </div>
+        <section id="git-extras" hidden>
+          <form id="git-tag-form" class="commit-form">
+            <input id="git-tag-name" aria-label="Nom du tag" placeholder="Nom du tag" maxlength="240" required>
+            <button class="outline" type="submit">Créer un tag</button>
+          </form>
+          <div id="git-tags"></div>
+          <button id="git-clean-preview" class="outline" type="button">Aperçu du nettoyage</button>
+          <pre id="git-clean-output" hidden></pre>
+        </section>
         <section id="git-worktrees" hidden>
           <button id="git-worktree-launch" class="outline" type="button">Lancer dans un worktree</button>
           <div id="git-worktree-list"></div>
@@ -115,11 +131,14 @@
           <input id="commit-message" placeholder="Message de commit" aria-label="Message de commit" required>
           <div id="commit-actions">
             <button class="primary" id="commit" type="submit">Commit</button>
-            <button class="outline" id="commit-ai" type="button" aria-label="Générer le message de commit">IA</button>
+            <button class="outline" id="commit-ai" type="button" title="Générer le message de commit depuis les changements indexés" aria-label="Générer le message de commit">Message IA</button>
           </div>
         </form>
         <section id="turn-review" aria-label="Revue du tour" hidden>
-          <span class="group-label">Modifications observées pendant le tour</span>
+          <div class="turn-review-heading">
+            <span class="group-label">Modifications observées pendant le tour</span>
+            <button id="turn-review-ai" class="outline" type="button" title="Résumer les modifications du tour avec l’IA" aria-label="Résumer les modifications du tour avec l’IA">✦ IA</button>
+          </div>
           <select id="turn-reviews" aria-label="Tour à examiner"></select>
           <div id="turn-review-warning" role="status"></div>
           <div id="turn-review-history" hidden></div>
@@ -223,13 +242,16 @@
         <p id="review-empty">Place le curseur sur une ligne ou sélectionne un passage, puis clique sur + Note.</p>
       </section>
       <section id="editor-action" aria-label="Action IA" hidden>
+        <div id="editor-action-resize" class="resize vertical" role="separator" aria-label="Hauteur du panneau IA" aria-orientation="horizontal" aria-valuemin="15" aria-valuemax="92" aria-valuenow="42" tabindex="0"></div>
         <header>
           <div id="editor-action-tabs" aria-label="Onglets des actions IA"></div>
           <span id="editor-action-title"></span>
           <button id="editor-action-new-question" type="button" title="Nouvelle question dans un onglet" aria-label="Nouvelle question dans un onglet" hidden>+</button>
+          <button id="editor-action-expand" type="button" title="Agrandir le panneau" aria-label="Agrandir le panneau">□</button>
           <button id="editor-action-close" type="button" title="Fermer l’onglet actif" aria-label="Fermer l’action IA">×</button>
         </header>
         <div id="editor-action-result" aria-live="polite" hidden></div>
+        <div class="editor-action-context"><button id="editor-action-context" class="outline" type="button" aria-pressed="false" hidden>Autoriser le contexte complet</button></div>
         <form id="editor-action-form" hidden>
           <input id="editor-action-instruction" aria-label="Modification demandée" placeholder="Qu’est-ce qui doit changer ?" maxlength="2000" required>
           <button id="editor-action-submit" class="primary" type="submit">Proposer</button>
@@ -252,12 +274,22 @@
         </header>
         <form id="thread-group-form" hidden>
           <input id="thread-group-name" aria-label="Nom du groupe" placeholder="Nom du groupe" maxlength="80" required>
+          <textarea id="thread-group-mission" aria-label="Objectif commun" placeholder="Objectif commun (facultatif)" rows="2"></textarea>
           <button class="primary">Créer</button>
         </form>
+        <div id="thread-coordinator-row" class="linked-coordinator" hidden>
+          <select id="thread-coordinator" aria-label="Coordinateur du groupe"></select>
+          <label id="thread-auto-task-control" hidden>
+            <input type="checkbox" id="thread-auto-task">
+            <span id="thread-auto-task-label">Tâches auto</span>
+          </label>
+        </div>
         <nav id="thread-views" aria-label="Vues du groupe" hidden>
           <button data-thread-view="journal" aria-pressed="true" type="button">Journal</button>
           <button data-thread-view="members" aria-pressed="false" type="button">Fils</button>
+          <button data-thread-view="decisions" aria-pressed="false" type="button">Décisions</button>
           <button data-thread-view="archive" aria-pressed="false" type="button">Archives</button>
+          <button id="thread-clear-decisions" type="button" hidden>Vider</button>
         </nav>
         <div id="thread-run" hidden>
           <button id="thread-toggle-run" class="outline" type="button">Pause</button>
@@ -266,6 +298,12 @@
         <div id="thread-feedback" role="status" hidden></div>
         <div id="thread-messages"></div>
         <div id="thread-members-view" hidden>
+          <form id="thread-mission-form">
+            <label for="thread-mission">Objectif commun</label>
+            <textarea id="thread-mission" aria-describedby="thread-mission-hint" rows="3"></textarea>
+            <p id="thread-mission-hint" class="linked-meta">Indique le résultat attendu, le périmètre et les contraintes à transmettre à tous les fils.</p>
+            <button id="thread-save-mission" class="outline">Enregistrer l’objectif</button>
+          </form>
           <button id="thread-link-current" class="outline" type="button">Lier le fil affiché</button>
           <p id="thread-member-hint"></p>
           <form id="thread-existing-form" hidden>
@@ -292,16 +330,19 @@
       <div id="codex" class="agent-body">
         <div class="session-bar">
           <button id="toggle-codex" class="session-icon" type="button" title="Démarrer Codex" aria-label="Démarrer Codex">▶</button>
+          <span id="codex-worktree" class="session-worktree" hidden></span>
           <button id="codex-history-button" class="session-icon" type="button" title="Historique Codex" aria-label="Historique Codex" aria-controls="codex-history" aria-expanded="false" hidden>◷</button>
           <button id="new-codex" class="session-icon" type="button" title="Nouveau fil Codex" aria-label="Nouveau fil Codex" hidden>+</button>
-          <button id="compact-codex" class="session-icon" type="button" title="Compacter le contexte Codex" aria-label="Compacter le contexte Codex" hidden>Compacter</button>
           <button id="codex-diff-button" class="session-icon" type="button" title="Voir le diff de Codex" aria-label="Voir le diff de Codex" hidden>Diff</button>
           <div id="codex-sessions" class="session-tabs" role="group" aria-label="Fils Codex ouverts" hidden></div>
         </div>
         <section class="inline-history" id="codex-history" aria-label="Historique Codex du dossier" hidden>
+          <select id="codex-history-worktree" aria-label="Dossier des fils Codex" hidden></select>
+          <label id="codex-history-exec-label" class="quiet-toggle" hidden><input id="codex-history-exec" type="checkbox"> Couloirs lancés via CLI</label>
           <form id="history-search-form" class="history-search">
             <input id="history-search" type="search" aria-label="Rechercher une session" placeholder="Rechercher dans l’historique">
             <button class="outline" type="submit">Chercher</button>
+            <button id="codex-open-id" class="outline" type="button" hidden>Ouvrir par ID</button>
           </form>
           <label class="quiet-toggle"><input id="history-archived" type="checkbox"> Archivées</label>
           <div id="history-results" class="history-results" aria-live="polite"></div>
@@ -319,13 +360,15 @@
         <form id="prompt-form" class="composer" hidden>
           <textarea id="prompt" rows="2" placeholder="Écrire à Codex…" aria-label="Message à Codex" required></textarea>
           <div class="composer-actions">
-            <span id="codex-state">Prêt</span>
-            <select id="codex-reviewer" class="permission-mode" title="Mode d’autorisation Codex" aria-label="Autorisations Codex">
+            <div id="codex-mode">
+              <select id="codex-reviewer" class="permission-mode" title="Mode d’autorisation Codex" aria-label="Autorisations Codex">
               <option value="user">Me demander</option>
               <option value="auto_review">Smart Allow</option>
               <option value="read-only">Lecture seule</option>
               <option value="workspace-write">Écriture locale sans demande</option>
-            </select>
+              </select>
+            </div>
+            <span id="codex-state">Prêt</span>
             <details id="codex-options" class="agent-settings">
               <summary id="codex-options-summary">Réglages</summary>
               <div class="settings-card">
@@ -340,7 +383,8 @@
                 </div>
               </div>
             </details>
-            <button id="interrupt" hidden type="button">Arrêter</button>
+            <button id="interrupt" class="icon composer-tool" aria-label="Arrêter le tour Codex" title="Arrêter le tour Codex" hidden type="button">■</button>
+            <button id="compact-codex" class="icon composer-tool" type="button" title="Compacter le contexte Codex" aria-label="Compacter le contexte Codex" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18v12H3zM2 4h20v4H2zm10 4v9m0 0h3v-3h-3m0-3h3"/></svg></button>
             <button id="send" class="primary" type="submit">Envoyer <span aria-hidden="true">↑</span></button>
           </div>
         </form>
@@ -423,6 +467,12 @@
     <div class="status-context">
       <button id="status-diagnostics" type="button" aria-label="Afficher les problèmes" hidden></button>
       <button id="status-position" type="button" aria-label="Aller à la ligne" title="Aller à la ligne" hidden></button>
+      <button id="status-eol" type="button" hidden></button>
+      <button id="status-encoding" type="button" hidden></button>
+      <button id="status-indent" type="button" hidden></button>
+      <button id="status-minimap" type="button" aria-pressed="false" hidden>Minicarte</button>
+      <span id="status-memory" hidden></span>
+      <button id="status-terminal-here" type="button" hidden>Terminal ici</button>
       <span id="status-language" hidden></span>
       <select id="status-python-env" aria-label="Environnement Python pour Pyright" hidden></select>
       <span id="status-cell" hidden></span>
@@ -432,6 +482,31 @@
       <button id="line-wrap" type="button" title="Retour à la ligne (Alt+Z)" aria-label="Retour à la ligne" aria-pressed="false" hidden>↵</button>
     </div>
   </footer>
+  <dialog class="result-dialog" id="skills-library" aria-labelledby="skills-title">
+    <header class="dialog-bar">
+      <h2 id="skills-title">Bibliothèque de skills</h2>
+      <form method="dialog"><button class="outline" type="submit">Fermer</button></form>
+    </header>
+    <div class="skill-controls">
+      <select id="skills-list" aria-label="Skill"></select>
+      <button id="skills-import" class="outline" type="button">Importer un SKILL.md</button>
+    </div>
+    <p id="skills-description"></p>
+    <pre id="skills-text"></pre>
+    <div class="skill-controls">
+      <select id="skills-agent" aria-label="Agent destinataire"></select>
+      <button id="skills-insert" class="primary" type="button">Insérer dans le brouillon</button>
+    </div>
+    <p id="skills-message" role="status"></p>
+  </dialog>
+  <aside id="cli-update-notice" aria-labelledby="cli-update-title" hidden>
+    <div role="status">
+      <strong id="cli-update-title">Mises à jour des CLI</strong>
+      <ul id="cli-update-list"></ul>
+    </div>
+    <button id="cli-update-details" class="outline" type="button">Voir les versions</button>
+    <button id="cli-update-dismiss" class="icon" type="button" aria-label="Fermer la notification">×</button>
+  </aside>
   <dialog class="result-dialog" id="git-review-picker" aria-labelledby="git-review-title">
     <header class="dialog-bar"><h2 id="git-review-title">Examiner un commit ou une PR</h2></header>
     <form id="git-review-form">
@@ -453,6 +528,7 @@
   <dialog class="result-dialog" id="shortcuts-dialog" aria-labelledby="shortcuts-title">
     <form id="shortcuts-form">
       <strong id="shortcuts-title">Raccourcis clavier</strong>
+      <input id="shortcuts-filter" type="search" aria-label="Filtrer les raccourcis" placeholder="Filtrer les raccourcis">
       <div id="shortcuts-bindings"></div>
       <output id="shortcuts-error" role="status"></output>
       <div class="entry-actions">
@@ -497,6 +573,24 @@
     <div id="quick-files-state" role="status"></div>
   </dialog>
   <div id="terminal-selection-menu" popover></div>
+  <dialog class="result-dialog executable-actions" id="executable-actions" aria-labelledby="executable-action-title" aria-describedby="executable-action-path">
+    <header>
+      <div>
+        <h2 id="executable-action-title">Fichier exécutable</h2>
+        <strong id="executable-action-name" data-i18n-content></strong>
+        <p id="executable-action-path" data-i18n-content></p>
+      </div>
+    </header>
+    <form method="dialog">
+      <button class="executable-action" type="submit" value="reveal" autofocus>
+        <span><strong>Afficher dans l’Explorateur</strong><small>Ouvre le dossier et sélectionne le fichier.</small></span><span aria-hidden="true">↗</span>
+      </button>
+      <button class="executable-action" type="submit" value="launch">
+        <span><strong>Lancer le programme</strong><small>Windows demande une confirmation.</small></span><span aria-hidden="true">▶</span>
+      </button>
+      <button class="outline executable-cancel" type="submit" value="cancel">Annuler</button>
+    </form>
+  </dialog>
   <dialog class="result-dialog confirmation" id="confirm-action" aria-labelledby="confirm-text">
     <p id="confirm-text"></p>
     <form method="dialog">

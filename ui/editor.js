@@ -1,10 +1,10 @@
 import { autocompletion, closeBrackets, closeBracketsKeymap, completeAnyWord, completionKeymap } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment } from "@codemirror/commands";
-import { bracketMatching, ensureSyntaxTree, foldGutter, foldKeymap, HighlightStyle, indentOnInput, language as activeLanguage, LanguageDescription, syntaxHighlighting } from "@codemirror/language";
+import { addCursorAbove, addCursorBelow, copyLineDown, copyLineUp, cursorMatchingBracket, defaultKeymap, deleteLine, history, historyKeymap, indentWithTab, insertBlankLine, moveLineDown, moveLineUp, selectLine, toggleBlockComment, toggleLineComment } from "@codemirror/commands";
+import { bracketMatching, ensureSyntaxTree, foldAll, foldCode, foldGutter, foldKeymap, HighlightStyle, indentOnInput, language as activeLanguage, LanguageDescription, syntaxHighlighting, unfoldAll, unfoldCode } from "@codemirror/language";
 import { forEachDiagnostic, linter, lintGutter, lintKeymap, openLintPanel } from "@codemirror/lint";
 import { languageFor } from "./language-services.js";
-import { gotoLine, highlightSelectionMatches, search, searchKeymap, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { Compartment, EditorState, RangeSet, StateEffect, StateField, Text } from "@codemirror/state";
+import { gotoLine, highlightSelectionMatches, openSearchPanel, search, searchKeymap, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
+import { Compartment, EditorSelection, EditorState, Facet, RangeSet, StateEffect, StateField, Text } from "@codemirror/state";
 import { EditorView, GutterMarker, crosshairCursor, drawSelection, gutter, highlightActiveLine, highlightActiveLineGutter, hoverTooltip, keymap, lineNumberMarkers, lineNumbers, rectangularSelection } from "@codemirror/view";
 import { languages } from "@codemirror/language-data";
 import { tags } from "@lezer/highlight";
@@ -14,19 +14,70 @@ import { reviewLine } from "./review-notes.js";
 import { secretMask } from "./secret-mask.js";
 import { secretsEnabled } from "./appearance.js";
 import { shortcut } from "./shortcuts.js";
+import { bookmarks } from "./editor-bookmarks.js";
 
 const shortcutKeys = new Compartment();
-function personalizedKeys() {
-  return keymap.of([
-    { key: shortcut("occurrence"), run: selectNextOccurrence, preventDefault: true },
-    { key: shortcut("allOccurrences"), run: selectSelectionMatches, preventDefault: true },
-    { key: shortcut("gotoLine"), run: gotoLine, preventDefault: true },
-  ]);
+const eol = new Compartment();
+const zoom = new Compartment();
+const minimapConfig = new Compartment();
+const zoomStyle = (size) => EditorView.editorAttributes.of({ style: "--svlight-editor-size: " + size + "px" });
+
+export function setZoom(view, size) {
+  view.dispatch({ effects: zoom.reconfigure(zoomStyle(size)) });
+}
+
+export function setEol(view, separator) {
+  view.dispatch({ effects: eol.reconfigure(EditorState.lineSeparator.of(separator)) });
+}
+
+const minimapVersions = new WeakMap();
+export async function setMinimap(view, enabled) {
+  const ticket = (minimapVersions.get(view) || 0) + 1;
+  minimapVersions.set(view, ticket);
+  const extension = enabled ? (await import("./editor-minimap.js")).minimap : [];
+  if (view.dom.isConnected && minimapVersions.get(view) === ticket) {
+    view.dispatch({ effects: minimapConfig.reconfigure(extension) });
+  }
+}
+function insertAbove(view) {
+  const { state } = view;
+  if (state.readOnly) return false;
+  const edit = state.changeByRange(({ head }) => {
+    const line = state.doc.lineAt(head);
+    const indent = /^\s*/.exec(line.text)[0];
+    return { changes: { from: line.from, insert: indent + state.lineBreak }, range: EditorSelection.cursor(line.from + indent.length) };
+  });
+  view.dispatch({ ...edit, scrollIntoView: true, userEvent: "input" });
+  return true;
+}
+
+const symbolCommand = Facet.define({ combine: (values) => values[0] });
+function editorCommands(outline) {
+  const commands = {
+    occurrence: selectNextOccurrence, allOccurrences: selectSelectionMatches, gotoLine,
+    moveUp: moveLineUp, moveDown: moveLineDown, copyUp: copyLineUp, copyDown: copyLineDown,
+    cursorUp: addCursorAbove, cursorDown: addCursorBelow, deleteLine, selectLine,
+    insertAbove, insertBelow: insertBlankLine, lineComment: toggleLineComment, blockComment: toggleBlockComment,
+    matchingBracket: cursorMatchingBracket, fold: foldCode, unfold: unfoldCode,
+    find: openSearchPanel, replace: focusReplace,
+    definition: (view) => navigateSymbol(view, "definition"),
+    implementation: (view) => navigateSymbol(view, "implementation"),
+    references: (view) => navigateSymbol(view, "references"),
+  };
+  if (outline) commands.symbols = outline;
+  return commands;
+}
+function personalizedKeys(outline) {
+  return keymap.of(Object.entries(editorCommands(outline)).map(([id, run]) => ({
+    key: shortcut(id), run, preventDefault: true, scope: id === "replace" || id === "find" ? "editor search-panel" : "editor",
+  })));
 }
 
 export function refreshShortcuts(view) {
-  view.dispatch({ effects: shortcutKeys.reconfigure(personalizedKeys()) });
+  view.dispatch({ effects: shortcutKeys.reconfigure(personalizedKeys(view.state.facet(symbolCommand))) });
 }
+export function setAllFolds(view, fold) { (fold ? foldAll : unfoldAll)(view); }
+export function runEditorShortcut(view, id) { editorCommands(view.state.facet(symbolCommand))[id]?.(view); }
 
 const setBlame = StateEffect.define();
 const blameMarkers = StateField.define({
@@ -163,10 +214,12 @@ export function setLineWrap(view, enabled) {
 }
 
 const theme = EditorView.theme({
-  "&": { color: "var(--text)", backgroundColor: "var(--bg)", fontSize: "13px" },
+  "&": { color: "var(--text)", backgroundColor: "var(--bg)", fontSize: "var(--svlight-editor-size, 13px)" },
   ".cm-scroller": { fontFamily: "Consolas, monospace", lineHeight: "1.6" },
   ".cm-gutters": { backgroundColor: "var(--panel)", color: "var(--muted)", border: "none" },
-  ".cm-activeLine": { backgroundColor: "#20282b" },
+  ".cm-activeLine": { backgroundColor: "var(--editor-active-line)" },
+  ".cm-selectionBackground": { backgroundColor: "var(--editor-selection-inactive)" },
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": { backgroundColor: "var(--editor-selection)" },
   ".cm-activeLineGutter": { backgroundColor: "#263134" },
   ".cm-cursor": { borderLeftColor: "#9de6db" },
   ".cm-panels, .cm-tooltip": { color: "#e5f0f0", backgroundColor: "#242d30", borderColor: "#556b70" },
@@ -246,7 +299,7 @@ const syntaxDiagnostics = [
   lintGutter(),
 ];
 
-export async function createState(title, text, onUpdate) {
+export async function createState(title, text, onUpdate, bookmarkScope) {
   const language = LanguageDescription.matchFilename(languages, title);
   const syntax = await language?.load().catch(() => null);
   const crlf = (text.match(/\r\n/g) || []).length;
@@ -255,18 +308,11 @@ export async function createState(title, text, onUpdate) {
   const lineSeparator = crlf > lineFeed - crlf ? "\r\n" : "\n";
   const languageName = syntax?.language.name;
   const outline = symbolOutline(languageName);
-  const editorKeys = [
-    { key: "Mod-h", run: focusReplace, scope: "editor search-panel", preventDefault: true },
-    { key: "Mod-/", run: toggleComment },
-    { key: "F12", run: (view) => navigateSymbol(view, "definition") },
-    { key: "Mod-F12", run: (view) => navigateSymbol(view, "implementation") },
-    { key: "Shift-F12", run: (view) => navigateSymbol(view, "references") },
-  ];
-  if (outline) editorKeys.push({ key: "Shift-Mod-o", run: outline.open, preventDefault: true });
-  return EditorState.create({
+  const state = EditorState.create({
     doc: lineSeparator === "\r\n" ? normalized.replaceAll("\n", "\r\n") : normalized,
     extensions: [
-      EditorState.lineSeparator.of(lineSeparator),
+      eol.of(EditorState.lineSeparator.of(lineSeparator)), zoom.of([]), minimapConfig.of([]),
+      bookmarkScope ? bookmarks(...bookmarkScope) : [],
       EditorState.allowMultipleSelections.of(true),
       lineNumbers(), reviewMarkers, gitMarkers, blameMarkers, secretMask.extension,
       gutter({ class: "cm-blame-gutter", markers: (view) => view.state.field(blameMarkers) }), lspConfig.of([]), lspDiagnostics, lineWrap.of([]),
@@ -276,17 +322,18 @@ export async function createState(title, text, onUpdate) {
       search({ top: true }), highlightSelectionMatches(),
       autocompletion({ maxRenderedOptions: 12 }),
       EditorState.languageData.of(() => [{ autocomplete: fallbackCompletion }]),
-      shortcutKeys.of(personalizedKeys()),
+      shortcutKeys.of(personalizedKeys(outline?.open)),
       keymap.of([
-        ...editorKeys, ...closeBracketsKeymap, ...completionKeymap, ...searchKeymap, ...foldKeymap,
+        ...closeBracketsKeymap, ...completionKeymap, ...searchKeymap, ...foldKeymap,
         ...historyKeymap, ...lintKeymap, ...defaultKeymap, indentWithTab,
       ]),
       theme, labels, syntaxHighlighting(colors), syntax || [],
-      outline?.extension || [], editorMenu(outline?.open),
+      outline ? [outline.extension, symbolCommand.of(outline.open)] : [], editorMenu(outline?.open),
       diagnosticLanguages.has(languageName) || languageFor(title) ? syntaxDiagnostics : [],
       EditorView.updateListener.of(onUpdate),
     ],
   });
+  return state;
 }
 
 export function setSecretMask(view) {
