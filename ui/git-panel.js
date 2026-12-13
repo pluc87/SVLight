@@ -2,7 +2,7 @@ import { $, element, button, status, report, confirmAction } from "./dom.js";
 import { t } from "./i18n.js";
 import { gitIntegration } from "./git-integration.js";
 
-export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent }) {
+export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent, showExplorer }) {
   const integration = gitIntegration({ api, files, dirty, currentAgent, askAgent, perform });
   let gitRevision = 0;
   let changing = false;
@@ -20,6 +20,10 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
   let repositoryScan;
   let reviewRepository = "";
   let loadingReview = false;
+  repository.onchange = () => {
+    $("git-review-open").disabled = !repository.value && repository.dataset.hasRoot !== "true";
+    showExplorer(repository.value).catch(report);
+  };
   let pickerRevision = 0;
   let prRevision = 0;
   const selectedCommit = () => pullRequest.value.trim() ? "" : commitSha.value.trim() || commits.value;
@@ -143,14 +147,19 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
       return;
     }
     if (revision !== gitRevision) return;
-    const selected = repository.dataset.root === root ? repository.value : "";
+    const selected = repository.dataset.root === root ? repository.value : files.explorerRoot;
     repository.dataset.root = root;
-    repository.replaceChildren(...data.repositories.map((path) => new Option(path || t("Dépôt du dossier"), path)));
-    if (data.repositories.includes(selected)) repository.value = selected;
+    const hasRoot = data.repositories.includes("");
+    repository.dataset.hasRoot = String(hasRoot);
+    const options = data.repositories.map((path) => new Option(path || t("Dépôt du dossier"), path));
+    if (!hasRoot) options.unshift(new Option(t("Tous les fichiers du dossier"), ""));
+    repository.replaceChildren(...options);
+    if (!selected || data.repositories.includes(selected)) repository.value = selected;
+    $("git-review-open").disabled = !repository.value && !hasRoot;
     repository.hidden = data.repositories.length === 1 && data.repositories[0] === "";
     $("git-review-toolbar").hidden = !data.repositories.length;
-    repository.title = t(data.truncated ? "Dépôts trouvés dans la limite de la recherche" : "Dépôt pour la revue Git");
-    repository.setAttribute("aria-label", t("Dépôt pour la revue Git"));
+    repository.title = t(data.truncated ? "Dépôts trouvés dans la limite de la recherche" : "Dépôt Git et explorateur");
+    repository.setAttribute("aria-label", t("Dépôt Git et explorateur"));
     if (!data.repositories.includes("")) {
       if (data.repositories.length) $("changes").replaceChildren(
         element("p", t("Choisis un dépôt pour examiner ses commits."), "group-label"));

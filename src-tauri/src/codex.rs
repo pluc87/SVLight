@@ -454,6 +454,7 @@ impl Codex {
             }
             let result = self.rpc("turn/start", json!({
                 "threadId":thread, "cwd":scratch, "model":model, "approvalPolicy":"never",
+                "effort":request["effort"],
                 "sandboxPolicy":{"type":"readOnly","networkAccess":false},
                 "outputSchema":serde_json::from_str::<Value>(crate::editor_action::SCHEMA).map_err(detail)?,
                 "input":[{"type":"text","text":prompt,"text_elements":[]}]
@@ -871,8 +872,17 @@ impl Codex {
                     Some("contextCompaction") => ("tool", json!("Contexte compacté")),
                     _ => continue,
                 };
+                let image = role == "user"
+                    && item["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            matches!(
+                                part["type"].as_str(),
+                                Some("image" | "localImage" | "local_image")
+                            )
+                        })
+                    });
                 shorten(&mut text, 32_000);
-                if text.as_str().is_some_and(|text| !text.is_empty()) {
+                if image || text.as_str().is_some_and(|text| !text.is_empty()) {
                     let timestamp = item
                         .get("createdAt")
                         .filter(|value| !value.is_null())
@@ -883,7 +893,7 @@ impl Codex {
                                 &turn["completedAt"]
                             }
                         });
-                    messages.push(json!({ "id": item["id"], "role": role, "text": text, "timestamp": timestamp }));
+                    messages.push(json!({ "id": item["id"], "role": role, "text": text, "timestamp": timestamp, "image":image }));
                 }
             }
         }

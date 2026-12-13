@@ -44,6 +44,8 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
     async openExport(name) { await openFile(name); await refreshFiles(); await refreshGit(); } });
   const gitReview = gitReviewView({ api, settings: reviewSettings, scope: reviewScope, trusted: () => workspace()?.trusted });
   let createIn = "";
+  let explorerRoot = "";
+  let treeRevision = 0;
   let draftNumber = 0;
   let watchUpdate = Promise.resolve();
   let registerTimer;
@@ -299,7 +301,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
     await refreshFiles();
     await refreshGit();
     status(t(copy ? "Fichier copié" : "Fichier déplacé") + " · " + destination);
-  });
+  }, () => explorerRoot);
 
   function showFileMenu(event, control, name, directory) {
     event.preventDefault();
@@ -397,7 +399,9 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
   }
 
   async function refreshFiles() {
-    $("files").replaceChildren(await tree());
+    const revision = ++treeRevision;
+    const files = await tree(explorerRoot);
+    if (revision === treeRevision) $("files").replaceChildren(files);
   }
 
   async function createEntry(kind, draft) {
@@ -1009,6 +1013,17 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
       selectFile(id);
     },
     createEntry, newDraft,
+    async setExplorerRoot(name) {
+      if (explorerRoot === name) return;
+      const before = explorerRoot;
+      explorerRoot = createIn = name;
+      try { await refreshFiles(); }
+      catch (error) {
+        if (explorerRoot === name) explorerRoot = createIn = before;
+        throw error;
+      }
+    },
+    get explorerRoot() { return explorerRoot; },
     notebookEvent(event) { notebooks?.event(event); },
     notebookStateChanged() { notebooks?.stateChanged(); },
     notebookRunning() { return notebooks?.running() || false; },

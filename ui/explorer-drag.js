@@ -3,7 +3,7 @@ import { basename, report } from "./dom.js";
 const dragType = "application/x-svlight-file";
 const parent = (name) => name.slice(0, Math.max(0, name.lastIndexOf("/")));
 
-export function explorerDrag(host, changeFile) {
+export function explorerDrag(host, changeFile, root = () => "") {
   let source;
   let highlighted;
   function highlight(target) {
@@ -20,7 +20,7 @@ export function explorerDrag(host, changeFile) {
   function destination(event) {
     if (!source || !source.isConnected || !event.dataTransfer?.types.includes(dragType)) return;
     const row = event.target.closest(".tree-row");
-    const folder = row ? row.dataset.directory : "";
+    const folder = row ? row.dataset.directory : root();
     if (folder === undefined || folder === parent(source.dataset.path)) return;
     return { target: row || host, folder };
   }

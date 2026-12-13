@@ -1,10 +1,11 @@
 import { assignAliases, answerDecision, automaticTasks, automaticWorkerModes, automaticWorkerRequests, canExchange, clearDecisions, createThreadExchange, enroll, initializeExchange, launchWorker, memberKey, missionLimit, pairKey, pendingWorker, retryDelivery, setAutomaticTasks, setCoordinator, setMission, unboundDecision, unlink, workerNames } from "./thread-exchange.js";
 import { t } from "./i18n.js";
+import { missionReviewer } from "./mission-reviewer.js";
 
 const $ = (id) => document.getElementById(id);
 const pageSize = 40;
 
-export function linkedThreads({ scope, current, available, open, openWorker, closeThread, titlesChanged, name, enabled, deliver, busy, dispatchKey, coordinatorPanes, report }) {
+export function linkedThreads({ api, scope, current, available, open, openWorker, closeThread, titlesChanged, name, enabled, deliver, busy, dispatchKey, coordinatorPanes, report }) {
   let selected;
   let view = "journal";
   let creating = false;
@@ -116,6 +117,9 @@ export function linkedThreads({ scope, current, available, open, openWorker, clo
     key, read, mutate, enabled, deliver, busy, dispatchKey, label,
     changed() { refreshRelayBadge(); render(); openAutomaticWorkers(); },
     failed(error) { feedback(error.message, true); report(error); },
+  });
+  const reviewer = missionReviewer({ api, key, read, mutate, enabled, report,
+    changed() { refreshRelayBadge(); render(); wake(); },
   });
 
   function node(tag, text, className) {
@@ -583,6 +587,7 @@ export function linkedThreads({ scope, current, available, open, openWorker, clo
     const group = groups.find((entry) => entry.id === selected) || groups.at(-1);
     const ex = group?.exchange;
     selected = group?.id;
+    reviewer.render(group);
     options($("thread-group"), groups.map((entry) => new Option(entry.name, entry.id)), selected);
     $("thread-group").hidden = !group;
     $("thread-empty-title").hidden = Boolean(group);
@@ -778,7 +783,7 @@ export function linkedThreads({ scope, current, available, open, openWorker, clo
       try { return read().some((group) => group.members.some((item) => item.paused && memberKey(item) === memberKey(member))); }
       catch { return false; }
     },
-    wake() { refreshRelayBadge(); wake(); },
+    wake() { refreshRelayBadge(); wake(); reviewer.tick(); },
     receive: exchange.receive,
   };
 }

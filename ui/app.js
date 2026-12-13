@@ -111,7 +111,7 @@ async function api(route, data) {
 function selectSidebar(panel) {
   sidebar = panel;
   $("layout").classList.remove("sidebar-collapsed");
-  $("sidebar-heading").textContent = { files: workspace?.name || "Fichiers", search: "Recherche", git: "Git",
+  $("sidebar-heading").textContent = { files: (workspace && files.explorerRoot.split("/").at(-1)) || workspace?.name || "Fichiers", search: "Recherche", git: "Git",
     problems: "Problèmes", "file-history": "Historique local" }[panel];
   $("sidebar-heading").toggleAttribute("data-i18n-content", panel === "files" && Boolean(workspace));
   $("sidebar-heading").title = panel === "files" ? workspace?.root || "" : "";
@@ -671,6 +671,10 @@ function quickOpenForPane(id, lookup) {
   queueMicrotask(() => quickOpen.bindMentions(input));
 }
 const git = gitPanel({ api, workspace: () => workspace, files, dirty: dirtyFiles,
+  async showExplorer(repository) {
+    await files.setExplorerRoot(repository);
+    selectSidebar("files");
+  },
   currentAgent: () => activeAgent, askAgent });
 function refreshGit() { return git.refresh(); }
 const reviews = turnReview({ api, enabled: () => Boolean(workspace?.trusted && workspace.gitEnabled),
@@ -739,6 +743,7 @@ const savedLayout = workspaceLayout({
       if (!entry.worktree && entry.panel.current) lastThreads[agent] = entry.panel.current;
     }
     return { files: files.snapshotLayout(), activeAgent, secondaryAgent: agentView.secondary, threads: lastThreads, sidebar,
+      explorerRepository: files.explorerRoot,
       sidebarHidden: layout.classList.contains("sidebar-collapsed"),
       agentsHidden: layout.classList.contains("agents-collapsed"), terminal: !$("terminal-panel").hidden,
       widths: Object.fromEntries(panelWidths.map((name) => [name, parseFloat(getComputedStyle(layout).getPropertyValue("--" + name))])),
@@ -768,6 +773,10 @@ const savedLayout = workspaceLayout({
         item.classList.remove("selected");
         item.setAttribute("aria-pressed", "false");
       }
+    }
+    if (typeof saved.explorerRepository === "string" && saved.explorerRepository) {
+      await files.setExplorerRoot(saved.explorerRepository).catch(console.warn);
+      if (sidebar === "files") $("sidebar-heading").textContent = files.explorerRoot.split("/").at(-1) || workspace.name;
     }
     await files.restoreLayout(saved.files);
   },
@@ -847,7 +856,7 @@ async function deliverLinked(member, text, canStart, stillActive, delivered, sou
 }
 
 const threadPanel = linkedThreads({
-  scope: sessionScope, current: currentConversation, open: openLinkedConversation,
+  api, scope: sessionScope, current: currentConversation, open: openLinkedConversation,
   titlesChanged: () => { for (const agent of Object.keys(agentNames)) agentTabs.render(agent); },
   async closeThread(member) {
     const entry = agentTabs.find(member.agent, member.id);

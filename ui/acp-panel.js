@@ -5,7 +5,7 @@ import { rememberThreadPermission, threadPermission } from "./thread-permissions
 import { agentConnection } from "./agent-connection.js";
 import { agentClipboard } from "./agent-clipboard.js";
 import { composerIndicators } from "./agent-composer.js";
-import { agentImages } from "./agent-images.js";
+import { agentImages, sentImage } from "./agent-images.js";
 import { formatRelayReply, relayMessage } from "./agent-relay.js";
 import { conversationScroll } from "./conversation-scroll.js";
 import { messageTime } from "./message-time.js";
@@ -361,8 +361,9 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     flush();
     working = true;
     if (!relay) pendingPrompt = text;
-    relayReply = { delivered, suppressesUserEcho: relay || key === "vibe" };
-    const sent = relay || key === "vibe" ? block(text || t("Image jointe"), "user", source) : null;
+    relayReply = { delivered, suppressesUserEcho: relay || key === "vibe" || Boolean(image) };
+    const sent = relay || key === "vibe" || image ? block(text, "user", source) : null;
+    if (image) sentImage(sent, image, previewImage);
     render();
     const sessionId = sessions.current;
     let ticket;
@@ -664,7 +665,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     if (key !== "vibe") {
       emptySession = undefined;
       flush();
-      block(text, "user");
+      if (!image) block(text, "user");
     }
     return send(text, false, image, fromComposer);
   }

@@ -8,7 +8,7 @@ import { rememberThreadPermission, threadPermission } from "./thread-permissions
 import { agentConnection } from "./agent-connection.js";
 import { agentClipboard } from "./agent-clipboard.js";
 import { composerIndicators } from "./agent-composer.js";
-import { agentImages } from "./agent-images.js";
+import { agentImages, sentImage } from "./agent-images.js";
 import { formatRelayReply, relayMessage } from "./agent-relay.js";
 import { assistantReplies } from "./agent-replies.js";
 import { conversationScroll } from "./conversation-scroll.js";
@@ -147,7 +147,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     return node;
   }
 
-  function formattedMessage(text, kind, source, timestamp) {
+  function formattedMessage(text, kind, source, timestamp, image) {
     const excerpt = typeof text === "string" ? text.slice(0, 64_000) : "";
     if (kind === "user") {
       const relay = relayMessage(excerpt, source);
@@ -164,6 +164,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
       formatRelayReply(node, excerpt, workspace().root, openReference, id && linkedReply && ((text) => linkedReply(id, text)));
     }
     else node.textContent = excerpt;
+    if (kind === "user" && image) sentImage(node, image, previewImage);
     return node;
   }
 
@@ -351,7 +352,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
         $("older-messages").after(element("p", t("Aperçu allégé pour ce tour volumineux."), "group-label"));
       }
     } else if (!refresh) {
-      const nodes = messages.map(({ text, role, timestamp }) => formattedMessage(text, role, undefined, timestamp));
+      const nodes = messages.map(({ text, role, timestamp, image }) => formattedMessage(text, role, undefined, timestamp, image));
       if (page.condensed) {
         nodes.unshift(element("p", t("Aperçu allégé pour ce tour volumineux."), "group-label"));
       }
@@ -370,19 +371,19 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     const known = new Map(latestCodexHistory.map((entry) => [entry.id, entry]));
     let before = latestCodexHistory.length;
     for (let index = messages.length - 1; index >= 0; index--) {
-      const { id, text, role, timestamp } = messages[index];
-      if (!text?.trim()) continue;
-      const key = id ?? JSON.stringify([role, text]);
+      const { id, text, role, timestamp, image } = messages[index];
+      if (!text?.trim() && !image) continue;
+      const key = id ?? JSON.stringify([role, text, image]);
       const entry = known.get(key);
       if (entry) {
         if (!entry.text.startsWith(text)) {
-          const node = formattedMessage(text, role, undefined, timestamp);
+          const node = formattedMessage(text, role, undefined, timestamp, image);
           entry.node.replaceWith(node);
           Object.assign(entry, { node, text });
         }
         before = latestCodexHistory.indexOf(entry);
       } else {
-        const node = formattedMessage(text, role, undefined, timestamp);
+        const node = formattedMessage(text, role, undefined, timestamp, image);
         const added = { id: key, text, node };
         log.insertBefore(node, latestCodexHistory[before]?.node ?? null);
         latestCodexHistory.splice(before, 0, added);
@@ -769,7 +770,8 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     pendingPrompt = text;
     if (fromComposer) $("prompt").value = "";
     $("codex-options").open = false;
-    const sent = message(text || t("Image jointe"), "user");
+    const sent = message(text, "user");
+    if (image) sentImage(sent, image, previewImage);
     const mode = reviewer.value;
     codexState(true, "Connexion…");
     try {

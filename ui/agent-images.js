@@ -2,6 +2,24 @@ import { button, element, report } from "./dom.js";
 import { t } from "./i18n.js";
 
 const formats = /^image\/(png|jpeg|gif|webp)$/;
+const recentImages = new Map();
+
+export function sentImage(message, image, preview) {
+  const label = "📎 " + t("Image jointe");
+  if (typeof image !== "string" || !preview) {
+    message.append(element("span", label, "message-attachment"));
+    return;
+  }
+  const id = crypto.randomUUID();
+  recentImages.set(id, image);
+  if (recentImages.size > 4) recentImages.delete(recentImages.keys().next().value);
+  const open = button(label, () => {
+    const data = recentImages.get(id);
+    if (data) preview(data);
+    else report(Error(t("L’aperçu de cette image n’est plus en mémoire.")));
+  }, "outline message-attachment");
+  message.append(open);
+}
 
 export function agentImages({ prompt, scope, supported = () => true, available, previewImage, signal }) {
   const attachment = element("div", "", "agent-image");

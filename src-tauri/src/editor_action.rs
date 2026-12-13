@@ -57,6 +57,11 @@ pub fn validate(body: &Value) -> Result<(&str, &str)> {
     {
         return Err("Identifiant de modèle invalide.".into());
     }
+    if let Some(effort) = body["effort"].as_str()
+        && !matches!(effort, "low" | "medium" | "high" | "xhigh")
+    {
+        return Err("Intensité de raisonnement invalide.".into());
+    }
     Ok((prompt, model))
 }
 
@@ -94,6 +99,9 @@ impl EditorRun {
                     "--json-schema",
                     SCHEMA,
                 ]);
+                if let Some(effort) = body["effort"].as_str() {
+                    process.args(["--effort", if effort == "xhigh" { "max" } else { effort }]);
+                }
             }
             "vibe" => {
                 process.args([

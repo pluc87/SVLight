@@ -9,12 +9,13 @@ export function relayMessage(text, source) {
   if (!text.startsWith(header)) return;
   const quoted = /^Message cité de (.+) :\r?\n([^\r\n]+)/m.exec(text);
   const decision = /^Décision émise par Luc :\r?\n([^\r\n]+)/m.exec(text);
+  const review = /^Avis du relecteur :\r?\n([^\r\n]+)/m.exec(text);
   const question = /^Question d’origine de l’agent :\r?\n([^\r\n]+)/m.exec(text);
   const sender = source || quoted?.[1];
-  const fallback = decision ? "Décision de Luc" : "Consigne des fils liés";
+  const fallback = decision ? "Décision de Luc" : review ? "Avis du relecteur" : "Consigne des fils liés";
   const title = sender ? t("Message reçu de") + " " + sender : t(fallback);
   let content = "";
-  try { content = JSON.parse(quoted?.[2] || decision?.[1] || "\"\""); } catch { /* Older prompts may use plain text. */ }
+  try { content = JSON.parse(quoted?.[2] || decision?.[1] || review?.[1] || "\"\""); } catch { /* Older prompts may use plain text. */ }
   let original;
   try { if (question && decision) original = JSON.parse(question[1]); } catch { /* The full prompt remains available. */ }
   const linked = typeof original === "string" && typeof content === "string" && original && content;
