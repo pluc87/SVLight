@@ -1,111 +1,144 @@
 # SVLight
 
-**Un éditeur Windows pour les projets où plusieurs agents écrivent du code et où vous devez relire leurs changements.**
+**Un éditeur Windows pour coordonner plusieurs agents et relire le code qu’ils produisent.**
 
-Si vous utilisez déjà VS Code pour faire travailler plusieurs agents sur un même dépôt, SVLight rassemble le suivi de leurs fils et la revue de leurs changements dans la fenêtre du projet, à côté du code, de Git et du terminal. Les agents utilisent les CLI installées sur votre machine et leurs connexions habituelles.
+Vous confiez le correctif à Codex, les tests à Mistral Vibe et la revue à Claude Code. Chaque conversation a son onglet, à côté du code. Une fois les fils liés, Codex peut transmettre son diagnostic directement à Vibe. Les questions à trancher arrivent dans **Décisions**. Depuis la revue de Claude, un clic suffit pour ouvrir le bloc du diff cité.
 
-## Ce que ça change dans une journée de travail
+[Essayer la démo](#essayer-svlight) · [Fils liés](#fils-liés) · [Revue Git](#revue-git) · [Agents compatibles](#agents-compatibles) · [Mémoire](#mémoire) · [Licence AGPL](LICENSE)
 
-- **Plusieurs agents peuvent avancer dans le même projet.** Confiez l’implémentation à Codex et une relecture à Claude Code. Les deux fils restent accessibles pendant leurs tours. Vous pouvez les relier pour qu’un coordinateur répartisse les tâches et vous soumette les décisions qui bloquent la suite.
-- **Un constat vous ramène au code.** Ouvrez une PR, cliquez sur le bloc cité dans une synthèse et voyez ce qui a changé depuis votre dernière revue. Si deux agents divergent, confrontez leurs analyses sur la même version du diff.
-- **Chaque fenêtre démarre les agents dont elle a besoin.** Vous pouvez les arrêter individuellement, replier l’explorateur ou le chat pour faire de la place au code, puis retrouver les fils ouverts à la réouverture.
+![SVLight affiche la ligne qui supprime le décalage horaire. À droite, Codex montre les deux instants UTC qui correspondent à 02 h 30 à Paris.](docs/screenshots/editor-codex.png)
 
-[**Télécharger pour Windows**](https://github.com/pluc87/SVLight/releases) · [Démarrer](#démarrer) · [Coordonner plusieurs agents](#coordonner-plusieurs-agents) · [Compiler depuis les sources](#compiler-depuis-les-sources) · [AGPL-3.0-or-later](LICENSE)
+*Le 25 octobre 2026 à Paris, il est 02 h 30 deux fois. Dans ce planning, la seconde réservation écrase la première. Vous pouvez [rejouer cet exemple](#essayer-svlight) en local. La pull request et les réponses des agents sont simulées.*
 
-![Explorateur du dépôt planning, éditeur JavaScript et chat Codex avec une image jointe et un tableau](docs/screenshots/editor-codex.png)
+## Pourquoi l’essayer si vous utilisez déjà VS Code ?
 
-## Démarrer
+L’idée de départ était de pouvoir ouvrir cinq dépôts sans démarrer cinq fois les mêmes services. En laissant plusieurs agents travailler en parallèle, on a aussi voulu pouvoir revenir quelques heures plus tard et voir qui attend quoi, ce qui a changé et ce qui reste à relire.
 
-1. Téléchargez `svlight.exe` et `SHA256SUMS.txt` depuis une [version publiée](https://github.com/pluc87/SVLight/releases). Comparez l’empreinte obtenue avec `Get-FileHash .\svlight.exe -Algorithm SHA256`. Le binaire Windows est fourni sans signature.
-2. Ouvrez un dossier depuis la barre d’activité. En **mode restreint**, vous pouvez lire, chercher et modifier les fichiers. Validez la confiance du dossier pour utiliser Git, ouvrir un terminal ou démarrer un agent.
-3. Ouvrez **Compte et profil** pour trouver l’installation officielle de votre CLI. Sélectionnez son onglet et cliquez sur **▶**. Les CLI gardent leurs propres connexions et abonnements.
-4. Si vous avez plusieurs projets ouverts, chaque fenêtre garde son dossier, son profil et ses agents. Au redémarrage, SVLight retrouve les fils ouverts des dossiers récents de confiance. Les identifiants sont sauvegardés sur disque par dossier et profil. SVLight vérifie cette sauvegarde toutes les quinze secondes et la met à jour à la fermeture.
+- **Par fenêtre**, vous choisissez le profil et les agents à démarrer ou à arrêter. Plusieurs fils du même agent peuvent travailler en parallèle. Masquer le panneau libère de la place sans interrompre les tâches.
+- **Dans chaque groupe**, le journal indique à qui le coordinateur a confié un travail, si le message est encore en file et si une réponse est arrivée. Vous pouvez déplier un échange pour le lire en entier.
+- **Par pull request**, vous marquez la version que vous avez relue. Au passage suivant, SVLight montre les blocs qui ont changé depuis, même si leur numéro de ligne a bougé.
 
-## Travailler avec les agents
+Vous retrouverez l’explorateur, les onglets, le terminal et les raccourcis courants de VS Code. **SVLight ne charge pas les extensions VS Code.** Si vous dépendez d’une extension métier, vous pouvez garder votre environnement habituel et essayer SVLight sur une revue de PR.
 
-| Agent | Pour démarrer |
+## Fils liés
+
+Dans le planning de l’exemple, l’import coupe la date après les minutes. Les deux réservations ont alors la même clé, `2026-10-25T02:30`. Vous hésitez encore à modifier le format d’export utilisé par vos clients. Pour avancer sur l’import pendant ce temps, donnez un périmètre précis au groupe.
+
+> Conserver les deux réservations de 02 h 30 à l’import. Ajouter un test qui reproduit la perte de données. Garder le format d’export actuel jusqu’à ma décision.
+
+1. Ouvrez deux conversations dans le même dossier et le même profil. Cliquez sur l’icône de chaîne **Fils liés**, nommez le groupe et renseignez son **Objectif commun**.
+2. Dans **Fils**, cliquez sur **Lier le fil affiché** et ajoutez l’autre conversation. SVLight envoie à chacun l’objectif, la liste des participants et les consignes pour échanger.
+3. Désignez le **coordinateur**. Il peut transmettre un diagnostic, attribuer une tâche à un fil existant ou demander l’ouverture d’un nouvel onglet Codex, Vibe ou ZCode. Vous pouvez écrire directement dans cet onglet.
+4. Dans **Décisions**, approuvez la tâche de test ou répondez à la question sur l’export avec `Ctrl+Entrée`. SVLight renvoie la réponse avec la question d’origine. Le coordinateur peut actualiser ou retirer une question devenue obsolète.
+
+| Le relecteur repère un oubli | Le coordinateur propose un test |
 | --- | --- |
-| **Codex** | Installez la CLI Codex. SVLight peut aussi utiliser le binaire fourni par l’extension VS Code. Choisissez le modèle, l’intensité et le mode d’autorisation dans le chat. |
-| **Claude Code** | Installez l’adaptateur `claude-agent-acp`. Pour un build depuis les sources, `npm.cmd run claude:install` installe l’adaptateur épinglé par le projet. |
-| **Mistral Vibe** | Installez `vibe-acp`. SVLight ouvre l’autorisation Mistral quand l’adaptateur propose la connexion navigateur. |
-| **OpenCode** | Installez `opencode`. SVLight peut ouvrir sa conversation structurée ou le terminal dédié. |
-| **ZCode** | Installez `zcode`. La connexion Z.ai passe par le navigateur et revient au même fil avec le brouillon si une reconnexion est nécessaire. |
+| ![Claude Code vérifie le plan toutes les six heures et suggère de réimporter le même CSV.](docs/screenshots/mission-reviewer.png) | ![Le panneau Décisions sépare la tâche proposée à FIL-2 et la question du format d’export.](docs/screenshots/decisions.png) |
 
-Chaque agent peut avoir plusieurs fils dans la même fenêtre. Ouvrez un autre onglet pendant qu’un tour tourne, puis revenez quand vous le voulez. Double-cliquez sur un onglet pour le renommer. `Ctrl+Alt+B` masque le panneau des agents sans arrêter leurs processus. Vous pouvez aussi afficher deux agents côte à côte.
+### Qui peut lancer quoi ?
 
-Dans le chat, `Entrée` envoie et `Maj+Entrée` ajoute une ligne. Les réponses affichent les tableaux Markdown, les liens vers les fichiers et les blocs de code. Les blocs se copient ou se collent dans le terminal. Avec un agent compatible, une image jointe s’affiche dans le message. Les actions d’éditeur peuvent également expliquer une sélection ou relire un passage avec un agent et un modèle configurés séparément.
+Un **relais** transmet une information. Pour demander à Vibe d’écrire le test, le coordinateur lui attribue une **tâche**. Par défaut, vous validez cette attribution. Si Vibe est occupé, le message attend la fin de son tour. En cas d’échec, vous pouvez le remettre en file depuis le **Journal**.
 
-**Compte et profil** affiche la version installée et signale les mises à jour disponibles. **Mettre à jour** apparaît quand SVLight reconnaît le canal d’installation. Les variables `VSLIGHT_CODEX`, `VSLIGHT_CLAUDE_ACP`, `VSLIGHT_VIBE_ACP`, `VSLIGHT_OPENCODE` et `VSLIGHT_ZCODE` permettent de désigner des exécutables hors du dossier de travail.
+Avec **Tâches auto**, le coordinateur distribue les tâches aux fils du groupe sans attendre votre validation. Il peut aussi ouvrir automatiquement un premier fil de chaque type pris en charge. Les ouvertures suivantes demandent votre accord. Changer de coordinateur désactive cette option. À la fin du travail, le coordinateur peut proposer de **fermer et délier** un fil. Vous validez sa fermeture et gardez son historique.
 
-## Coordonner plusieurs agents
+Le **relecteur de mission** confronte le plan à l’objectif, aux derniers commits et aux échanges récents. Par exemple, il peut relever que le test couvre le changement d’heure mais oublie le cas où le même fichier est importé deux fois. Il peut aussi conclure qu’il n’y a rien à lancer.
 
-1. Dans **Fils liés**, créez un groupe et indiquez le résultat attendu, les dépôts concernés et les contraintes. Ajoutez vos conversations et désignez le **coordinateur**.
-2. Le coordinateur découpe le travail et adresse les tâches aux couloirs. Le journal garde la trace des remises et des réponses. Les messages attendent quand le destinataire est déjà occupé.
-3. **Décisions** rassemble ce qui requiert votre réponse. Une question peut être mise à jour ou retirée. Répondez depuis la carte avec `Ctrl+Entrée`. Pendant l’attente, le coordinateur peut proposer un travail indépendant dont les prérequis sont déjà remplis.
-4. À la fin d’un lot, le coordinateur peut proposer **Fermer et délier**. La validation ferme l’onglet et retire le fil du groupe quand il n’a plus de travail ou de relais en attente. L’historique de la conversation est conservé.
+Pour l’activer, donnez-lui un mandat et choisissez son agent, son modèle et son effort de raisonnement. Tant que le projet reste ouvert et le groupe actif, il intervient toutes les six heures par défaut. Vous pouvez régler l’intervalle de 1 à 168 heures ou cliquer sur **Relire maintenant**.
 
-### Faire relire le plan
+En mode **Conseil**, vous décidez de transmettre son avis. En **Relance automatique**, l’avis arrive directement au coordinateur. Les tâches proposées en réponse passent toujours par **Décisions**, même avec **Tâches auto**.
 
-Le **relecteur de mission** intervient à la fréquence que vous fixez, six heures par défaut. Donnez-lui un mandat, choisissez son agent, son modèle et son intensité. Il examine l’objectif, les travaux enregistrés, les questions ouvertes et les résultats disponibles. Il peut signaler une piste oubliée ou expliquer qu’il n’y a rien à lancer.
+## Revue Git
 
-| Mode | Ce qui se passe |
-| --- | --- |
-| **Conseil** | L’avis reste dans le panneau. Vous choisissez de le transmettre au coordinateur. |
-| **Relance automatique** | À chaque échéance, SVLight transmet l’avis au coordinateur. Les tâches qui en résultent sont proposées dans **Décisions**. |
+Dans **Git → Revue Git…**, choisissez un commit ou une pull request. La **Vue d’ensemble** donne la liste des changements par thème. La **Revue guidée** ouvre un fichier à la fois, des contrats et de la configuration jusqu’aux tests et à la documentation. **Diff complet** rassemble les modifications dans une même vue.
 
-Le coordinateur garde la responsabilité du plan et de l’affectation des tâches. Le relecteur prépare l’analyse et s’arrête après son compte rendu. Par exemple, il peut relever qu’un test sur le passage à l’heure d’hiver peut avancer pendant que vous arbitrez le format d’export. **Relire maintenant** déclenche une revue hors calendrier.
+![Revue guidée de la PR de démonstration. La synthèse de Claude Code renvoie au bloc où Date.parse remplace la date tronquée.](docs/screenshots/revue-git.png)
 
-![Fils liés avec un coordinateur Codex et une relecture Claude Code configurée toutes les six heures](docs/screenshots/mission-reviewer.png)
+Le test compte les réservations. Il passerait aussi si elles s’affichaient dans le mauvais ordre. Voici une question à noter sous le bloc concerné.
 
-*Les captures utilisent un projet et des conversations de démonstration.*
+> Si on inverse les deux lignes du CSV, le créneau de 00 h 30 UTC s’affiche-t-il toujours avant celui de 01 h 30 UTC ?
 
-## Relire le code et gérer Git
+- **Annoter le changement.** Cliquez sur **Commenter le diff**. La note reste sous le bloc pendant la session, hors du fichier source. Pour la conserver ou la partager, utilisez **Exporter en Markdown**.
+- **Demander un second avis.** Dans **Synthèses IA → Nouvelle analyse…**, choisissez un autre agent, un angle de relecture et éventuellement un skill. **Comparer deux analyses** distingue les désaccords, les constats communs et les points relevés par un seul agent. **Voir le bloc** ouvre le passage cité.
+- **Revenir après une correction.** Dans **Depuis la dernière revue**, cliquez sur **Marquer cette version comme relue**. À la réouverture de la PR, retrouvez les blocs modifiés et les fichiers ajoutés ou retirés du diff. Les synthèses sont conservées localement par profil, version du diff et niveau de détail.
 
-- **Travailler dans un dossier multi-dépôts.** Le sélecteur Git repère les dépôts sous le dossier ouvert. Choisissez-en un pour afficher son arborescence et parcourir ses commits ou ses PR.
-- **Examiner une version.** Ouvrez **Revue Git** et choisissez un commit ou une PR. Le diff propose trois niveaux de lecture. Sur une PR, **Marquer cette version comme relue** enregistre un point de comparaison. À la prochaine ouverture, vous voyez les fichiers entrés ou sortis du diff et les blocs révisés.
-- **Faire une deuxième lecture.** Choisissez un autre agent, un angle de relecture et éventuellement un skill de la bibliothèque. Les synthèses restent disponibles par profil, version du diff et niveau de détail. Les constats peuvent ouvrir directement le bloc cité. **Comparer deux analyses** distingue les désaccords explicites, les points communs et les points relevés par un seul agent.
-- **Préparer et intégrer une modification.** Pour le dépôt ouvert comme dossier de travail, le panneau Git affiche l’index et le diff de travail. Vous pouvez indexer un fichier ou un bloc, committer, changer de branche, faire un pull ou un push. Ouvrez un sous-dépôt dans sa propre fenêtre pour y effectuer ces opérations. Les worktrees permettent d’isoler des lots en parallèle.
-- **Annoter sans modifier le code.** Ajoutez une note sur une ligne ou sur un bloc du diff, posez une question à l’agent et exportez les notes en Markdown.
+Les revues de PR utilisent la commande `gh` connectée à GitHub et le dépôt configuré sur `origin`. Sur un gros changement, l’agent reçoit une sélection d’extraits, y compris en mode **Diff complet**.
 
-Les listes et diffs de PR GitHub utilisent `gh` et le dépôt configuré sur `origin`.
+### Avant même le commit
 
-## Éditer, explorer et exécuter
+**Git → Revue** montre les modifications observées pendant un tour d’agent. Vous pouvez accepter ou annuler les changements par fichier ou par bloc. Si deux agents écrivent au même endroit, la période d’observation ne suffit pas à identifier l’auteur. Pour séparer leurs modifications, utilisez **Worktrees → Lancer dans un worktree**.
 
-| Fonction | Ce que vous pouvez faire |
-| --- | --- |
-| **Explorateur et éditeur** | Ouvrir rapidement un fichier, déplacer un fichier par glisser-déposer, le copier avec `Ctrl` ou comparer deux fichiers côte à côte. Si un fichier ouvert change sur disque, SVLight recharge la version propre ou signale le conflit avec les modifications locales. |
-| **Navigation** | Chercher dans le projet, suivre une définition et afficher les diagnostics avec les serveurs LSP installés. Python peut utiliser le `.venv` du projet. |
-| **Markdown et Jupyter** | Prévisualiser les tableaux et diagrammes Mermaid. Ouvrir et modifier un notebook, relire son diff cellule par cellule et exécuter les cellules avec un noyau compatible. |
-| **Terminal** | Ouvrir un PowerShell dans le dossier, coller une commande proposée dans un chat ou envoyer une sélection du terminal à un agent. |
+Avec plusieurs dépôts sous le même dossier, le sélecteur Git change l’arborescence et le dépôt à examiner. Pour indexer un bloc, générer un message à partir des changements indexés, changer de branche, faire un pull ou un push, ouvrez le dépôt concerné comme dossier de travail.
 
-Quelques raccourcis pour commencer :
+## Essayer SVLight
 
-| Action | Raccourci Windows |
-| --- | --- |
-| Ouvrir un fichier par son nom | `Ctrl+P` |
-| Chercher dans le projet | `Ctrl+Maj+F` |
-| Afficher l’aperçu Markdown | `Ctrl+Maj+V` |
-| Afficher ou masquer le panneau agents | `Ctrl+Alt+B` |
-| Ouvrir la palette de commandes | `Ctrl+Maj+P` |
+La démo permet de relire le correctif des captures **sans compte IA ni connexion à GitHub** une fois SVLight compilé.
 
-## Architecture et mémoire
+### Compiler sous Windows
 
-SVLight utilise **Rust et Tauri 2** pour le cœur et **WebView2** pour la fenêtre Windows. L’éditeur, le terminal et les agents se chargent à la demande. Les fils d’une même fenêtre partagent la WebView. Le nombre d’agents structurés actifs est limité à dix par fenêtre.
-
-Un relevé historique a mesuré **264,1 Mio** de mémoire privée résidente en médiane sur six lancements Windows, avec un dépôt ouvert, le terminal replié et les agents arrêtés. Ce chiffre donne un repère pour le repos. Une comparaison avec **VS Code** doit mesurer le même dépôt, les mêmes fichiers et le même nombre de sessions actives, en incluant les processus enfants dans les deux cas.
-
-## Compiler depuis les sources
-
-Sur Windows, installez WebView2, **Node.js 22.12 ou plus**, Rust avec la cible MSVC et les outils de compilation Visual Studio C++. À la racine du dépôt, lancez :
+Prévoyez Git, WebView2, Node.js 22.12 ou plus récent, Rust pour MSVC et les outils de compilation Visual Studio C++. Téléchargez les sources de la branche qui contient ce README, puis ouvrez PowerShell à la racine du dépôt.
 
 ```powershell
 npm.cmd ci --ignore-scripts
 npm.cmd run desktop:build
-& .\src-tauri\target\release\svlight.exe
 ```
 
-Pour utiliser Claude Code, lancez également `npm.cmd run claude:install`. Pour exécuter des notebooks, installez **Python 3.11 ou plus**, `jupyter_client` et le noyau requis, par exemple `ipykernel`. Pour le LSP, installez le serveur de votre langage et démarrez-le avec le bouton **LSP**.
+### Rejouer le bug du planning
+
+Le [script de démonstration](docs/demo-planning.mjs) crée un dépôt Git dans un nouveau dossier temporaire, avec deux commits locaux. Le premier contient le bug. Le second apporte le correctif et un test.
+
+```powershell
+$planning = node .\docs\demo-planning.mjs
+& .\src-tauri\target\release\svlight.exe $planning
+```
+
+1. En **mode restreint**, ouvrez `octobre.csv`. Les deux lignes ne diffèrent que par leur décalage horaire.
+2. Cliquez sur **Faire confiance au dossier…** pour activer Git, le terminal et les agents. Dans **Git → Revue Git…**, sélectionnez le commit **Conserver les deux créneaux de 02 h 30** puis **Voir dans l’éditeur**.
+3. Ouvrez `creneaux.js` puis `creneaux.test.js` dans la revue. Dans le terminal intégré, lancez `node --test`. Le test passe. Pour prolonger l’exercice, ajoutez un test qui inverse les deux lignes et vérifie l’ordre des réservations.
+
+Pour travailler sur votre propre dépôt, ouvrez son dossier avec `Ctrl+K` puis `Ctrl+O`. Vous pouvez aussi lancer `svlight.exe` en lui passant le chemin du projet.
+
+### Demander une première analyse
+
+Dans **Compte et profil**, sélectionnez votre outil et vérifiez sa version. **Installation officielle…** vous guide si la commande manque. Cliquez sur le logo de l’agent puis sur **▶**. Dans le projet de démonstration, essayez cette demande.
+
+> Retrouve le test qui couvre la fonction `importer` de `creneaux.js`. Cite le fichier de test et la ligne, puis donne-moi un cas où le test passerait malgré un résultat incorrect. Ne modifie rien.
+
+## Agents compatibles
+
+SVLight utilise vos outils en ligne de commande, avec leurs comptes et abonnements. Le contenu envoyé à un agent peut être transmis au fournisseur du modèle. Les cinq outils disposent d’un chat. Les synthèses de revue Git et la relecture de mission sont disponibles avec Codex, Claude Code, Mistral Vibe et OpenCode.
+
+| Agent | Installation et connexion |
+| --- | --- |
+| Codex | SVLight cherche `codex`, puis le binaire fourni par l’extension VS Code. Le chat propose le modèle, l’intensité, la compaction et les autorisations, dont Smart Allow. |
+| Claude Code | Depuis le dépôt SVLight, `npm.cmd run claude:install` installe l’adaptateur `claude-agent-acp`. Les analyses de diff utilisent la commande `claude`. |
+| Mistral Vibe | Le chat utilise `vibe-acp` et ouvre le navigateur si l’adaptateur propose cette connexion. Les analyses de diff utilisent `vibe`. |
+| OpenCode | La commande `opencode` donne accès au chat graphique et au terminal dédié. |
+| ZCode | La connexion de `zcode` à Z.ai passe par le navigateur. Le brouillon reste disponible en cas de reconnexion. |
+
+**Compte et profil** signale les nouvelles versions et propose **Mettre à jour** quand le canal d’installation est reconnu. Pour indiquer un exécutable hors du dossier de travail, utilisez `VSLIGHT_CODEX`, `VSLIGHT_CLAUDE_ACP`, `VSLIGHT_VIBE_ACP`, `VSLIGHT_OPENCODE` ou `VSLIGHT_ZCODE`.
+
+## Dans l’éditeur
+
+| Pour… | Geste |
+| --- | --- |
+| Trouver un fichier ou une commande | `Ctrl+P` ouvre la recherche de fichiers, `Ctrl+Maj+P` la palette de commandes et `Ctrl+Maj+F` la recherche dans le projet. |
+| Faire de la place au code | `Ctrl+Alt+B` masque les agents sans arrêter leurs processus. Vous pouvez aussi afficher deux fichiers ou deux agents côte à côte. |
+| Poser une question sur du code | Sélectionnez un passage et ouvrez les actions IA avec `Ctrl+.`. Chaque question a son onglet et accepte des précisions. |
+| Échanger avec un agent | `Entrée` envoie, `Maj+Entrée` ajoute une ligne. Joignez une image si le modèle le permet, envoyez une sélection du terminal à l’agent ou collez une commande du chat dans PowerShell. |
+| Lire une note ou un notebook | `Ctrl+Maj+V` affiche l’aperçu Markdown avec les tableaux et les diagrammes Mermaid. Les notebooks Jupyter s’éditent, s’exécutent et se comparent cellule par cellule. |
+
+Quand un agent modifie un fichier ouvert, SVLight le recharge si votre copie est intacte. Si vous avez aussi des modifications, vous pouvez comparer les deux versions avant d’enregistrer.
+
+Pour les diagnostics et la navigation, installez le serveur de langage du projet et activez **LSP**. Pour exécuter des cellules avec Python 3.11 ou plus récent, installez `jupyter_client` et `ipykernel` dans l’environnement choisi. Dans un dossier de confiance, vous pouvez sélectionner le `.venv` du projet.
+
+## Mémoire
+
+Le cœur de SVLight utilise Rust et Tauri 2. Les onglets d’une fenêtre partagent une seule WebView2. L’éditeur CodeMirror et le terminal xterm.js se chargent à la demande. Une fenêtre accepte jusqu’à **dix sessions d’agents actives**. Les autres fenêtres ont leur propre limite.
+
+SVLight sauvegarde les identifiants des fils ouverts par dossier et par profil, à chaque changement, toutes les quinze secondes et à la fermeture. À la réouverture, la reprise des messages dépend de l’historique disponible auprès de chaque outil.
+
+Un relevé du 27 novembre 2026 donne **264,1 Mio** de mémoire privée résidente en médiane sur six lancements Windows, de 253,4 à 293,1 Mio. La mesure inclut SVLight et ses processus WebView2 huit secondes après l’ouverture d’un dépôt, avec un profil neuf, en mode restreint, terminal replié et agents arrêtés. Nous n’avons pas de mesure comparable de VS Code avec les mêmes fichiers et les mêmes agents actifs.
 
 ## Licence
 
-SVLight est distribué sous [GNU AGPL v3 ou ultérieure](LICENSE). Les CLI, adaptateurs, dépendances et logos gardent leurs propres licences ou conditions.
+SVLight est distribué sous [GNU AGPL v3 ou ultérieure](LICENSE). Les outils tiers, leurs logos et leurs dépendances conservent leurs licences respectives.
