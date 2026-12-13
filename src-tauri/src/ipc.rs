@@ -57,6 +57,8 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
     let privileged = workspace_operation(route)
         || match route.split_once('/') {
             Some(("agent", "tab/open" | "tab/close" | "tab/request")) => true,
+            Some(("workspace", "restore")) => true,
+            Some(("conversations", "load" | "save")) => true,
             Some(("profile", action)) => {
                 matches!(
                     action,
@@ -81,6 +83,7 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
                     | "prepare-thread"
                     | "worktrees"
             ),
+            Some(("vibe", "authenticate")) => true,
             Some(("claude" | "vibe" | "opencode" | "zcode", action)) => matches!(
                 action,
                 "start"
@@ -111,7 +114,9 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
                     | "staged"
                     | "gutter"
                     | "hunk"
+                    | "repositories"
                     | "commits"
+                    | "pull-requests"
                     | "review"
                     | "worktree/create"
                     | "worktree/open"
@@ -227,7 +232,12 @@ mod tests {
             "tasks/list",
             "tasks/run",
             "tasks/cancel",
+            "git/repositories",
+            "workspace/restore",
+            "conversations/load",
+            "conversations/save",
             "git/commits",
+            "git/pull-requests",
             "git/review",
             "git/blame",
             "git/cherry-pick",
@@ -252,6 +262,7 @@ mod tests {
             "codex/prepare-thread",
             "codex/worktrees",
             "agent/tab/open",
+            "vibe/authenticate",
             "agent/tab/close",
             "agent/tab/request",
             "codex/usage",

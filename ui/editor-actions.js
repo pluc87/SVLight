@@ -77,9 +77,12 @@ export function editorActions({ api, addToChat, apply, status }) {
     if ([...$("agent").options].some((option) => option.value === preferred)) $("agent").value = preferred;
   } catch {}
   const tool = () => $("agent").value;
-  const modelKey = () => tool() === "codex" ? settingKey : settingKey + ":" + tool();
+  const modelKey = (agent = tool()) => agent === "codex" ? settingKey : settingKey + ":" + agent;
+  function modelPreference(agent) {
+    try { return localStorage.getItem(modelKey(agent)) || ""; } catch { return ""; }
+  }
   function showModelPreference() {
-    try { $("model").value = localStorage.getItem(modelKey()) || ""; } catch { $("model").value = ""; }
+    $("model").value = modelPreference();
   }
   showModelPreference();
   $("model").onchange = () => {
@@ -371,7 +374,7 @@ export function editorActions({ api, addToChat, apply, status }) {
     get running() { return Boolean(activeRuns); },
     close,
     models,
-    settings: () => ({ agent: tool(), model: $("model").value.trim() }),
+    settings: (agent = tool()) => ({ agent, model: (agent === tool() ? $("model").value : modelPreference(agent)).trim() }),
     explainDiff(name, source, summary = false, loadFull = () => source) {
       const text = source.text.slice(0, 18_000);
       const target = addTab({

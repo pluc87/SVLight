@@ -20,6 +20,37 @@ export function fileReference(value) {
   return { name, line: Number(sourceLine) || 0, column: Number(column) || 1 };
 }
 
+export function editorCommandReferences(text) {
+  const variables = new Map();
+  const references = new Map();
+  for (const line of text.split(/\r?\n/)) {
+    const assignment = /^\s*\$([a-z_]\w*)\s*=\s*(.*?)\s*$/i.exec(line);
+    if (assignment) {
+      const key = assignment[1].toLowerCase();
+      const literal = /^(?:'([^']+)'|"([^"$`]+)")$/.exec(assignment[2]);
+      if (literal) variables.set(key, literal[1] || literal[2]);
+      else variables.delete(key);
+      continue;
+    }
+    const command = /^\s*code(?:\.(?:cmd|exe))?\s+(?:-g|--goto)\s+(?:"([^"]+)"|'([^']+)'|([^\s"';&|<>]+))\s*$/i.exec(line);
+    if (!command) continue;
+    let target = command[1] || command[2] || command[3];
+    if (!command[2]) {
+      const variable = /^\$([a-z_]\w*)([/\\].+)$/i.exec(target);
+      if (variable) {
+        const folder = variables.get(variable[1].toLowerCase());
+        if (!folder || /[$`]/.test(variable[2])) continue;
+        target = folder.replace(/[/\\]+$/, "") + variable[2];
+      } else if (/[$`]/.test(target)) continue;
+    }
+    const reference = fileReference(target);
+    if (!reference) continue;
+    references.set(JSON.stringify(reference), reference);
+    if (references.size === 20) break;
+  }
+  return [...references.values()];
+}
+
 export function appendReferences(node, text, open) {
   let offset = 0;
   for (const match of text.matchAll(references)) {

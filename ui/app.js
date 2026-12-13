@@ -23,6 +23,7 @@ import { threadParticipants } from "./thread-participants.js";
 import { subagents } from "./subagents.js";
 import { agentLayout } from "./agent-layout.js";
 import { conversationTabs } from "./conversation-tabs.js";
+import { activeConversations, projectsWithActiveConversations } from "./active-conversations.js";
 import { agentUsage } from "./agent-usage.js";
 import { editorPanels } from "./editor-panels.js";
 import { initAppearance } from "./appearance.js";
@@ -33,6 +34,7 @@ import { bindShortcuts, editorShortcutIds, initShortcuts, shortcut } from "./sho
 let workspace;
 bindWebLinks(api);
 let switchingWorkspace = false;
+let restoringConversations = true;
 let sidebar = "files";
 let activeAgent = "codex";
 const terminalModes = new Set();
@@ -127,6 +129,7 @@ const { terminals, detailedAgents, startTerminal, removeTerminal, closeTerminal,
 
 function renderAgents() {
   savedLayout.schedule();
+  if (workspace?.trusted && !switchingWorkspace) savedConversations.save();
   threadPanel.render();
   queueMicrotask(syncLinkedParticipants);
   childPanel.render();
@@ -240,6 +243,7 @@ async function start() {
     savedLayout.save();
     switchingWorkspace = true;
     try {
+      await checkpointConversations();
       await api("window/close", {});
     } catch (error) {
       switchingWorkspace = false;
@@ -292,6 +296,13 @@ async function start() {
     }
   });
   workspace = await api("info");
+  const projectName = $("status-workspace");
+  projectName.hidden = !workspace;
+  if (workspace) {
+    projectName.textContent = workspace.name;
+    projectName.title = workspace.root;
+    projectName.onclick = () => selectSidebar("files");
+  }
   selectSidebar(sidebar);
   $("admin-terminal").hidden = workspace?.platform !== "windows";
   $("review-toggle").disabled = !workspace;
@@ -307,6 +318,15 @@ async function start() {
     updateTrust(workspace.trusted);
     await refreshFiles();
     await savedLayout.load();
+    if (workspace.trusted && !workspace.initialAgent) {
+      if (getCurrentWindow().label === "main") {
+        const projects = [...projectsWithActiveConversations()].filter((path) => path !== workspace.root);
+        const recent = await api("workspace/recent").catch(() => []);
+        const paths = recent.filter(({ path }) => projects.includes(path)).map(({ path }) => path);
+        api("workspace/restore", { paths }).catch(report);
+      }
+      await savedConversations.load(Object.entries(lastThreads).map(([agent, id]) => ({ agent, id, selected: true })));
+    } else savedConversations.track();
     if (workspace.initialReference) await files.revealReference(workspace.initialReference).catch(report);
     if (workspace.trusted && Object.hasOwn(agentNames, workspace.initialAgent)) {
       agentView.selectPrimary(activeAgent, workspace.initialAgent);
@@ -323,6 +343,7 @@ async function start() {
     $("files").append(element("p", "Choisis un dossier de travail.", "group-label"));
     $("changes").append(element("p", "Choisis un dossier de travail.", "group-label"));
   }
+  restoringConversations = false;
   threadPanel.wake();
   renderAgents();
   profiles.checkForUpdates();
@@ -441,6 +462,7 @@ async function openWorkspace(path) {
   $("open-workspace").disabled = true;
   try {
     savedLayout.save();
+    await checkpointConversations();
     if (await api("workspace/open", path ? { path } : {})) {
       switchingWorkspace = true;
       location.reload();
@@ -511,6 +533,7 @@ for (const key of ["opencode", "claude", "zcode"]) {
 const usageButtons = new Map();
 const agentTabs = conversationTabs({
   api, reveal: revealConversation, changed: renderAgents,
+  scope: sessionScope, linkedNumbers: (agent) => threadPanel.numbers(agent),
   mounted(agent, body) {
     childPanel.mount(agent, body);
     const usage = usageButtons.get(agent);
@@ -537,6 +560,7 @@ const acpPanels = new Map(["vibe", "opencode", "claude", "zcode"].map((key) => {
     lookup,
     key, name: key === "vibe" ? "Vibe" : agentNames[key],
     report, root: () => workspace.root, sessionScope, canUseTerminal: () => key === "zcode" || !profiles.active, openTerminal,
+    connectZCode: () => profiles.connectZCode(),
     pasteCommand: terminal.pasteCommand,
     openReference: (...args) => files.openReference(...args), changed: renderAgents,
     withMentions: (text) => quickOpen.withMentions(text), previewImage: (data) => files.previewClipboardImage(data),
@@ -544,6 +568,7 @@ const acpPanels = new Map(["vibe", "opencode", "claude", "zcode"].map((key) => {
     modelsChanged: (agent, models) => quickActions.models(agent, models),
     turnFinished: () => { markTurnFinished(key); refreshGit().catch(report); },
     linkedReply: (id, text) => threadPanel.receive({ agent: key, id }, text),
+    linkedWorkers: () => threadPanel.workers(key),
     });
   });
   return [key, panel];
@@ -608,7 +633,8 @@ const files = workspaceFiles({ api, workspace: () => workspace, searchProject, s
   layoutChanged: () => savedLayout.schedule(),
   terminalHere: (cwd) => startTerminal("shell", false, cwd),
   showHistory: (name) => extraEditorPanels.showHistory(name),
-  quickAction: (...args) => quickActions.open(...args), reviewSettings: () => quickActions.settings(), refreshGit,
+  quickAction: (...args) => quickActions.open(...args), reviewSettings: (agent) => quickActions.settings(agent),
+  reviewScope: sessionScope, refreshGit,
   async sendReview(member, text) {
     await openLinkedConversation(member);
     addEditorContext(member.agent, text);
@@ -663,6 +689,7 @@ const codex = agentTabs.register("codex", $("codex"), ({ lookup, isSelected, wor
     showDiff: worktree ? undefined : files.openCodexDiff,
     turnFinished: () => markTurnFinished("codex"), previewImage: files.previewClipboardImage,
     linkedReply: worktree ? undefined : (id, text) => threadPanel.receive({ agent: "codex", id }, text),
+    linkedWorkers: worktree ? undefined : () => threadPanel.workers("codex"),
   });
 });
 
@@ -672,9 +699,35 @@ const quickActions = editorActions({
 const profiles = profileControls({ api, workspace: () => workspace, agentNames, selectedAgent: () => activeAgent,
   agentRunning: (key) => agentTabs.entries(key).some(({ panel }) => panel.enabled || panel.running), dirtyFiles,
   hasProcesses: () => hasAgentProcesses() || quickActions.running || terminals.size || files.notebookRunning() || lsp.running(),
-  beforeChange: () => savedLayout.save(), reload() { switchingWorkspace = true; location.reload(); },
+  async beforeChange() { savedLayout.save(); await checkpointConversations(); },
+  reload() { switchingWorkspace = true; location.reload(); },
 });
 const lastThreads = {};
+const savedConversations = activeConversations({
+  api, scope: sessionScope,
+  snapshot: () => ["codex", ...acpPanels.keys()].flatMap((agent) => linkedEntries(agent)
+    .filter(({ panel }) => panel.current && (agent === "codex" ? panel.writable : panel.running))
+    .map((entry) => ({ agent, id: entry.panel.current, title: entry.panel.title?.slice(0, 500),
+      selected: entry === agentTabs.selected(agent) }))),
+  async resume(items) {
+    const agents = ["codex", ...acpPanels.keys()];
+    const skipped = [];
+    await Promise.all(agents.map(async (agent) => {
+      for (const { id, title, selected } of items.filter((item) => item.agent === agent)) {
+        if (threadPanel.isPaused({ agent, id })) continue;
+        try {
+          const entry = await agentTabs.restore(agent, id, { title, restore: true });
+          if (selected && entry) agentTabs.display(agent, entry);
+        } catch { skipped.push(title || id); }
+      }
+    }));
+    if (skipped.length) status(t("Fils à reprendre depuis l’historique") + " · " + skipped.join(", "));
+  },
+});
+async function checkpointConversations() {
+  if (workspace?.trusted) await savedConversations.checkpoint()?.catch(console.warn);
+}
+setInterval(() => { if (!switchingWorkspace) checkpointConversations(); }, 15_000);
 const panelWidths = ["sidebar", "agents", "terminal"];
 const savedLayout = workspaceLayout({
   scope: () => JSON.stringify([sessionScope(), getCurrentWindow().label]),
@@ -747,6 +800,7 @@ async function openLinkedConversation(member) {
       entry.panel.current !== member.id) {
     throw Error("Le fil ou son accès a changé. Ouvre de nouveau la passation.");
   }
+  await threadPanel.resumeMember(member);
   agentTabs.select(member.agent, entry);
   const prompt = $(member.agent === "codex" ? "prompt" : member.agent + "-prompt");
   prompt.focus();
@@ -794,6 +848,21 @@ async function deliverLinked(member, text, canStart, stillActive, delivered, sou
 
 const threadPanel = linkedThreads({
   scope: sessionScope, current: currentConversation, open: openLinkedConversation,
+  titlesChanged: () => { for (const agent of Object.keys(agentNames)) agentTabs.render(agent); },
+  async closeThread(member) {
+    const entry = agentTabs.find(member.agent, member.id);
+    if (!entry || entry.worktree) {
+      const locks = await navigator.locks?.query();
+      if (participants.elsewhere(member, new Set(locks?.held.map(({ name }) => name)), "vslight.linkedThreads:" + sessionScope())) {
+        throw Error(t("Le fil est ouvert dans une autre fenêtre."));
+      }
+      await savedConversations.forget(member);
+      return;
+    }
+    if (agentTabs.busy(entry)) throw Error(t("Attends la fin du tour avant de fermer ce fil."));
+    await agentTabs.close(member.agent, entry);
+    await savedConversations.forget(member);
+  },
   async openWorker(agent, task, initialMode, background) {
     const title = task.replace(/\s+/g, " ").trim().slice(0, 75);
     const entry = await agentTabs.open(agent, undefined, { prepare: true, title, initialMode, background });
@@ -802,7 +871,7 @@ const threadPanel = linkedThreads({
       close: () => agentTabs.close(agent, entry),
     };
   },
-  enabled: () => Boolean(workspace?.trusted) && !switchingWorkspace,
+  enabled: () => Boolean(workspace?.trusted) && !switchingWorkspace && !restoringConversations,
   deliver: deliverLinked, busy: linkedAgentBusy, dispatchKey: linkedTarget,
   coordinatorPanes: () => ["codex", ...acpPanels.keys()].flatMap((agent) => {
     const entry = agentTabs.selected(agent);

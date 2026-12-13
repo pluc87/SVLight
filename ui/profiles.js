@@ -34,7 +34,7 @@ export function profileControls({ api, workspace, agentNames, agentRunning, sele
       return;
     }
     try {
-      beforeChange();
+      await beforeChange();
       await api("profile/select", { id, create });
       reload();
     } catch (error) {
@@ -93,7 +93,7 @@ export function profileControls({ api, workspace, agentNames, agentRunning, sele
       if (!visible()) return;
       const identity = account?.email || (account?.connected === false ? "Non connecté"
         : account?.method || (account?.connected ? "Connecté" : key === "codex" ? "Démarre Codex pour afficher le compte" : ""));
-      if (identity) label.textContent = agentNames[key] + " · " + identity;
+      if (identity && !(key === "zcode" && zcodeLoginPending)) label.textContent = agentNames[key] + " · " + t(identity);
     } catch (error) {
       if (visible()) label.textContent = agentNames[key] + " · Compte indisponible";
     }
@@ -138,19 +138,28 @@ export function profileControls({ api, workspace, agentNames, agentRunning, sele
       } catch (error) { report(error); }
       return;
     }
-    if (zcodeLoginPending) return;
+    await connectZCode().catch(() => {});
+  };
+
+  async function connectZCode() {
+    const agent = "zcode";
+    if (zcodeLoginPending) throw Error(t("Une connexion Z.ai est déjà en cours."));
     zcodeLoginPending = true;
     $("profile-login").disabled = true;
     showZCodeLogin("Ouverture de la connexion Z.ai…");
     try {
       await api("profile/login", { agent });
-      showZCodeLogin("Compte Z.ai connecté.");
-    } catch (error) { showZCodeLogin(error.message, true); }
+      const account = await api("profile/identity", { agent }).catch(() => null);
+      showZCodeLogin(account?.method || "Connexion Z.ai terminée dans le navigateur.");
+    } catch (error) {
+      showZCodeLogin(error.message, true);
+      throw error;
+    }
     finally {
       zcodeLoginPending = false;
       if ($("profiles-agent").value === "zcode") $("profile-login").disabled = !workspace()?.trusted || agentRunning("zcode");
     }
-  };
+  }
   const checkForUpdates = cliUpdateNotice({ api, workspace, agentNames, openProfiles(agent) {
     const menu = $("profiles-menu");
     if (menu.open) {
@@ -162,7 +171,7 @@ export function profileControls({ api, workspace, agentNames, agentRunning, sele
     }
   } });
   return {
-    load: loadProfiles, checkForUpdates, get active() { return activeProfile; },
+    load: loadProfiles, checkForUpdates, connectZCode, get active() { return activeProfile; },
     zcodeLoginBrowser() {
       if (zcodeLoginPending) showZCodeLogin("Valide la connexion Z.ai dans ton navigateur.");
     },

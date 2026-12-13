@@ -2,13 +2,17 @@ export function conversationScroll(log, signal) {
   let following = true;
   let position = 0;
   let restoring = false;
-  let firstReply = false;
   let frame;
+
+  function setFollowing(value) {
+    following = value;
+    log.toggleAttribute("data-reading-history", !value);
+  }
 
   function readPosition() {
     if (restoring || !log.clientHeight || log.scrollTop === position) return;
     position = log.scrollTop;
-    following = log.scrollHeight - log.clientHeight - position <= 2;
+    setFollowing(log.scrollHeight - log.clientHeight - position <= 2);
   }
 
   function update() {
@@ -30,7 +34,7 @@ export function conversationScroll(log, signal) {
   }
 
   function jump() {
-    following = true;
+    setFollowing(true);
     restore();
   }
 
@@ -39,12 +43,6 @@ export function conversationScroll(log, signal) {
 
   return {
     update, restore,
-    reset() { firstReply = false; jump(); },
-    beginReply() { firstReply = true; },
-    reply() {
-      if (firstReply && log.clientHeight) jump();
-      else update();
-      firstReply = false;
-    },
+    reset: jump,
   };
 }

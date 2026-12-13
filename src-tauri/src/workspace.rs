@@ -26,8 +26,7 @@ impl Workspace {
         if !root.is_dir() {
             return Err("Choisis un dossier de travail.".into());
         }
-        let git_enabled = fs::symlink_metadata(root.join(".git"))
-            .is_ok_and(|entry| entry.file_type().is_dir() || entry.file_type().is_file());
+        let git_enabled = Self::has_git_marker(&root);
         let thread_file = data.join(format!(
             "{}.thread",
             version(root.as_os_str().as_encoded_bytes())
@@ -80,8 +79,77 @@ impl Workspace {
         })
     }
 
+    pub fn git_review_repositories(&self) -> Value {
+        let mut repositories = Vec::new();
+        let mut folders = VecDeque::from([(self.root.clone(), 0)]);
+        let mut remaining = 8_000;
+        if self.git_enabled {
+            repositories.push(String::new());
+        }
+        'scan: while let Some((folder, depth)) = folders.pop_front() {
+            let Ok(entries) = fs::read_dir(folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if remaining == 0 || repositories.len() == 100 {
+                    break 'scan;
+                }
+                remaining -= 1;
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.')
+                    || ["node_modules", "target", "dist", "vendor"]
+                        .iter()
+                        .any(|item| name.eq_ignore_ascii_case(item))
+                    || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(relative) = path.strip_prefix(&self.root) else {
+                    continue;
+                };
+                let Some(relative) = relative.to_str() else {
+                    continue;
+                };
+                if self.local_path(relative).ok().as_ref() != Some(&path) {
+                    continue;
+                }
+                if Self::has_git_marker(&path) {
+                    repositories.push(relative.replace('\\', "/"));
+                }
+                if depth < 5 {
+                    folders.push_back((path, depth + 1));
+                }
+            }
+        }
+        repositories.sort_unstable();
+        json!({"repositories":repositories,"truncated": remaining == 0 || repositories.len() == 100})
+    }
+
+    fn has_git_marker(root: &Path) -> bool {
+        fs::symlink_metadata(root.join(".git"))
+            .is_ok_and(|entry| entry.file_type().is_dir() || entry.file_type().is_file())
+    }
+
+    pub fn git_review_root(&self, body: &Value) -> Result<PathBuf> {
+        let repository = match body.get("repository") {
+            None => "",
+            Some(value) => value.as_str().ok_or("Chemin de dépôt invalide.")?,
+        };
+        let root = self.local_path(repository)?;
+        if !root.is_dir() || !Self::has_git_marker(&root) {
+            return Err("Ce dossier ne contient pas de dépôt Git.".into());
+        }
+        Ok(root)
+    }
+
     pub fn trust_file(&self, data: &Path) -> PathBuf {
         data.join("trusted-workspaces")
+            .join(version(self.root.as_os_str().as_encoded_bytes()))
+    }
+
+    pub fn profile_file(&self, data: &Path) -> PathBuf {
+        data.join("workspace-profiles")
             .join(version(self.root.as_os_str().as_encoded_bytes()))
     }
 
@@ -976,6 +1044,52 @@ pub(crate) fn git_command(root: &Path) -> Result<std::process::Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviews_commits_from_the_selected_nested_repository_only() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("projects");
+        let workspace_data = fixture.path().join("data");
+        let first = root.join("first");
+        let second = root.join("group/second");
+        for (directory, title) in [(&first, "first change"), (&second, "second change")] {
+            fs::create_dir_all(directory).unwrap();
+            git(directory, &["init", "-b", "main"]).unwrap();
+            fs::write(directory.join("test.txt"), title).unwrap();
+            git(directory, &["add", "test.txt"]).unwrap();
+            git(
+                directory,
+                &[
+                    "-c",
+                    "user.name=SVLight",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    title,
+                ],
+            )
+            .unwrap();
+        }
+        let workspace = Workspace::open(&root, &workspace_data).unwrap();
+        let jobs = crate::process_job::CommandJobs::default();
+        let request = |route: &str, body: &Value| {
+            crate::git_workflow::request(&workspace, route, body, &jobs)
+        };
+        assert_eq!(
+            request("git/repositories", &Value::Null).unwrap()["repositories"],
+            json!(["first", "group/second"])
+        );
+        let commits = request("git/commits", &json!({"repository":"group/second"})).unwrap();
+        assert_eq!(commits[0]["title"], "second change");
+        let body = json!({"repository":"group/second", "kind":"commit", "id":commits[0]["id"]});
+        let review = request("git/review", &body).unwrap();
+        assert!(review["diff"].as_str().unwrap().contains("+second change"));
+        let mut wrong = body;
+        wrong["repository"] = json!("first");
+        assert!(request("git/review", &wrong).is_err());
+        assert!(request("git/commits", &json!({"repository":"../projects/first"})).is_err());
+    }
 
     #[test]
     fn saves_explicit_encoding_and_renames_without_overwriting() {

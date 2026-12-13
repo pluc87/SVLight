@@ -8,10 +8,11 @@ import { composerIndicators } from "./agent-composer.js";
 import { agentImages } from "./agent-images.js";
 import { formatRelayReply, relayMessage } from "./agent-relay.js";
 import { conversationScroll } from "./conversation-scroll.js";
+import { messageTime } from "./message-time.js";
 import { t } from "./i18n.js";
 import { button, element } from "./dom.js";
 
-export function createAcpPanel({ key, name, lookup, signal, parallel, api, report, root, sessionScope, canUseTerminal, openTerminal, openReference, changed, turnFinished, linkedReply, modelsChanged, withMentions, reviews, previewImage, pasteCommand }) {
+export function createAcpPanel({ key, name, lookup, signal, parallel, api, report, root, sessionScope, canUseTerminal, openTerminal, connectZCode, openReference, changed, turnFinished, linkedReply, linkedWorkers, modelsChanged, withMentions, reviews, previewImage, pasteCommand }) {
   const $ = (id) => lookup(key + "-" + id);
   const call = (action, params) => api(key + "/" + action, params);
   const list = $("conversation");
@@ -102,8 +103,12 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
 
   let supportsImages = false;
   let needsZCodeModel = false;
+  let needsZCodeLogin = false;
+  let automaticZCodeLoginUsed = false;
+  let signingIn = false;
   const images = agentImages({ prompt: $("prompt"), scope: () => sessions.current,
-    available: () => supportsImages && connected && !working, previewImage });
+    supported: () => supportsImages, available: () => supportsImages && connected && !working && !needsZCodeModel && !needsZCodeLogin,
+    previewImage, signal });
 
   function showHistory(visible) {
     setHistoryVisible($("history"), $("history-button"), list, $("form"), visible, enabled && connected);
@@ -115,11 +120,15 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     images.update();
     setAgentToggle($("toggle"), name, enabled);
     for (const id of ["new", "history-button", "sessions"]) $(id).hidden = !enabled;
-    $("terminal-mode").hidden = (enabled && !needsZCodeModel) || key === "claude" || !canUseTerminal();
-    $("terminal-mode").textContent = enabled && needsZCodeModel ? t("Connexion Z.ai…") : "Terminal " + name;
+    const login = key === "zcode" && (needsZCodeModel || needsZCodeLogin || signingIn);
+    $("terminal-mode").hidden = !login && (enabled || key === "claude" || !canUseTerminal());
+    $("terminal-mode").disabled = working || signingIn;
+    $("terminal-mode").textContent = login ? t("Connexion Z.ai…") : "Terminal " + name;
     $("form").hidden = !enabled || !connected || !$("history").hidden;
     $("compact").hidden = !connected || !commandList.some((command) => command.name === "compact");
-    $("state").textContent = needsZCodeModel && connected && status === "Prêt" ? t("Aucun modèle actif") : status;
+    $("state").textContent = signingIn ? t("Connexion Z.ai…") :
+      needsZCodeLogin ? t("Reconnexion Z.ai requise") :
+      needsZCodeModel && connected && status === "Prêt" ? t("Aucun modèle actif") : status;
     $("cancel").hidden = !working || !connected;
     for (const id of ["send", "compact"]) $(id).disabled = working;
     if (queueNotice) {
@@ -136,7 +145,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
         claudeTurn?.cancelling ? t("Interruption demandée…") : status;
       $("state").textContent = status;
     }
-    if (needsZCodeModel) $("send").disabled = true;
+    if (needsZCodeModel || needsZCodeLogin) $("send").disabled = true;
     $("new").title = t("Nouveau fil", "New conversation");
     for (const parent of [$("config-options"), $("mode")]) {
       for (const input of parent.querySelectorAll("select, input")) input.disabled = working;
@@ -157,13 +166,14 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     $("empty").hidden = false;
   }
 
-  function block(text, kind, source) {
+  function block(text, kind, source, timestamp = Date.now()) {
     const node = kind === "user" && relayMessage(text || "", source) || document.createElement("div");
     if (!node.classList.contains("relay-message")) {
       node.className = "message " + kind;
       node.tabIndex = 0;
       node.textContent = text || "";
     }
+    if (kind === "user" || kind === "assistant") messageTime(node, timestamp);
     $("empty").hidden = true;
     list.append(node);
     const activity = kind.includes("activity");
@@ -179,7 +189,10 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       formatRelayReply(draft.node, text, root(), openReference, (text) => linkedReply(sessions.current, text)).then(scroll);
     } else if (draft?.role === "user_message_chunk") {
       const relay = relayMessage(draft.node.textContent);
-      if (relay) draft.node.replaceWith(relay);
+      if (relay) {
+        if (draft.node.dataset.messageTime) relay.dataset.messageTime = draft.node.dataset.messageTime;
+        draft.node.replaceWith(relay);
+      }
     }
     draft = null;
   }
@@ -335,7 +348,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
   }
 
   async function send(text, relay = false, image, fromComposer = false, delivered, source) {
-    if (needsZCodeModel) throw Error(t("ZCode attend un modèle actif. Vérifie la connexion Z.ai."));
+    if (needsZCodeModel || needsZCodeLogin) throw Error(t("ZCode attend un modèle actif. Vérifie la connexion Z.ai."));
     if (!connected || working || (!text.trim() && !image)) {
       if (relay) throw Error("Ce fil est occupé ou indisponible.");
       return;
@@ -344,14 +357,12 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     const turn = key === "claude" ? { id: crypto.randomUUID() } : undefined;
     claudeTurn = turn;
     let nextAllowed = false;
+    let reconnect = false;
     flush();
-    scrolling.beginReply();
     working = true;
     if (!relay) pendingPrompt = text;
-    relayReply = { delivered, suppressesUserEcho: relay };
-    if (relay) {
-      block(text, "user", source);
-    }
+    relayReply = { delivered, suppressesUserEcho: relay || key === "vibe" };
+    const sent = relay || key === "vibe" ? block(text || t("Image jointe"), "user", source) : null;
     render();
     const sessionId = sessions.current;
     let ticket;
@@ -364,6 +375,11 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       if (generation !== epoch) {
         if (relay) throw Error("Cet agent a été arrêté.");
         return;
+      }
+      if (key === "zcode" && response?.loginRequired) {
+        needsZCodeLogin = true;
+        reconnect = fromComposer && !automaticZCodeLoginUsed;
+        throw Error(t("Z.ai n’a pas fourni de jeton projet. Reconnecte le compte dans cet onglet."));
       }
       if (image && response?.stopReason !== "cancelled") images.clear(image);
       flush();
@@ -387,11 +403,14 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
         linkedReply(sessionId, parts).catch(report);
       }
     } catch (error) {
-      if (relay) throw error;
-      if (generation === epoch && !turn?.forced) {
-        $("prompt").value = [text, $("prompt").value].filter(Boolean).join("\n\n");
+      if (generation === epoch && !turn?.forced && !error.deliveryCancelled) {
+        if (!relay) {
+          sent?.remove();
+          $("prompt").value = [text, $("prompt").value].filter(Boolean).join("\n\n");
+        }
         block(error.message, "error");
       }
+      if (relay) throw error;
     } finally {
       if (ticket) reviews().finish(ticket, sessionId);
       clearTimeout(turn?.timer);
@@ -409,19 +428,23 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
         flushContext();
       }
     }
+    if (reconnect && generation === epoch) await reconnectZCode();
   }
 
   async function history(more = false) {
     const revision = ++historyRevision;
     const results = $("history-results");
     const scope = sessionScope();
+    const workers = linkedWorkers?.() ?? [];
+    const workerIds = new Set(workers.map(({ id }) => id));
     $("history-more").hidden = true;
-    function show(entries) {
+    function show(entries, target = results) {
       for (const session of entries) {
         const row = document.createElement("button");
         row.type = "button";
         row.className = "history-row";
         row.textContent = session.title || "Session sans titre";
+        if (session.context) row.append(element("small", session.context));
         if (session.updatedAt) {
           const date = document.createElement("small");
           date.textContent = new Date(session.updatedAt).toLocaleString("fr-FR");
@@ -433,27 +456,45 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
             .then(() => showHistory(false)).catch(report);
           else open("load", { id: session.sessionId }, session.title);
         };
-        results.append(row);
+        target.append(row);
       }
+    }
+    function showWorkers() {
+      if (!workers.length) return;
+      const section = element("section");
+      section.append(element("h3", t("Couloirs du coordinateur"), "group-label"));
+      show(workers.map(({ id, title, context }) => ({ sessionId: id, title, context })), section);
+      results.append(section);
     }
     if (!more) {
       results.replaceChildren();
-      const cached = cachedSessions(scope, key);
+      showWorkers();
+      const cached = cachedSessions(scope, key).filter(({ id }) => !workerIds.has(id));
       if (cached.length) show(cached.map(({ id, title, updatedAt }) => ({ sessionId: id, title, updatedAt })));
-      else results.textContent = "Chargement…";
+      else results.append(element("p", t("Chargement…"), "group-label"));
     }
     try {
       const page = await call("list", { cursor: more ? cursor : null });
       if (revision !== historyRevision) return;
-      if (!more) results.replaceChildren();
+      if (!more) {
+        results.replaceChildren();
+        showWorkers();
+      }
       cursor = page.nextCursor;
       $("history-more").hidden = !cursor;
       const sessions = page.sessions || [];
       rememberSessions(scope, key, sessions.map(({ sessionId, title, updatedAt }) =>
         ({ id: sessionId, title, updatedAt })), more);
-      show(sessions);
+      show(sessions.filter(({ sessionId }) => !workerIds.has(sessionId)));
       if (!results.children.length) results.textContent = "Aucune session dans ce dossier.";
-    } catch (error) { if (revision === historyRevision) results.textContent = error.message; }
+    } catch (error) {
+      if (revision !== historyRevision) return;
+      if (!more) {
+        results.replaceChildren();
+        showWorkers();
+      }
+      results.append(element("p", error.message, "group-label"));
+    }
   }
 
   function offersMode(mode, value) {
@@ -461,13 +502,24 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       entry.value === value || entry.options?.some((item) => item.value === value));
   }
 
-  async function startConversation(title, initialMode) {
+  async function startConversation(title, initialMode, signIn = false) {
     const result = await connection.start();
     if (!result) return;
     supportsImages = result.images === true;
     enabled = true;
     const generation = epoch;
     const saved = preferredSession;
+    if (signIn && key === "vibe") {
+      try {
+        render(t("Connexion à Mistral…"));
+        await call("authenticate");
+      } catch (error) {
+        await call("stop");
+        stop();
+        throw error;
+      }
+      if (generation !== epoch) return;
+    }
     const reopen = async () => {
       if (saved) await open("load", { id: saved }, title);
       else await open(freshSession ? "new" : "connect", undefined, title, freshSession ? initialMode : undefined);
@@ -476,6 +528,10 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       else connection.unavailable(reopen);
     };
     await reopen();
+    if (signIn && key === "zcode" && needsZCodeModel && generation === epoch) {
+      const identity = await api("profile/identity", { agent: key });
+      if (identity?.configured === false) await reconnectZCode();
+    }
   }
 
   $("toggle").onclick = async () => {
@@ -484,12 +540,18 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       if (enabled) {
         await call("stop");
         stop();
-      } else await startConversation();
+      } else {
+        automaticZCodeLoginUsed = false;
+        await startConversation(undefined, undefined, true);
+      }
     } catch (error) { report(error); }
     finally { $("toggle").disabled = false; }
   };
   $("terminal-mode").onclick = async () => {
-    if (working) return;
+    if (working || signingIn) return;
+    if (key === "zcode" && (needsZCodeModel || needsZCodeLogin)) {
+      return reconnectZCode();
+    }
     try {
       if (enabled) {
         await call("stop");
@@ -498,6 +560,32 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       openTerminal();
     } catch (error) { report(error); }
   };
+
+  async function reconnectZCode() {
+    automaticZCodeLoginUsed = true;
+    const saved = sessions.current || preferredSession;
+    const title = sessions.title;
+    signingIn = true;
+    $("toggle").disabled = true;
+    try {
+      if (enabled) {
+        await call("stop");
+        stop();
+      }
+      preferredSession = saved;
+      render();
+      await connectZCode();
+      needsZCodeLogin = false;
+      if (!signal?.aborted) await startConversation(title);
+    } catch (error) {
+      needsZCodeLogin = true;
+      report(error);
+    } finally {
+      signingIn = false;
+      $("toggle").disabled = false;
+      render();
+    }
+  }
   $("new").onclick = () => working || connected && !emptySession
     ? parallel().catch(report) : open("new");
   $("compact").onclick = () => {
@@ -556,7 +644,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     event.preventDefault();
     const prompt = $("prompt");
     const image = images.data();
-    if (!connected || needsZCodeModel) return;
+    if (!connected || needsZCodeModel || needsZCodeLogin) return;
     if (working) {
       if (!claudeTurn || queuedPrompt || !prompt.value.trim()) return;
       queuedPrompt = prompt.value;
@@ -601,7 +689,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     restoreQueuedPrompt();
     connection.clear();
     enabled = connected = working = false;
-    needsZCodeModel = false;
+    needsZCodeModel = needsZCodeLogin = false;
     relayReply = pendingPrompt = undefined;
     if (emptySession) {
       emptyPrompt = $("prompt").value;
@@ -697,13 +785,13 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
         if (draft?.role !== payload.role || draft?.messageId !== payload.messageId) {
           flush();
           draft = { role: payload.role, messageId: payload.messageId,
-            node: block("", payload.role === "user_message_chunk" ? "user" : "assistant") };
+            node: block("", payload.role === "user_message_chunk" ? "user" : "assistant", undefined,
+              payload.timestamp ?? (connected ? Date.now() : null)) };
           draft.node.append(document.createTextNode(""));
         }
         const content = draft.node.firstChild;
         content.appendData(payload.text.slice(0, Math.max(0, 64_000 - content.length)));
-        if (payload.role === "agent_message_chunk" && payload.text) scrolling.reply();
-        else scroll();
+        scroll();
       } else if (type === key + "-prompt-finished") {
         flush();
       } else if (type === key + "-activity") {

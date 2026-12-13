@@ -56,12 +56,12 @@ button:disabled { opacity: .5; cursor: default; }
 button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 input, textarea, select { background: #141a1c; border: 1px solid var(--edge); border-radius: 5px; min-width: 0; padding: 6px 8px; }
 .statusbar, .bar { display: flex; align-items: center; min-width: 0; }
-#layout { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-columns: 36px var(--sidebar-track, var(--sidebar)) var(--sidebar-separator, 4px) minmax(130px, 1fr) var(--agents-separator, 4px) var(--agents-track, var(--agents)); grid-template-rows: minmax(0, 1fr) 4px min(var(--terminal), max(0px, calc(100% - 124px))); }
+#layout { position: relative; min-width: 0; min-height: 0; display: grid; --agent-space: max(0px, calc(100vw - 170px - var(--sidebar-track, var(--sidebar)) - var(--sidebar-separator, 4px))); --agent-width: calc(var(--agents) + var(--agents-extra, 0px)); grid-template-columns: 36px var(--sidebar-track, var(--sidebar)) var(--sidebar-separator, 4px) minmax(130px, 1fr) var(--agents-separator, 4px) min(var(--agents-track, var(--agent-width)), var(--agent-space)); grid-template-rows: minmax(0, 1fr) 4px min(var(--terminal), max(0px, calc(100% - 124px))); }
 #layout.collapsed { grid-template-rows: minmax(0, 1fr) 0 0; }
 #layout.collapsed .horizontal { display: none; }
-#layout.sidebar-collapsed { --sidebar-track: 0px; --sidebar-separator: 0px; }
+#layout.sidebar-collapsed { --sidebar-track: 0px; --sidebar-separator: 0px; --agents-extra: calc((var(--sidebar) + 4px) * .55); }
 #layout.agents-collapsed { --agents-track: 0px; --agents-separator: 0px; }
-#layout.agents-split:not(.agents-collapsed) { --agents-track: max(var(--agents), min(730px, 58vw)); }
+#layout.agents-split:not(.agents-collapsed) { --agents-track: max(var(--agent-width), min(730px, calc((var(--agent-space) + 130px) * .58))); }
 #layout.sidebar-collapsed :is(.sidebar, [data-resize="sidebar"]),
 #layout.agents-collapsed :is(.agents, [data-resize="agents"]) { visibility: hidden; }
 .activity-rail { grid-area: 1 / 1 / 4; background: #13191c; border-right: 1px solid var(--edge); display: flex; flex-direction: column; align-items: center; gap: 2px; padding-block: 3px; }
@@ -125,6 +125,8 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 .tree-row { height: 27px; padding: 2px 6px; }
 .tree-row span:last-child, .change-main span:last-child { overflow: hidden; text-overflow: ellipsis; }
 .tree-row.active { background: #253735; color: var(--accent); }
+.tree-row.tree-drag-source { opacity: .5; }
+:is(.tree-row, #files).tree-drop-target { outline: 1px solid var(--accent); outline-offset: -2px; }
 .file-icon { width: 14px; color: #7eaaa5; flex-shrink: 0; font-family: Consolas, monospace; }
 .commit-form { display: grid; gap: 6px; margin: 1px 4px 11px; }
 #git-extras, #git-worktrees, #git-conflicts, #turn-review-history {
@@ -144,7 +146,8 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 .cm-bookmark-gutter { min-width: 12px; text-align: center; color: var(--accent); cursor: pointer; }
 .diff-line mark { color: inherit; background: color-mix(in srgb, currentColor 22%, transparent); }
 .diff-word-toggle { margin: 4px; }
-#git-toolbar, #commit-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 1px 4px 5px; }
+#git-toolbar, #git-review-toolbar, #commit-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 1px 4px 5px; }
+#git-review-repository { min-width: 0; max-width: 100%; }
 #git-branch { flex: 1; min-width: 44px; padding: 3px; }
 #commit-actions { margin: 0; }
 #commit-actions .primary { flex: 1; }
@@ -439,9 +442,13 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 .agent-stop { margin-left: auto; }
 #agent-terminal .terminal-host { position: relative; inset: auto; min-height: 0; flex: 1; }
 .conversation { padding: 12px; overflow-anchor: none; }
+.conversation[data-reading-history] { overflow-anchor: auto; }
 .message { margin: 0 0 10px; padding: 8px 10px; background: #202a2d; border: 1px solid var(--edge); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message.user { margin-left: 16px; background: #243d3a; }
 .relay-message { padding-block: 5px; white-space: normal; }
+.message.user.relay-message, .message .outgoing-relay { background: #24324c; border-inline-start: 2px solid #728cb8; }
+:root[data-theme="light"] :is(.message.user.relay-message, .message .outgoing-relay) { background: #e2eafa; border-inline-start-color: #5778a8; }
+.message[data-message-time]::before { content: attr(data-message-time); display: block; color: var(--muted); font-size: 10px; line-height: 1.15; text-align: end; font-variant-numeric: tabular-nums; }
 .relay-message summary { cursor: pointer; }
 .outgoing-relay { border-top: 1px solid var(--edge); }
 .linked-coordinator { display: flex; gap: 6px; align-items: center; }
@@ -478,7 +485,8 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 .quiet-toggle { display: flex; align-items: center; gap: 4px; color: var(--muted); }
 .message.error { color: #f3b3a9; }
 .path-link { color: var(--accent); text-decoration: underline; padding: 0; border: 0; white-space: normal; word-break: break-word; }
-.web-link { color: var(--accent); overflow-wrap: anywhere; }
+.web-link, .markdown-fragment { color: var(--accent); overflow-wrap: anywhere; }
+.markdown-anchor { scroll-margin-block-start: 12px; }
 #older-messages { margin-bottom: 8px; }
 .dialog-bar, .history-search { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .dialog-bar h2 { margin: 0; flex: 1; font-size: 16px; }
@@ -486,6 +494,7 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 #history-search { flex: 1; }
 .history-row { display: grid; text-align: left; gap: 2px; width: 100%; padding: 6px 8px; white-space: normal; }
 .history-row small { color: var(--muted); }
+.editor-command-links { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .approval-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .composer { margin: 8px; padding: 6px; border: 1px solid #425355; border-radius: 9px; background: #1e2729; }
 .composer textarea { display: block; width: 100%; field-sizing: content; resize: vertical; min-height: 48px; max-height: min(42vh, 340px); border-color: transparent; background: transparent; }
@@ -503,6 +512,9 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 .diff-comment-answer:empty { display: none; }
 #git-review-form { display: grid; gap: 8px; }
 #git-review-form label { display: grid; gap: 3px; }
+#git-review-pr-picker { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 4px; }
+#git-review-pr-status { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
+#git-review-pr-status:empty { display: none; }
 #git-review-error { color: var(--muted); }
 .git-review-summary { padding: 10px; margin: 0 0 6px; background: var(--panel); border-bottom: 1px solid var(--edge); }
 .git-review-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -513,6 +525,15 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 .git-review-order button[aria-pressed="true"] { background: #263737; }
 .git-review-answer { margin-top: 7px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .git-review-answer:empty { display: none; }
+.git-review-analysis > summary { cursor: pointer; color: var(--accent); }
+.git-review-analysis-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 5px; }
+.git-review-analysis-controls > select { min-width: 0; max-width: 100%; }
+.git-review-answer.rendered-markdown { white-space: normal; max-height: 36vh; overflow: auto; }
+.git-review-incremental > summary, .git-review-comparison > summary { cursor: pointer; color: var(--accent); }
+.git-review-incremental-body, .git-review-comparison { margin-block: 4px; }
+.git-review-incremental-file > summary { cursor: pointer; overflow-wrap: anywhere; }
+.git-review-incremental-file pre { max-height: 22vh; overflow: auto; margin: 3px 0 6px; background: var(--bg); padding: 5px; }
+.git-review-target { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 5px; }
 .composer textarea { scrollbar-width: thin; scrollbar-color: #546a6c transparent; }
 .composer textarea::-webkit-scrollbar { width: 7px; }
 .composer textarea::-webkit-scrollbar-thumb { border: 1px solid var(--panel); border-radius: 8px; background: #546a6c; }
@@ -559,12 +580,33 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 .composer-tool svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
 .message-copy { display: flex; width: fit-content; margin-top: 3px; color: var(--muted); }
 .message-copy button { min-width: 22px; padding: 2px; }
+.shell-command-action { display: flex; justify-content: flex-end; gap: 2px; color: var(--muted); }
 #codex-state { flex: 1; min-width: 0; color: var(--muted); padding-left: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .permission-mode { max-width: 114px; width: 100%; padding: 2px 4px; color: var(--accent); font-size: 11px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #terminal-body { position: relative; overflow: hidden; }
 .terminal-host { position: absolute; inset: 0; padding: 6px 9px; }
 .terminal-mount { width: 100%; height: 100%; overflow: hidden; }
 .terminal-mount .xterm { height: 100%; }
+.terminal-json { width: min(840px, 90vw); }
+.terminal-paste { width: min(900px, 92vw); }
+.terminal-paste form { display: grid; gap: 8px; }
+.terminal-paste textarea { box-sizing: border-box; width: 100%; height: min(48vh, 30rem); resize: vertical; font: 13px/1.45 Consolas, monospace; tab-size: 4; }
+.terminal-paste p { margin: 0; color: var(--muted); }
+.terminal-paste-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.terminal-json .bar, .terminal-json-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.terminal-json .bar { justify-content: space-between; }
+.terminal-json pre { margin: 0; padding: 10px; max-height: 72vh; overflow-y: scroll; scrollbar-gutter: stable; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); }
+.terminal-json .json-key { color: #a7c7ff; }
+.terminal-json .json-string { color: #a8d59b; }
+.terminal-json .json-literal { color: #edb984; }
+:root[data-theme="light"] .terminal-json .json-key { color: #254c96; }
+:root[data-theme="light"] .terminal-json .json-string { color: #2b641f; }
+:root[data-theme="light"] .terminal-json .json-literal { color: #8e4517; }
+.terminal-host[data-scroll-history] .xterm-scrollable-element > .scrollbar.vertical { visibility: hidden; }
+.terminal-history { position: absolute; z-index: 3; top: 6px; right: 9px; height: calc(100% - 12px); width: 14px; margin: 0; padding: 0; writing-mode: vertical-lr; direction: ltr; accent-color: var(--accent); cursor: ns-resize; }
+.terminal-jump { position: absolute; z-index: 3; bottom: 10px; right: 29px; width: 28px; height: 27px; padding: 0; color: var(--accent); background: var(--panel); border-color: var(--edge); }
+.terminal-pager { position: absolute; z-index: 3; top: 6px; right: 9px; display: flex; gap: 3px; }
+.terminal-pager button { padding: 2px 6px; background: var(--panel); }
 .terminal-host .restart { position: absolute; z-index: 2; top: 7px; right: 9px; background: #273c3c; padding: 4px 8px; }
 .statusbar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); background: #1f2d2e; border-top: 1px solid #3c4d4e; padding: 0 5px; gap: 5px; font-size: 11px; color: var(--muted); }
 .status-start, .status-context { display: flex; align-items: center; min-width: 0; gap: 3px; }
@@ -587,6 +629,7 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 #command-list > button.current { color: var(--accent); background: #253735; }
 @media (max-width: 640px) { #command-open span, #status-language { display: none; } .status-context { overflow: hidden; } }
 .statusbar #branch { color: var(--accent); padding: 0 5px; max-width: 50%; overflow: hidden; text-overflow: ellipsis; }
+#status-workspace { flex: 0 0 auto; max-width: min(165px, 19vw); color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 #status { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #status.error { color: #ffb7a9; }
 @media (max-width: 980px) {

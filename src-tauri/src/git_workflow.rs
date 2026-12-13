@@ -273,12 +273,26 @@ pub fn request(
     body: &Value,
     jobs: &CommandJobs,
 ) -> Result<Value> {
+    if route == "git/repositories" {
+        return Ok(workspace.git_review_repositories());
+    }
+    if matches!(route, "git/commits" | "git/pull-requests" | "git/review") {
+        let root = workspace.git_review_root(body)?;
+        if route == "git/commits" {
+            return crate::git_review::history(&root, jobs);
+        }
+        if route == "git/pull-requests" {
+            return crate::git_review::pull_requests(&root, jobs, body);
+        }
+        let mut review = crate::git_review::review(&root, jobs, body)?;
+        review["repository"] = body["repository"].clone();
+        return Ok(review);
+    }
     if !workspace.git_enabled {
         return Err("Ce dossier ne contient pas de dépôt Git.".into());
     }
     let root = &workspace.root;
     match route {
-        "git/commits" => crate::git_review::history(root, jobs),
         "git/blame" => {
             let name = git_name(body)?;
             workspace.local_path(name)?;
@@ -343,7 +357,6 @@ pub fn request(
             }
             command(jobs, root, &["stash", "pop", name]).map(Value::String)
         }
-        "git/review" => crate::git_review::review(root, jobs, body),
         "git/branches" => Ok(json!(branches(root)?)),
         "git/switch" => {
             let branch = required(body, "branch")?;

@@ -9,8 +9,9 @@ import { gitReviewView, reviewFiles } from "./git-review-view.js";
 import { actionPopover } from "./action-popover.js";
 import { editorStatus } from "./editor-status.js";
 import { highlightWords, wordChanges } from "./diff-words.js";
+import { explorerDrag } from "./explorer-drag.js";
 
-export function workspaceFiles({ api, workspace, quickAction, reviewSettings, searchProject, semanticNavigation, refreshGit, sendReview, layoutChanged, lsp, showHistory, terminalHere }) {
+export function workspaceFiles({ api, workspace, quickAction, reviewSettings, reviewScope, searchProject, semanticNavigation, refreshGit, sendReview, layoutChanged, lsp, showHistory, terminalHere }) {
   let activeFile;
   let editor;
   let editorModule;
@@ -41,7 +42,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
   const create = fileCreation(api);
   const comments = diffComments({ api, workspace, settings: reviewSettings,
     async openExport(name) { await openFile(name); await refreshFiles(); await refreshGit(); } });
-  const gitReview = gitReviewView({ api, settings: reviewSettings, trusted: () => workspace()?.trusted });
+  const gitReview = gitReviewView({ api, settings: reviewSettings, scope: reviewScope, trusted: () => workspace()?.trusted });
   let createIn = "";
   let draftNumber = 0;
   let watchUpdate = Promise.resolve();
@@ -248,6 +249,58 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
   });
   document.addEventListener("vslight:languagechange", renderConflict);
   const fileMenu = actionPopover();
+  async function moveFileOnDisk(name, destination) {
+    const tab = tabs.get(name);
+    if (hasEdits(tab) || tab?.saving) throw Error(t("Enregistre d’abord tes fichiers ouverts."));
+    const changes = workspace()?.trusted && lsp.running() && destination !== name
+      ? await api("lsp/rename-preview", { from: name, name: destination }) : [];
+    const dirty = changes.find((change) => hasEdits(tabs.get(change.name)));
+    if (dirty) throw Error(t("Enregistre d’abord tes fichiers ouverts.") + " " + dirty.name);
+    if (changes.length && !await confirmAction(t("Renommer le fichier et appliquer les mises à jour proposées par le LSP ?") +
+      "\n\n" + changes.map(({ name }) => name).join("\n"))) return null;
+    for (const change of changes) {
+      const disk = await api("file" + query({ name: change.name }));
+      if (hasEdits(tabs.get(change.name)) || disk.version !== change.version) {
+        throw Error(t("Un fichier a changé depuis l’aperçu LSP.") + " " + change.name);
+      }
+    }
+    if (hasEdits(tabs.get(name)) || tabs.get(name)?.saving) throw Error(t("Enregistre d’abord tes fichiers ouverts."));
+    const result = await api("files/rename", { from: name, name: destination, version: tab?.version ?? changes.find((entry) => entry.name === name)?.version });
+    const failed = [];
+    for (const change of changes) {
+      const target = change.name === name ? destination : change.name;
+      try { await api("save", { ...change, name: target }); diskChanged([target]); }
+      catch { failed.push(target); }
+    }
+    if (failed.length) status(t("Imports LSP à vérifier dans ces fichiers") + " · " + failed.join(", "), true);
+    return result;
+  }
+
+  explorerDrag($("files"), async (name, destination, folder, copy) => {
+    const tab = tabs.get(name);
+    const result = copy
+      ? await api("files/create", { name: destination, kind: "file", copyFrom: name })
+      : await moveFileOnDisk(name, destination);
+    if (!result) return;
+    if (folder) directories.add(folder);
+    createIn = folder;
+    if (!copy && tab && tabs.get(name) === tab) {
+      const wasActive = activeFile === name;
+      await closeFiles([name, "markdown:" + name]);
+      if (!tabs.has(name)) {
+        if (wasActive) await openFile(destination);
+        else if (tab.image) tabs.set(destination, { name: destination, title: basename(destination), image: true });
+        else await loadFile(destination);
+        const moved = tabs.get(destination);
+        if (moved) moved.pinned = tab.pinned;
+        renderFileTabs();
+      }
+    }
+    await refreshFiles();
+    await refreshGit();
+    status(t(copy ? "Fichier copié" : "Fichier déplacé") + " · " + destination);
+  });
+
   function showFileMenu(event, control, name, directory) {
     event.preventDefault();
     const current = workspace();
@@ -280,29 +333,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
         const tab = tabs.get(name);
         if (tab && hasEdits(tab)) throw Error(t("Enregistre d’abord tes fichiers ouverts."));
         const result = await create("file", parent, null, { title: t("Renommer ou déplacer"), name,
-          run: async (destination) => {
-            const changes = workspace()?.trusted && lsp.running() && destination !== name
-              ? await api("lsp/rename-preview", { from: name, name: destination }) : [];
-            const dirty = changes.find((change) => hasEdits(tabs.get(change.name)));
-            if (dirty) throw Error(t("Enregistre d’abord tes fichiers ouverts.") + " " + dirty.name);
-            if (changes.length && !await confirmAction(t("Renommer le fichier et appliquer les mises à jour proposées par le LSP ?") +
-              "\n\n" + changes.map(({ name }) => name).join("\n"))) return null;
-            for (const change of changes) {
-              const disk = await api("file" + query({ name: change.name }));
-              if (hasEdits(tabs.get(change.name)) || disk.version !== change.version) {
-                throw Error(t("Un fichier a changé depuis l’aperçu LSP.") + " " + change.name);
-              }
-            }
-            const result = await api("files/rename", { from: name, name: destination, version: tab?.version ?? changes.find((entry) => entry.name === name)?.version });
-            const failed = [];
-            for (const change of changes) {
-              const target = change.name === name ? destination : change.name;
-              try { await api("save", { ...change, name: target }); diskChanged([target]); }
-              catch { failed.push(target); }
-            }
-            if (failed.length) status(t("Imports LSP à vérifier dans ces fichiers") + " · " + failed.join(", "), true);
-            return result;
-          } });
+          run: (destination) => moveFileOnDisk(name, destination) });
         if (result) {
           if (tab) await closeFiles([name, "markdown:" + name]);
           await refreshFiles();
@@ -354,6 +385,8 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
         if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) showFileMenu(event, toggle, full, entry.directory);
       };
       toggle.dataset.path = full;
+      if (entry.directory) toggle.dataset.directory = full;
+      else toggle.draggable = true;
       toggle.classList.toggle("active", activeFile === full);
       toggle.append(icon, element("span", entry.name));
       row.append(toggle);
@@ -523,10 +556,26 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
     return true;
   }
 
-  async function openReference({ name, from, line, column }, ticket = beginNavigation()) {
+  async function openReference({ name, from, line, column }, ticket) {
+    if (workspace()?.platform === "windows" && /^\/(?!\/)/.test(name)) {
+      status(t("Ce chemin Linux ne désigne pas un fichier local accessible depuis Windows."), true);
+      return;
+    }
+    ticket ??= beginNavigation();
     try {
       const target = await api("file/open-reference", { name, from, line, column });
       if (!target || ticket !== navigation) return;
+      if (target.external) {
+        const { path, title, text } = target.external;
+        editorModule ??= await import("./editor.js");
+        const reader = await editorModule.readerSource(title, text);
+        if (ticket !== navigation) return;
+        const id = "external:" + path;
+        tabs.set(id, { ...tabs.get(id), name: path, title, reader });
+        selectFile(id);
+        if (line && editor) editorModule.reveal(editor, line, column);
+        return;
+      }
       if (!target.executable) {
         await revealReference({ ...target, line, column }, ticket);
         return;
@@ -696,7 +745,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
     const tab = tabs.get(id);
     const notebook = Boolean(tab?.notebookDiff || tab?.state && isNotebook(tab.name));
     const notebookView = notebook && !tab.rawNotebook;
-    const code = Boolean(tab?.state) && !notebookView;
+    const code = Boolean(tab?.state || tab?.reader) && !notebookView;
     if (editor) {
       lsp.attach();
       editor.destroy();
@@ -720,10 +769,11 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
       : t("Afficher les cellules du notebook", "Show notebook cells");
     notebooks?.clear();
     $("markdown-preview").hidden = !tab?.markdown;
-    $("markdown-open").hidden = !code || !isMarkdown(tab.name);
+    $("markdown-open").hidden = !tab?.state || !code || !isMarkdown(tab.name);
     $("breadcrumb").hidden = !tab;
     if (tab) {
       $("breadcrumb").textContent = tab.draft ? tab.title : tab.name;
+      if (tab.reader) $("breadcrumb").textContent += " · " + t("Lecture seule");
       if (tab.image) {
         renderImage(tab).catch((error) => {
           if (tabs.get(activeFile) === tab) $("image-preview").textContent = error.message;
@@ -735,6 +785,13 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
             commit: commitNotebook, openReference });
           notebooks.view(tab);
         }).catch(report);
+      } else if (tab.reader) {
+        editor = editorModule.mountReader(tab.reader, $("code"), undefined, undefined, {
+          label: t("Lecture seule"), moved: renderEditorStatus,
+        });
+        editorModule.setLineWrap(editor, wrap);
+        if (tab.scroll) editor.scrollDOM.scrollTop = tab.scroll;
+        if (focus) editor.focus();
       } else if (code) {
         editor = editorModule.mount(tab.state, $("code"), {
           searchProject,
@@ -757,10 +814,13 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
         if (tab.scroll) editor.scrollDOM.scrollTop = tab.scroll;
         if (focus) editor.focus();
       } else {
-        if (tab.gitReview) gitReview.render(tab, (patch) => {
+        if (tab.gitReview) gitReview.render(tab, (patch, focus) => {
           if (tabs.get(activeFile) !== tab) return;
           $("diff").hidden = patch === null;
-          if (patch !== null) renderDiff(patch);
+          if (patch !== null) {
+            renderDiff(patch);
+            if (focus) ($("diff").querySelector(".diff-hunk") || $("diff")).scrollIntoView({ block: "start" });
+          }
         });
         else if (tab.markdown) renderMarkdown(id, tab);
         else renderDiff(tab.diff);
@@ -872,10 +932,10 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
 
   const reviewPanel = reviewNotes({
     root: () => workspace()?.root,
-    canAnnotate: () => Boolean(editor && !tabs.get(activeFile)?.draft),
+    canAnnotate: () => Boolean(editor && tabs.get(activeFile)?.state && !tabs.get(activeFile)?.draft),
     sendReview,
     mark() {
-      if (editor) editorModule.markReview(editor, reviewPanel.forFile(tabs.get(activeFile).name));
+      if (editor && tabs.get(activeFile)?.state) editorModule.markReview(editor, reviewPanel.forFile(tabs.get(activeFile).name));
       splitView.mark();
     },
     async reveal(note) {
@@ -894,7 +954,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
     report,
   });
   $("review-add").onclick = () => {
-    if (editor && !tabs.get(activeFile)?.draft) reviewPanel.annotate(tabs.get(activeFile).name, editor.state);
+    if (editor && tabs.get(activeFile)?.state && !tabs.get(activeFile)?.draft) reviewPanel.annotate(tabs.get(activeFile).name, editor.state);
   };
   const splitView = fileSplit({
     async load(name) {
@@ -934,12 +994,12 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, se
     },
     openGitReview(source, ticket) {
       if (ticket !== navigation) return;
-      const id = "git:review:" + source.context + ":" + source.digest;
+      const id = "git:review:" + JSON.stringify([reviewScope(), source.repository || "", source.context, source.revision, source.digest]);
       if (!tabs.has(id)) {
         const entries = reviewFiles(source.diff);
         const { diff, ...metadata } = source;
         tabs.set(id, { name: source.context, title: source.context.split(" · ", 1)[0].slice(0, 36),
-          gitReview: true, source: metadata, files: entries, selected: entries[0]?.index, mode: "guided", summaries: new Map(), error: {} });
+          gitReview: true, source: metadata, files: entries, selected: entries[0]?.index, mode: "guided", reviewScope: reviewScope() });
       }
       selectFile(id);
     },

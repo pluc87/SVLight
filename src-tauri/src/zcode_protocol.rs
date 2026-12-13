@@ -75,7 +75,9 @@ impl Acp {
                         "Cette version du protocole ZCode n’est pas prise en charge.".into(),
                     );
                 }
-                Ok(json!({"protocolVersion":1}))
+                Ok(
+                    json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}),
+                )
             }
             "session/new" | "session/load" => self.open_zcode(method, &params),
             "session/list" => {
@@ -201,7 +203,11 @@ impl Acp {
                             && part["synthetic"] != true
                     })
                 {
-                    self.zcode_text(&id, role, &row["info"]["messageId"], &part["text"]);
+                    let info = &row["info"];
+                    let timestamp = info
+                        .get("createdAt")
+                        .or_else(|| info["time"].get("created"));
+                    self.zcode_text(&id, role, &info["messageId"], &part["text"], timestamp);
                 }
             }
         }
@@ -243,9 +249,19 @@ impl Acp {
     }
 
     fn prompt_zcode(&self, params: &Value) -> Result<Value> {
-        let content = params["prompt"][0]["text"]
-            .as_str()
+        let parts = params["prompt"]
+            .as_array()
             .ok_or("Message ZCode invalide.")?;
+        let content = parts
+            .iter()
+            .find_map(|part| part["text"].as_str())
+            .unwrap_or_default();
+        let mut request = json!({"sessionId":params["sessionId"], "content":content});
+        if let Some(image) = parts.iter().find(|part| part["type"] == "image") {
+            request["attachments"] = json!([{
+                "kind":"image", "mimeType":image["mimeType"], "dataBase64":image["data"]
+            }]);
+        }
         if self.zcode_plan.load(Ordering::Acquire) {
             self.wire_rpc(
                 "session/setMode",
@@ -264,13 +280,7 @@ impl Acp {
         }
         *self.reply.lock().unwrap() = Some((id, AcpReply::default()));
         let result = self
-            .wire_rpc(
-                "session/send",
-                json!({
-                    "sessionId":params["sessionId"], "content":content
-                }),
-                Some(30),
-            )
+            .wire_rpc("session/send", request, Some(30))
             .and_then(|_| {
                 receive
                     .recv()
@@ -281,10 +291,17 @@ impl Acp {
         result
     }
 
-    fn zcode_text(&self, session: &str, role: &str, message_id: &Value, content: &Value) {
+    fn zcode_text(
+        &self,
+        session: &str,
+        role: &str,
+        message_id: &Value,
+        content: &Value,
+        timestamp: Option<&Value>,
+    ) {
         if let Some(text) = content.as_str().filter(|text| !text.is_empty()) {
             self.receive(json!({"method":"session/update", "params":{"sessionId":session, "update":{
-                "sessionUpdate":role,"messageId":message_id,"content":{"type":"text","text":&text[..text.floor_char_boundary(64_000)]}
+                "sessionUpdate":role,"messageId":message_id,"timestamp":timestamp,"content":{"type":"text","text":&text[..text.floor_char_boundary(64_000)]}
             }}}));
         }
     }
@@ -308,6 +325,7 @@ impl Acp {
                             "agent_message_chunk",
                             &payload["assistantMessageId"],
                             &payload["delta"],
+                            payload.get("timestamp"),
                         );
                     }
                     Some("tool.updated") if payload["kind"] == "scheduled" => {
@@ -375,11 +393,13 @@ impl Acp {
                 Ok(json!({"stopReason":"end_turn","vslightReply":parts}))
             }
             (Some("turn.completed"), Some("cancelled")) => Ok(json!({"stopReason":"cancelled"})),
+            _ if payload["error"]["message"].as_str().is_some_and(|message| {
+                message.contains("project_token_login_failed")
+                    || message.contains("project_token_login_required")
+            }) => Ok(json!({"loginRequired":true})),
             _ => Err(match payload["error"]["message"].as_str() {
                 Some("Select a model before continuing") =>
                     "ZCode n’a aucun modèle actif. Connecte ton compte Z.ai dans Compte et profil, puis relance le chat.",
-                Some(message) if message.contains("project_token_login_failed") =>
-                    "Z.ai n’a pas fourni de jeton projet. Reconnecte ton compte dans Compte et profil, puis relance le chat.",
                 Some(message) => message,
                 None => "Le tour ZCode a échoué.",
             }.to_owned()),

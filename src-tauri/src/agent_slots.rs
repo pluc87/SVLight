@@ -6,7 +6,7 @@ use std::sync::{
 
 pub const LIMIT: usize = 10;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AgentSlots(Arc<AtomicUsize>);
 
 pub struct AgentSlot(Arc<AtomicUsize>);
@@ -18,7 +18,7 @@ impl AgentSlots {
                 (count < LIMIT).then_some(count + 1)
             })
             .map_err(|_| {
-                "10 agents sont déjà démarrés ou en cours d’ouverture. Arrête un agent pour libérer une place.".to_owned()
+                "Cette fenêtre a atteint la limite de 10 agents. Ferme un fil pour libérer une place.".to_owned()
             })?;
         Ok(AgentSlot(self.0.clone()))
     }
@@ -39,6 +39,8 @@ mod tests {
         let slots = AgentSlots::default();
         let mut running: Vec<_> = (0..10).map(|_| slots.reserve().unwrap()).collect();
         assert!(slots.reserve().is_err());
+        assert!(slots.clone().reserve().is_err());
+        assert!(AgentSlots::default().reserve().is_ok());
         running.pop();
         assert!(slots.reserve().is_ok());
     }

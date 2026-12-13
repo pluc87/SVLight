@@ -12,9 +12,10 @@ import { agentImages } from "./agent-images.js";
 import { formatRelayReply, relayMessage } from "./agent-relay.js";
 import { assistantReplies } from "./agent-replies.js";
 import { conversationScroll } from "./conversation-scroll.js";
+import { messageTime } from "./message-time.js";
 import { t } from "./i18n.js";
 
-export function codexPanel({ $, signal, worktree, parallel, api, workspace, isActive, models, openReference, refreshGit, renderAgents, sessionScope, showDiff, withMentions, reviews, turnFinished, linkedReply, previewImage, pasteCommand }) {
+export function codexPanel({ $, signal, worktree, parallel, api, workspace, isActive, models, openReference, refreshGit, renderAgents, sessionScope, showDiff, withMentions, reviews, turnFinished, linkedReply, linkedWorkers, previewImage, pasteCommand }) {
   let pendingEditorContext = "";
   let preferredThread;
   let openingThread;
@@ -80,7 +81,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
   agentClipboard({ api, log: $("conversation"), prompt: $("prompt"),
     name: "Codex", scope: () => codexSessions.current, fullTranscript, signal, pasteCommand });
   const images = agentImages({ prompt: $("prompt"), scope: () => codexSessions.current,
-    available: () => codexEnabled && !runningTurn && !sendingPrompt && !openingSession && !resumeFailed, previewImage });
+    available: () => codexEnabled && !runningTurn && !sendingPrompt && !openingSession && !resumeFailed, previewImage, signal });
   const connection = agentConnection({
     signal,
     start: (id) => api("codex/start", { connection: id }),
@@ -136,7 +137,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
 
   function message(text, kind = "", source) {
     $("codex-empty").hidden = true;
-    const node = formattedMessage(text, kind, source);
+    const node = formattedMessage(text, kind, source, Date.now());
     const log = $("conversation");
     log.append(node);
     const isActivity = kind === "activity";
@@ -146,14 +147,18 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     return node;
   }
 
-  function formattedMessage(text, kind, source) {
+  function formattedMessage(text, kind, source, timestamp) {
     const excerpt = typeof text === "string" ? text.slice(0, 64_000) : "";
     if (kind === "user") {
       const relay = relayMessage(excerpt, source);
-      if (relay) return relay;
+      if (relay) {
+        messageTime(relay, timestamp);
+        return relay;
+      }
     }
     const node = element("div", "", "message " + (kind === "activity" ? "tool activity" : kind));
     node.tabIndex = 0;
+    if (kind === "user" || kind === "assistant") messageTime(node, timestamp);
     if (kind === "assistant") {
       const id = currentThread;
       formatRelayReply(node, excerpt, workspace().root, openReference, id && linkedReply && ((text) => linkedReply(id, text)));
@@ -346,7 +351,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
         $("older-messages").after(element("p", t("Aperçu allégé pour ce tour volumineux."), "group-label"));
       }
     } else if (!refresh) {
-      const nodes = messages.map(({ text, role }) => formattedMessage(text, role));
+      const nodes = messages.map(({ text, role, timestamp }) => formattedMessage(text, role, undefined, timestamp));
       if (page.condensed) {
         nodes.unshift(element("p", t("Aperçu allégé pour ce tour volumineux."), "group-label"));
       }
@@ -365,19 +370,19 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     const known = new Map(latestCodexHistory.map((entry) => [entry.id, entry]));
     let before = latestCodexHistory.length;
     for (let index = messages.length - 1; index >= 0; index--) {
-      const { id, text, role } = messages[index];
+      const { id, text, role, timestamp } = messages[index];
       if (!text?.trim()) continue;
       const key = id ?? JSON.stringify([role, text]);
       const entry = known.get(key);
       if (entry) {
         if (!entry.text.startsWith(text)) {
-          const node = formattedMessage(text, role);
+          const node = formattedMessage(text, role, undefined, timestamp);
           entry.node.replaceWith(node);
           Object.assign(entry, { node, text });
         }
         before = latestCodexHistory.indexOf(entry);
       } else {
-        const node = formattedMessage(text, role);
+        const node = formattedMessage(text, role, undefined, timestamp);
         const added = { id: key, text, node };
         log.insertBefore(node, latestCodexHistory[before]?.node ?? null);
         latestCodexHistory.splice(before, 0, added);
@@ -437,8 +442,12 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     const externalExec = Boolean(selectedWorktree && $("codex-history-exec").checked);
     $("codex-history-exec-label").hidden = !selectedWorktree;
     const canCache = !archived && !search && !selectedWorktree;
+    const query = search.toLocaleLowerCase();
+    const workers = archived || selectedWorktree ? [] : (linkedWorkers?.() ?? [])
+      .filter(({ id, title, context }) => [id, title, context].some((value) => value?.toLocaleLowerCase().includes(query)));
+    const workerIds = new Set(workers.map(({ id }) => id));
     $("history-more").hidden = true;
-    function show(entries) {
+    function show(entries, target = list) {
       for (const session of entries) {
         const row = button("", async () => {
           if (openingSession) return;
@@ -460,13 +469,21 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
           row.append(element("small", session.preview.length > 160 ? session.preview.slice(0, 160) + "…" : session.preview));
         }
         const date = session.updatedAt ? new Date(session.updatedAt * 1000).toLocaleString("fr-FR") : "";
-        row.append(element("small", [date, session.model, archived ? "Restaurer et reprendre" : ""].filter(Boolean).join(" · ")));
-        list.append(row);
+        row.append(element("small", [session.context, date, session.model, archived ? "Restaurer et reprendre" : ""].filter(Boolean).join(" · ")));
+        target.append(row);
       }
+    }
+    function showWorkers() {
+      if (!workers.length) return;
+      const section = element("section");
+      section.append(element("h3", t("Couloirs du coordinateur"), "group-label"));
+      show(workers.map(({ title, ...worker }) => ({ ...worker, name: title })), section);
+      list.append(section);
     }
     if (!append) {
       list.replaceChildren();
-      const cached = canCache ? cachedSessions(scope, "codex") : [];
+      showWorkers();
+      const cached = canCache ? cachedSessions(scope, "codex").filter(({ id }) => !workerIds.has(id)) : [];
       if (cached.length) show(cached.map(({ id, title, updatedAt }) => ({ id, name: title, updatedAt })));
       else list.append(element("p", "Chargement…", "group-label"));
     }
@@ -476,16 +493,23 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
         worktree: selectedWorktree, externalExec,
       });
       if (revision !== sessionsRevision) return;
-      if (!append) list.replaceChildren();
+      if (!append) {
+        list.replaceChildren();
+        showWorkers();
+      }
       sessionsCursor = page.nextCursor;
       $("history-more").hidden = !sessionsCursor;
       if (canCache) rememberSessions(scope, "codex", page.data.map(({ id, name, preview, updatedAt }) =>
         ({ id, title: name || preview, updatedAt })), append);
-      show(page.data);
+      show(page.data.filter(({ id }) => !workerIds.has(id)));
       if (!list.children.length) list.append(element("p", "Aucune session trouvée.", "group-label"));
     } catch (error) {
       if (revision === sessionsRevision) {
-        list.replaceChildren(element("p", error.message, "group-label"));
+        if (!append) {
+          list.replaceChildren();
+          showWorkers();
+        }
+        list.append(element("p", error.message, "group-label"));
       }
     }
   }
@@ -553,7 +577,6 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     }
     if (codexRelay && codexRelay.id === (params.threadId || currentThread)) codexRelay.update(method, params);
     if (method === "turn/started") {
-      scrolling.beginReply();
       replies.clear();
       reconnecting = false;
       activeTurnId = params.turn.id;
@@ -613,13 +636,15 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
       if (!codexRelay) replies.update(params.itemId, params.delta, true);
       if (!codexItems.has(params.itemId)) {
         if (codexItems.size >= 100) codexItems.delete(codexItems.keys().next().value);
-        codexItems.set(params.itemId, message(""));
+        const node = message("");
+        messageTime(node, Date.now());
+        codexItems.set(params.itemId, node);
       }
       const node = codexItems.get(params.itemId);
       const delta = params.delta.slice(0, Math.max(0, 64_000 - node.textContent.length));
       if (node.firstChild) node.firstChild.appendData(delta);
       else node.append(delta);
-      if (delta) scrolling.reply();
+      if (delta) scroll();
     }
     if (method === "item/completed") {
       const { item } = params;
@@ -636,7 +661,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
             workspace().root, openReference, id && linkedReply && ((text) => linkedReply(id, text))).then(scrollConversation);
         } else if (finalText.trim()) {
           message(finalText, "assistant");
-          scrolling.reply();
+          scroll();
         }
         codexItems.delete(item.id);
       } else if (item.type === "commandExecution") {
@@ -1020,7 +1045,11 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     input.focus();
   }
   return { get enabled() { return codexEnabled; }, get current() { return currentThread; }, get title() { return codexSessions.title; }, get sessions() { return codexSessions; }, busy, setCodex, openSession, receive: receiveCodex, message, addContext, deliver, restoreScroll: scrolling.restore,
-    async startTab(id, { archived = false, title, prepare = false, initialMode } = {}) {
+    async startTab(id, { archived = false, title, prepare = false, initialMode, restore = false } = {}) {
+      if (restore && id) {
+        if (recovery.blocked(id)) throw Error(t("Reprends ce fil manuellement depuis l’historique."));
+        preferredThread = id;
+      }
       if (prepare) {
         openingSession = true;
         try {
@@ -1028,7 +1057,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
           await preparing;
           if (!codexEnabled || currentThread) throw Error(t("Impossible d’ouvrir ce fil."));
           const generation = codexGeneration;
-          const thread = await api("codex/prepare-thread");
+          const thread = await api("codex/prepare-thread", { title });
           if (generation !== codexGeneration) throw Error(t("Codex a été arrêté."));
           currentThread = thread.id;
           codexSessions.activate(thread.id, title);
@@ -1044,7 +1073,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
       }
       await ensureStarted(!id);
       await preparing;
-      if (id) await openSession(id, archived, title);
+      if (id && !restore) await openSession(id, archived, title);
       if (!codexEnabled || (id && currentThread !== id)) throw Error(t("Impossible d’ouvrir ce fil."));
       if (id && isActive()) $("prompt").focus();
     },

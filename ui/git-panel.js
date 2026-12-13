@@ -12,13 +12,22 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
   const commits = $("git-review-commit");
   const commitSha = $("git-review-sha");
   const pullRequest = $("git-review-pr");
+  const pullRequests = $("git-review-pr-list");
+  const prState = $("git-review-pr-state");
+  const prStatus = $("git-review-pr-status");
   const reviewError = $("git-review-error");
+  const repository = $("git-review-repository");
+  let repositoryScan;
+  let reviewRepository = "";
   let loadingReview = false;
+  let pickerRevision = 0;
+  let prRevision = 0;
   const selectedCommit = () => pullRequest.value.trim() ? "" : commitSha.value.trim() || commits.value;
   function commitControls() {
     const full = /^(?:[\da-f]{40}|[\da-f]{64})$/i.test(selectedCommit());
     $("git-copy-sha").disabled = !full || !navigator.clipboard?.writeText;
-    $("git-cherry-pick").disabled = $("git-revert-commit").disabled = !full;
+    $("git-cherry-pick").hidden = $("git-revert-commit").hidden = Boolean(reviewRepository);
+    $("git-cherry-pick").disabled = $("git-revert-commit").disabled = !full || Boolean(reviewRepository);
   }
   $("git-copy-sha").onclick = () => navigator.clipboard.writeText(selectedCommit())
     .then(() => status(t("Copié dans le presse-papiers."))).catch(report);
@@ -26,20 +35,56 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
     ["git-cherry-pick", "git/cherry-pick", "Appliquer ce commit ?"],
     ["git-revert-commit", "git/revert", "Créer un commit qui annule celui-ci ?"],
   ]) $(control).onclick = async () => {
+    if (reviewRepository) return;
     const id = selectedCommit();
     review.close();
     if (await confirmAction(t(question))) await perform(route, { id });
   };
+  const dateFormat = () => new Intl.DateTimeFormat(document.documentElement.lang || "fr",
+    { dateStyle: "short", timeStyle: "short" });
+  async function loadPullRequests() {
+    const revision = ++prRevision;
+    const isCurrent = () => review.open && revision === prRevision;
+    $("git-review-pr-picker").hidden = false;
+    pullRequests.replaceChildren(new Option(t("Choisir une PR"), ""));
+    pullRequests.disabled = true;
+    prStatus.textContent = t("Chargement des PR…");
+    try {
+      const recent = await api("git/pull-requests", { repository: reviewRepository, state: prState.value });
+      if (!isCurrent()) return;
+      $("git-review-pr-picker").hidden = recent === null;
+      if (recent === null) return;
+      const states = { OPEN: "Ouverte", MERGED: "Fusionnée", CLOSED: "Fermée" };
+      const format = dateFormat();
+      for (const { number, title, state, isDraft, updatedAt } of recent) {
+        const time = Date.parse(updatedAt);
+        pullRequests.add(new Option([ "#" + number + " " + title, t(isDraft && state === "OPEN" ? "Brouillon" : states[state] || state),
+          Number.isFinite(time) ? format.format(time) : "" ].filter(Boolean).join(" · "), number));
+      }
+      if ([...pullRequests.options].some(({ value }) => value === pullRequest.value.trim())) {
+        pullRequests.value = pullRequest.value.trim();
+      }
+      prStatus.textContent = recent.length ? "" : t("Aucune PR trouvée.");
+      pullRequests.disabled = !recent.length || loadingReview;
+    } catch (error) {
+      if (isCurrent()) prStatus.textContent = error.message;
+    }
+  }
+  prState.onchange = loadPullRequests;
   $("git-review-open").onclick = async () => {
     if (review.open) return;
+    const revision = ++pickerRevision;
+    reviewRepository = repository.value;
+    $("git-review-scope").textContent = reviewRepository || workspace()?.name || t("Dépôt du dossier");
     commits.replaceChildren(new Option(t("Choisir un commit", "Choose a commit"), ""));
     pullRequest.value = commitSha.value = reviewError.textContent = "";
     commitControls();
     review.showModal();
+    loadPullRequests();
     try {
-      const recent = await api("git/commits", {});
-      if (review.open) {
-        const format = new Intl.DateTimeFormat(document.documentElement.lang || "fr", { dateStyle: "short", timeStyle: "short" });
+      const recent = await api("git/commits", { repository: reviewRepository });
+      if (review.open && revision === pickerRevision) {
+        const format = dateFormat();
         commits.append(...recent.map(({ id, title, date }) => {
           const timestamp = Date.parse(date);
           const time = Number.isFinite(timestamp) ? format.format(timestamp) : "";
@@ -47,12 +92,20 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
         }));
       }
     } catch (error) {
-      if (review.open) reviewError.textContent = error.message;
+      if (review.open && revision === pickerRevision && !loadingReview) reviewError.textContent = error.message;
     }
   };
-  commits.onchange = () => { if (commits.value) pullRequest.value = commitSha.value = ""; commitControls(); };
-  pullRequest.oninput = () => { if (pullRequest.value) commits.value = commitSha.value = ""; commitControls(); };
-  commitSha.oninput = () => { if (commitSha.value) commits.value = pullRequest.value = ""; commitControls(); };
+  commits.onchange = () => { if (commits.value) pullRequests.value = pullRequest.value = commitSha.value = ""; commitControls(); };
+  pullRequests.onchange = () => {
+    pullRequest.value = pullRequests.value;
+    pullRequest.oninput();
+  };
+  pullRequest.oninput = () => {
+    pullRequests.value = [...pullRequests.options].some(({ value }) => value === pullRequest.value.trim()) ? pullRequest.value.trim() : "";
+    if (pullRequest.value) commits.value = commitSha.value = "";
+    commitControls();
+  };
+  commitSha.oninput = () => { if (commitSha.value) commits.value = pullRequests.value = pullRequest.value = ""; commitControls(); };
   $("git-review-cancel").onclick = () => review.close();
   review.oncancel = (event) => { if (loadingReview) event.preventDefault(); };
   reviewForm.onsubmit = async (event) => {
@@ -65,18 +118,49 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
     reviewError.textContent = t("Chargement du diff…", "Loading the diff…");
     try {
       const ticket = files.beginNavigation();
-      const data = await api("git/review", { kind: pr ? "pr" : "commit", id });
+      const data = await api("git/review", { kind: pr ? "pr" : "commit", id, repository: reviewRepository });
       review.close();
       files.openGitReview(data, ticket);
     } catch (error) { reviewError.textContent = error.message; }
     finally {
       loadingReview = false;
       for (const control of reviewForm.elements) control.disabled = false;
+      pullRequests.disabled = pullRequests.options.length <= 1;
       commitControls();
     }
   };
+  async function refreshRepositories(root, revision) {
+    if (repositoryScan?.root !== root || Date.now() >= repositoryScan.until) {
+      const result = api("git/repositories");
+      repositoryScan = { root, until: Date.now() + 10_000, result };
+    }
+    const scan = repositoryScan;
+    let data;
+    try { data = await scan.result; }
+    catch (error) {
+      if (repositoryScan === scan) repositoryScan = undefined;
+      if (revision === gitRevision) throw error;
+      return;
+    }
+    if (revision !== gitRevision) return;
+    const selected = repository.dataset.root === root ? repository.value : "";
+    repository.dataset.root = root;
+    repository.replaceChildren(...data.repositories.map((path) => new Option(path || t("Dépôt du dossier"), path)));
+    if (data.repositories.includes(selected)) repository.value = selected;
+    repository.hidden = data.repositories.length === 1 && data.repositories[0] === "";
+    $("git-review-toolbar").hidden = !data.repositories.length;
+    repository.title = t(data.truncated ? "Dépôts trouvés dans la limite de la recherche" : "Dépôt pour la revue Git");
+    repository.setAttribute("aria-label", t("Dépôt pour la revue Git"));
+    if (!data.repositories.includes("")) {
+      if (data.repositories.length) $("changes").replaceChildren(
+        element("p", t("Choisis un dépôt pour examiner ses commits."), "group-label"));
+    }
+  }
   async function refreshGit() {
+    const revision = ++gitRevision;
     if (!workspace()?.trusted) {
+      repositoryScan = undefined;
+      $("git-review-toolbar").hidden = true;
       $("git-count").textContent = "";
       $("branch").textContent = "";
       $("commit-form").hidden = true;
@@ -87,7 +171,6 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
       $("changes").replaceChildren(element("p", "Git est désactivé en mode restreint.", "group-label"));
       return;
     }
-    const revision = ++gitRevision;
     const info = await api("git");
     if (revision !== gitRevision) return;
     $("git-count").textContent = info.changes.length || "";
@@ -141,6 +224,7 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent 
       if (id === files.activeFile) files.renderDiff("");
     }
     files.gitMarks();
+    await refreshRepositories(workspace().root, revision);
   }
 
   async function perform(route, data) {

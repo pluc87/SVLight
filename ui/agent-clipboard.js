@@ -2,7 +2,8 @@ import { button, report, status } from "./dom.js";
 import { t } from "./i18n.js";
 import { actionPopover } from "./action-popover.js";
 
-const shellCode = "pre > code:is(.language-powershell, .language-ps1, .language-pwsh, .language-bash, .language-sh, .language-shell, .language-zsh, .language-fish, .language-cmd, .language-bat, .language-batch)";
+const codeBlock = "pre > code:not(.language-mermaid)";
+const agentAnswer = (message) => !message.matches(".user, .tool, .activity, .error");
 const pasteShape = "M9 4H5v16h14V4h-4M9 3h6v4H9z";
 
 export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, signal, pasteCommand }) {
@@ -50,13 +51,22 @@ export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, 
   }
 
   function addCommandActions(message) {
-    if (!pasteCommand || message.matches(".user, .tool, .activity, .error")) return;
-    for (const code of message.querySelectorAll(shellCode)) {
+    if (!agentAnswer(message)) return;
+    for (const code of message.querySelectorAll(codeBlock)) {
       const block = code.parentElement;
       if (block.nextElementSibling?.classList.contains("shell-command-action")) continue;
-      const paste = icon("Coller dans le terminal", pasteShape, () => pasteCommand(code.textContent));
-      paste.classList.add("shell-command-action");
-      block.after(paste);
+      const actions = document.createElement("div");
+      actions.className = "shell-command-action";
+      const copyCode = icon("Copier le bloc", copyShape, () => copy(code.textContent));
+      copyCode.dataset.label = "Copier le bloc";
+      copyCode.disabled = !navigator.clipboard?.writeText;
+      actions.append(copyCode);
+      if (pasteCommand) {
+        const paste = icon("Coller dans le terminal", pasteShape, () => pasteCommand(code.textContent));
+        paste.dataset.label = "Coller dans le terminal";
+        actions.append(paste);
+      }
+      block.after(actions);
     }
   }
 
@@ -115,7 +125,7 @@ export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, 
     status(result.name);
   }
 
-  function show(control, message, pointer) {
+  function show(control, message, pointer, code) {
     const clipboard = navigator.clipboard;
     const actions = [];
     if (message) {
@@ -123,9 +133,13 @@ export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, 
       if (selection && message.contains(selection.anchorNode) && message.contains(selection.focusNode) && selection.toString()) {
         const text = selection.toString();
         actions.push([t("Copier la sélection"), () => copy(text), Boolean(clipboard?.writeText)]);
-        if (pasteCommand && !message.matches(".user, .tool, .activity, .error")) {
+        if (pasteCommand && agentAnswer(message)) {
           actions.push([t("Coller dans le terminal"), () => pasteCommand(text), true]);
         }
+      } else if (code && agentAnswer(message)) {
+        const text = code.textContent;
+        actions.push([t("Copier le bloc"), () => copy(text), Boolean(clipboard?.writeText)]);
+        if (pasteCommand) actions.push([t("Coller dans le terminal"), () => pasteCommand(text), true]);
       }
       actions.push([t("Copier le message"), () => copy(textOf(message)), Boolean(clipboard?.writeText && textOf(message))]);
       actions.push([t("Insérer ce message dans le prompt"), () => insert(() => textOf(message)), visible(prompt)]);
@@ -148,7 +162,7 @@ export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, 
     const message = event.target.closest(".message");
     if (!message) return;
     event.preventDefault();
-    show(message, message, event);
+    show(message, message, event, event.target.closest("code"));
   }
   log.addEventListener("contextmenu", messageMenu);
   log.addEventListener("keydown", (event) => {
@@ -156,8 +170,8 @@ export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, 
   });
   document.addEventListener("vslight:languagechange", () => {
     toolbar.title = toolbar.ariaLabel = title();
-    for (const paste of log.querySelectorAll(".shell-command-action")) {
-      paste.title = paste.ariaLabel = t("Coller dans le terminal");
+    for (const control of log.querySelectorAll(".shell-command-action button[data-label]")) {
+      control.title = control.ariaLabel = t(control.dataset.label);
     }
   }, { signal });
   signal?.addEventListener("abort", () => { observer.disconnect(); menu.dispose(); }, { once: true });

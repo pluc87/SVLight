@@ -62,6 +62,7 @@ impl Terminal {
             && let Some(path) = profile.zcode_home()
         {
             program.env("ZCODE_DATA_BASE_DIR", path);
+            program.env_remove("ZCODE_CREDENTIALS_FILE");
         }
         program.env("TERM", "xterm-256color");
         program.env("PATH", scoped_path(root));

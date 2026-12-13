@@ -7,6 +7,7 @@ mod agent_worktree;
 mod cli_releases;
 mod cli_upgrade;
 mod codex;
+mod conversation_checkpoint;
 mod editor_action;
 mod file_encoding;
 mod file_watch;
@@ -42,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tauri::{
     AppHandle, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -55,6 +56,7 @@ type Result<T> = std::result::Result<T, String>;
 
 #[derive(Default)]
 struct WindowState {
+    agent_slots: agent_slots::AgentSlots,
     workspace: Option<Workspace>,
     initial_reference: Option<Value>,
     initial_agent: Option<String>,
@@ -137,6 +139,7 @@ impl WindowState {
 }
 
 struct Desktop {
+    restore_projects: AtomicBool,
     data: PathBuf,
     next_window: AtomicU64,
     next_agent_tab: AtomicU64,
@@ -144,7 +147,6 @@ struct Desktop {
     windows: Mutex<HashMap<String, Arc<Mutex<WindowState>>>>,
     active_threads: Arc<Mutex<HashSet<String>>>,
     active_acp_sessions: Arc<Mutex<HashSet<String>>>,
-    agent_slots: agent_slots::AgentSlots,
     turn_activity: turn_review::TurnActivity,
     editor_writes: Mutex<()>,
     worktree_windows: Mutex<()>,
@@ -276,6 +278,7 @@ impl Desktop {
             .min_inner_size(730.0, 480.0)
             .data_directory(self.data.join("webview"))
             .enable_clipboard_access()
+            .disable_drag_drop_handler()
             .on_navigation(|url| {
                 matches!(
                     (url.scheme(), url.host_str()),
@@ -370,6 +373,68 @@ impl Desktop {
                     .collect();
                 return Ok(Value::from(recent));
             }
+            "workspace/restore" => {
+                let trusted = window_state
+                    .lock()
+                    .unwrap()
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|workspace| workspace.trusted(&self.data));
+                ipc::authorize(route, trusted)?;
+                if window.label() != "main" || !self.restore_projects.swap(false, Ordering::AcqRel)
+                {
+                    return Ok(Value::Null);
+                }
+                let paths = body["paths"]
+                    .as_array()
+                    .ok_or("Liste de dossiers invalide.")?;
+                for path in recent_workspaces(&self.data) {
+                    let Some(workspace) = Workspace::open(&path, &self.data)
+                        .ok()
+                        .filter(|workspace| workspace.trusted(&self.data))
+                    else {
+                        continue;
+                    };
+                    let windows: Vec<_> = self.windows.lock().unwrap().values().cloned().collect();
+                    let already_open = windows.iter().any(|entry| {
+                        entry
+                            .lock()
+                            .unwrap()
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|other| other.root == workspace.root)
+                    });
+                    if already_open {
+                        continue;
+                    }
+                    let profile =
+                        Profile::remembered(&self.data, &workspace.profile_file(&self.data))
+                            .unwrap_or_default();
+                    let requested = paths.iter().take(RECENT_WORKSPACES).any(|value| {
+                        value
+                            .as_str()
+                            .is_some_and(|requested| path.as_os_str() == requested)
+                    });
+                    if !requested
+                        && !conversation_checkpoint::load(&self.data, &workspace.root, &profile.id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|records| !records.is_empty())
+                    {
+                        continue;
+                    }
+                    if let Err(error) = self.create_window(
+                        window.app_handle(),
+                        Some(workspace),
+                        None,
+                        profile,
+                        None,
+                    ) {
+                        eprintln!("Restauration SVLight : {error}");
+                    }
+                }
+                return Ok(Value::Null);
+            }
             "workspace/open" => {
                 let path = if let Some(requested) = body["path"].as_str() {
                     // Only reopen a folder the user already chose, never an arbitrary path from the page.
@@ -404,6 +469,11 @@ impl Desktop {
                 }
                 remember_workspace(&self.data, &workspace.root).map_err(detail)?;
                 state.stop();
+                state.profile = workspace
+                    .trusted(&self.data)
+                    .then(|| Profile::remembered(&self.data, &workspace.profile_file(&self.data)))
+                    .flatten()
+                    .unwrap_or_default();
                 let info = self.workspace_info(&workspace);
                 state.file_watch = None;
                 let _ = window.set_title(&window_title(Some(&workspace), window.label()));
@@ -459,6 +529,9 @@ impl Desktop {
             ipc::authorize(route, trusted)?;
             let profile =
                 Profile::select(&self.data, required(body, "id")?, body["create"] == true)?;
+            if let Some(workspace) = &state.workspace {
+                profile.remember(&workspace.profile_file(&self.data))?;
+            }
             if profile.id != state.profile.id {
                 state.stop();
                 state.profile = profile;
@@ -476,6 +549,20 @@ impl Desktop {
         }
         let trusted = workspace.trusted(&self.data);
         ipc::authorize(route, trusted)?;
+        if matches!(route, "conversations/load" | "conversations/save") {
+            drop(state);
+            if route == "conversations/load" {
+                return serde_json::to_value(conversation_checkpoint::load(
+                    &self.data,
+                    &workspace.root,
+                    &profile.id,
+                )?)
+                .map_err(detail);
+            }
+            let records = serde_json::from_value(body["records"].clone()).map_err(detail)?;
+            conversation_checkpoint::save(&self.data, &workspace.root, &profile.id, records)?;
+            return Ok(Value::Null);
+        }
         if route == "agent/tab/open" {
             let name = required(body, "agent")?;
             if !matches!(name, "codex" | "vibe" | "claude" | "opencode" | "zcode") {
@@ -514,12 +601,13 @@ impl Desktop {
                         .into(),
                 );
             }
-            let slot = self.agent_slots.reserve()?;
+            let slot = state.agent_slots.reserve()?;
             let id = self.next_agent_tab.fetch_add(1, Ordering::Relaxed);
             let tab = AgentTab {
                 agent: name.to_owned(),
                 state: Arc::new(Mutex::new(WindowState {
                     agent_reservation: Some(slot),
+                    agent_slots: state.agent_slots.clone(),
                     workspace: tab_workspace,
                     ..Default::default()
                 })),
@@ -655,26 +743,34 @@ impl Desktop {
             let approved = window
                 .dialog()
                 .message(format!(
-                    "Ouvrir ce fichier hors du dossier courant dans une nouvelle fenêtre ?\n\n{}",
+                    "Ouvrir ce fichier hors du dossier courant en lecture seule ?\n\n{}",
                     file.display()
                 ))
                 .title("Ouvrir le fichier")
                 .buttons(MessageDialogButtons::OkCancel)
                 .blocking_show();
             if approved {
+                let state = window_state.lock().unwrap();
+                if state.closed
+                    || state
+                        .workspace
+                        .as_ref()
+                        .is_none_or(|current| current.root != workspace.root)
+                    || !workspace.trusted(&self.data)
+                {
+                    return Err("Le dossier de travail a changé ou n’est plus fiable.".into());
+                }
+                drop(state);
+                if workspace.reference_path(name, from, true)? != file {
+                    return Err("Le lien a changé depuis la confirmation.".into());
+                }
                 let parent = file.parent().ok_or("Dossier du fichier introuvable.")?;
                 let destination = Workspace::open(parent, &self.data)?;
                 let name = destination.reference_name(&file)?;
-                let reference = serde_json::json!({
-                    "name": name, "line": body["line"].as_u64(), "column": body["column"].as_u64()
-                });
-                self.create_window(
-                    window.app_handle(),
-                    Some(destination),
-                    Some(reference),
-                    Profile::default(),
-                    None,
-                )?;
+                let (text, _) = destination.read(&name)?;
+                return Ok(
+                    serde_json::json!({"external": { "path": file, "title": name, "text": text }}),
+                );
             }
             return Ok(Value::Null);
         }
@@ -753,7 +849,12 @@ impl Desktop {
         if route.starts_with("git/") {
             let jobs = state.git_jobs.clone();
             drop(state);
-            if !workspace.git_enabled {
+            if !workspace.git_enabled
+                && !matches!(
+                    route,
+                    "git/repositories" | "git/commits" | "git/pull-requests" | "git/review"
+                )
+            {
                 return Err("Ce dossier ne contient pas de dépôt Git.".into());
             }
             return match route {
@@ -1191,22 +1292,29 @@ fn main() {
                 .map(PathBuf::from)
                 .unwrap_or(app.path().app_local_data_dir()?);
             fs::create_dir_all(&data)?;
-            let path = std::env::args_os()
+            let explicit_path = std::env::args_os()
                 .skip(1)
                 .find(|arg| !arg.to_string_lossy().starts_with('-'))
-                .map(PathBuf::from)
-                .or_else(|| {
-                    fs::read_to_string(data.join("last-workspace"))
-                        .ok()
-                        .map(PathBuf::from)
-                });
+                .map(PathBuf::from);
+            let restore_projects = explicit_path.is_none();
+            let path = explicit_path.or_else(|| {
+                fs::read_to_string(data.join("last-workspace"))
+                    .ok()
+                    .map(PathBuf::from)
+            });
             let initial = path
                 .as_deref()
                 .and_then(|path: &Path| Workspace::open(path, &data).ok());
             if let Some(workspace) = &initial {
                 let _ = remember_workspace(&data, &workspace.root);
             }
+            let profile = initial
+                .as_ref()
+                .filter(|workspace| workspace.trusted(&data))
+                .and_then(|workspace| Profile::remembered(&data, &workspace.profile_file(&data)))
+                .unwrap_or_default();
             let desktop = Arc::new(Desktop {
+                restore_projects: AtomicBool::new(restore_projects),
                 data,
                 next_window: AtomicU64::new(0),
                 next_agent_tab: AtomicU64::new(1),
@@ -1217,14 +1325,13 @@ fn main() {
                 windows: Mutex::default(),
                 active_threads: Arc::default(),
                 active_acp_sessions: Arc::default(),
-                agent_slots: Default::default(),
                 turn_activity: Default::default(),
                 editor_writes: Mutex::default(),
                 worktree_windows: Mutex::default(),
             });
             app.manage(desktop.clone());
             desktop
-                .create_window(app.handle(), initial, None, Profile::default(), None)
+                .create_window(app.handle(), initial, None, profile, None)
                 .map_err(std::io::Error::other)?;
             Ok(())
         })

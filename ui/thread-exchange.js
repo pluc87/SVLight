@@ -26,19 +26,26 @@ export const automaticWorkerModes = Object.freeze({
 export function assignAliases(group) {
   group.nextAlias ??= 1;
   const used = new Set(group.members.map((member) => member.alias));
+  const opened = new Set(group.exchange?.workers?.filter((request) => request.worker && !request.to)
+    .map((request) => request.worker));
   for (const member of group.members) {
+    if (opened.has(memberKey(member))) member.createdAsWorker = true;
     if (member.alias) continue;
     let name;
     do { name = "FIL-" + group.nextAlias++; } while (used.has(name));
     member.alias = name;
     used.add(name);
   }
+  if (group.exchange) {
+    const providers = usedWorkerProviders(group);
+    if (providers.size) group.exchange.workerProviders = [...providers];
+  }
 }
 
-function enqueue(group, to, kind, from, text) {
+function enqueue(group, to, kind, from, text, context) {
   const exchange = group.exchange;
   if (exchange.queue.length >= queueLimit) return false;
-  const job = { id: crypto.randomUUID(), to, kind, from, text, at: Date.now() };
+  const job = { ...context, id: crypto.randomUUID(), to, kind, from, text, at: Date.now() };
   const firstDiscussion = ["task", "coordinator"].includes(kind)
     ? exchange.queue.findIndex((entry) => entry.kind !== "task" && (kind === "task" || entry.kind !== "coordinator")) : -1;
   if (firstDiscussion >= 0) exchange.queue.splice(firstDiscussion, 0, job);
@@ -47,18 +54,29 @@ function enqueue(group, to, kind, from, text) {
 }
 
 export function answerDecision(group, id, answer) {
-  const decision = group?.exchange?.decisions?.find((entry) => entry.id === id && !entry.answer);
-  if (!decision || !peers(group).includes(decision.from)) throw Error("Cette décision n’est plus disponible.");
-  if (!enqueue(group, decision.from, "decision", undefined, answer.slice(0, messageLimit))) {
+  const decision = group?.exchange?.decisions?.find((entry) => entry.id === id);
+  if (!decision?.question || decision.withdrawn || !peers(group).includes(decision.from) ||
+      (decision.answer && (decision.answeredWithContext || decision.answer !== answer))) {
+    throw Error("Cette décision n’est plus disponible.");
+  }
+  const text = answer.trim().slice(0, messageLimit);
+  if (!text) throw Error("Saisis une réponse à cette question.");
+  if (!enqueue(group, decision.from, "decision", undefined, text, { decision: { id, question: decision.question } })) {
     throw Error("La file de relais est pleine.");
   }
-  decision.answer = answer.slice(0, messageLimit);
+  decision.answer = text;
+  decision.answeredWithContext = true;
 }
+
+export const unboundDecision = (job) => job.kind === "decision" && !(job.decision?.id && job.decision?.question);
 
 export function retryDelivery(group, id) {
   const entry = group?.exchange?.journal?.find((job) => job.id === id && job.error);
   if (!entry || entry.retried || !peers(group).includes(entry.to)) throw Error("Cet envoi n’est plus disponible.");
-  if (!enqueue(group, entry.to, entry.kind, entry.from, entry.text)) throw Error("La file de relais est pleine.");
+  if (unboundDecision(entry)) throw Error("Renvoyer la réponse depuis sa question dans Décisions.");
+  if (!enqueue(group, entry.to, entry.kind, entry.from, entry.text, {
+    decision: entry.decision, workerRequest: entry.workerRequest,
+  })) throw Error("La file de relais est pleine.");
   entry.retried = true;
 }
 
@@ -134,22 +152,48 @@ export function pendingWorker(group, id) {
     (!entry.to || peers(group).includes(entry.to)));
 }
 
+function usedWorkerProviders({ exchange, members }) {
+  const used = new Set(exchange?.workerProviders);
+  for (const member of members) if (member.createdAsWorker) used.add(member.agent);
+  for (const request of exchange?.workers || []) {
+    if (request.worker && !request.to) used.add(request.provider || "codex");
+  }
+  return used;
+}
+
+export function automaticWorkerRequests(group) {
+  const exchange = group.exchange;
+  if (!automaticTasks(group) || !exchange || exchange.paused || exchange.queue.length >= queueLimit) return [];
+  const used = usedWorkerProviders(group);
+  const ready = [];
+  for (const request of exchange.workers || []) {
+    const provider = request.provider || "codex";
+    if (request.to || used.has(provider) || !Object.hasOwn(automaticWorkerModes, provider) ||
+        !pendingWorker(group, request.id)) continue;
+    used.add(provider);
+    if (!request.autoError) ready.push(request);
+  }
+  return ready;
+}
+
 export function launchWorker(group, id, member) {
   const request = pendingWorker(group, id);
   if (!request) throw Error("Cette demande de couloir n’est plus disponible.");
+  const context = { workerRequest: request.id };
   if (request.to) {
-    if (!enqueue(group, request.to, "task", request.from, request.text)) throw Error("La file de relais est pleine.");
+    if (!enqueue(group, request.to, "task", request.from, request.text, context)) throw Error("La file de relais est pleine.");
     request.worker = request.to;
     return;
   }
   if (member.agent !== (request.provider || "codex")) throw Error("Le couloir ouvert ne correspond pas à la demande.");
   const to = memberKey(member);
-  if (peers(group).includes(to) || !enqueue(group, to, "task", request.from, request.text)) {
+  if (peers(group).includes(to) || !enqueue(group, to, "task", request.from, request.text, context)) {
     throw Error("Impossible d’ajouter la tâche du couloir.");
   }
   group.exchange.ready.push(to);
-  enroll(group, member);
+  enroll(group, { ...member, createdAsWorker: true });
   request.worker = to;
+  delete request.autoError;
   request.alias = group.members.find((item) => memberKey(item) === to).alias;
 }
 
@@ -182,16 +226,22 @@ export function threadPrompt(group, job, label) {
     group.mission ? "Objectif commun saisi par Luc :\n" + JSON.stringify(group.mission) :
       "Aucun objectif commun n’a été saisi. Appuie-toi sur ce que Luc a déjà demandé dans ton fil. Si l’objectif ou le périmètre te manque, demande-le via LUC: avant de répartir ou d’exécuter du travail.",
     "Reste dans ce groupe et dans les onglets gérés par SVLight. SVLight lit les directives dans ta réponse et les achemine lui-même. N’utilise pas le terminal, un CLI, un autre processus SVLight ou une nouvelle fenêtre pour contacter un agent. Respecte les règles du projet et les autorisations de ton fil.",
-    "Écris les directives en texte brut, au début d’une ligne, hors liste et hors bloc de code. RELAIS ALIAS: message envoie une information ou une question. Remplace ALIAS par l’alias exact du tableau. Sépare les alias par des virgules pour plusieurs destinataires, ou utilise RELAIS TOUS: pour les autres fils du groupe. Un relais peut avoir plusieurs paragraphes ; termine-le par une ligne FIN RELAIS avant de reprendre ta réponse. Une ligne LUC: question crée une demande de décision dans SVLight. Un simple accusé de réception reste dans ton fil.",
+    "Écris les directives en texte brut, au début d’une ligne, hors liste et hors bloc de code. RELAIS ALIAS: message envoie une information ou une question. Remplace ALIAS par l’alias exact du tableau. Sépare les alias par des virgules pour plusieurs destinataires, ou utilise RELAIS TOUS: pour les autres fils du groupe. Un relais peut avoir plusieurs paragraphes ; termine-le par une ligne FIN RELAIS avant de reprendre ta réponse. Pour demander une décision dans SVLight, écris une question autonome par ligne LUC: avec l’action et le couloir concernés. Un simple accusé de réception reste dans ton fil.",
   ];
   if (leadRole) {
+    const pending = (group.exchange?.decisions || []).filter(({ answer, closeTarget }) => !answer && !closeTarget);
+    header.push("File de questions pour Luc : LUC SUJET: question affiche une question avec un sujet stable (lettres, chiffres et tirets). Réutilise le même sujet si une info change la question. Pour réviser une question existante, y compris celle d’un autre fil, utilise LUC IDENTIFIANT: nouvelle question avec son identifiant ci-dessous. RETIRER QUESTION IDENTIFIANT: motif retire une question devenue inutile ou en double. Ne repose pas une question inchangée et ne présume jamais de sa réponse." +
+      (pending.length ? "\nQuestions en attente (données citées) :\n" + pending.map(({ id, topic, question, from }) =>
+        JSON.stringify({ id, topic, fil: routesForDecision(group, from), question: question.slice(0, 240) })).join("\n") : ""));
     header.push("Transforme la demande de Luc en lots indépendants. Choisis les fils selon le travail déjà engagé et les compétences attendues. Évite les écritures concurrentes sur les mêmes fichiers et attends les prérequis avant d’affecter un lot. Suis les résultats, les vérifications et les blocages, puis synthétise les écarts et les décisions pour Luc.");
     header.push("Pour affecter un lot à un fil existant, écris TÂCHE ALIAS: sur une seule ligne, avec un seul destinataire. " +
       "Donne le contexte utile, les entrées ou fichiers, le périmètre et les contraintes, le livrable, puis la vérification attendue. Limite la tâche à 4 000 caractères. " +
       (automaticTasks(group) ? "Tâches auto est activé : SVLight met ces affectations en file sans validation individuelle. Affecte uniquement les lots qui entrent dans le périmètre convenu avec Luc et qui peuvent démarrer. Demande une décision si le périmètre, les autorisations ou le résultat attendu sont ambigus." :
         "Tâches auto est désactivé : chaque affectation attend la validation de Luc dans Décisions. Tu peux utiliser RELAIS pour cadrer un lot en attendant."));
-    header.push("Pour proposer un nouveau fil, écris COULOIR CODEX:, COULOIR VIBE: ou COULOIR ZCODE:, suivi d’une tâche autonome sur la même ligne. Chaque ouverture attend la validation de Luc dans Décisions, y compris avec Tâches auto. SVLight ouvre alors un onglet dans sa fenêtre et transmet la tâche." +
-      (automaticTasks(group) ? " À l’ouverture, SVLight configure le couloir avec Smart Allow pour Codex, l’approbation intelligente pour Vibe ou le mode Autonome pour ZCode." : ""));
+    header.push("Pour proposer un nouveau fil, écris COULOIR CODEX:, COULOIR VIBE: ou COULOIR ZCODE:, suivi d’une tâche autonome sur la même ligne. SVLight ouvre un onglet dans sa fenêtre et transmet la tâche." +
+      (automaticTasks(group) ? " SVLight peut ouvrir automatiquement le premier couloir de chaque type dans ce groupe. Les suivants attendent la validation de Luc dans Décisions. Les modes sont Smart Allow pour Codex, l’approbation intelligente pour Vibe et le mode Autonome pour ZCode." :
+        " Chaque ouverture attend la validation de Luc dans Décisions."));
+    header.push("À chaque compte rendu de fin de lot, passe en revue les couloirs du groupe. Dès qu’un couloir a rendu le résultat attendu et n’a plus de tâche, relais, question ou relance en attente, propose de le fermer et de le délier avec FERMER ALIAS: résultat livré et raison de la fermeture. Propose-le aussi si Luc te le demande. Une attente, une absence de réponse ou un tour long ne signifie pas que le travail est terminé. SVLight présente la demande dans Décisions pour validation.");
     const other = group.members.findIndex((member) => memberKey(member) !== job.to);
     if (other >= 0) {
       header.push("Exemple de syntaxe uniquement, à ne pas recopier tel quel :\n" +
@@ -212,7 +262,12 @@ export function threadPrompt(group, job, label) {
   }
   if (job.kind === "mission") header.push("Luc a mis à jour l’objectif commun. Tiens compte de la nouvelle version dans la suite de l’échange.");
   if (job.kind === "timer") header.push("Minuterie SVLight écoulée. Reprends le fil, indique où tu en es et transmets la prochaine question utile si nécessaire.");
-  if (job.kind === "decision") header.push("Décision émise par Luc :\n" + JSON.stringify(job.text));
+  if (job.kind === "decision" && job.decision) {
+    header.push("Applique la réponse de Luc exclusivement à la question citée ci-dessous. Elle ne confirme aucune autre question ou réponse antérieure. Si la question contient plusieurs actions et que la réponse ne les distingue pas, demande une précision.\n" +
+      "Identifiant de la décision : " + job.decision.id + "\n" +
+      "Question d’origine de l’agent :\n" + JSON.stringify(job.decision.question) + "\n" +
+      "Décision émise par Luc :\n" + JSON.stringify(job.text));
+  }
   if (job.kind === "relay" || job.kind === "task") {
     const sender = group.members.find((member) => memberKey(member) === job.from);
     header.push("Message cité de " + (sender ? sender.alias : "l’autre fil") + " :\n" +
@@ -238,19 +293,27 @@ export function splitLinkedReply(value) {
     }
     const line = /^(?: {4}|\t)/.test(raw) ? "" : raw.trim();
     const relay = /^RELAIS[ \t]+([\w, -]{1,180}):[ \t]*(.*)$/i.exec(line);
-    const decision = /^LUC[ \t]*:[ \t]*(\S.*)$/i.exec(line);
+    const decision = /^LUC(?:[ \t]+([a-z0-9][a-z0-9_-]{0,47}))?[ \t]*:[ \t]*(\S.*)$/i.exec(line);
+    const withdrawal = /^RETIRER QUESTION[ \t]+([a-z0-9][a-z0-9_-]{0,47})[ \t]*:[ \t]*(\S.*)$/i.exec(line);
     const worker = /^COULOIR[ \t]+(CODEX|VIBE|ZCODE|ZAI|Z\.AI)[ \t]*:[ \t]*(\S.*)$/i.exec(line);
     const task = /^T[ÂA]CHE[ \t]+([\w -]{1,40}):[ \t]*(\S.*)$/i.exec(line);
+    const close = /^FERMER[ \t]+([\w -]{1,40}):[ \t]*(\S.*)$/i.exec(line);
     if (relay) {
       relayLines = [relay[2]];
       directives.push({ targets: relay[1].toUpperCase().trim(), lines: relayLines });
+    } else if (close) {
+      relayLines = undefined;
+      directives.push({ close: close[1].trim().toUpperCase(), text: close[2].slice(0, messageLimit) });
     } else if (task) {
       relayLines = undefined;
       directives.push({ worker: task[2], assignee: task[1].trim().toUpperCase() });
+    } else if (withdrawal) {
+      relayLines = undefined;
+      directives.push({ withdrawQuestion: withdrawal[1].toLowerCase(), text: withdrawal[2].slice(0, messageLimit) });
     } else if (decision || worker) {
       relayLines = undefined;
       const provider = worker?.[1].toLowerCase();
-      directives.push(decision ? { question: decision[1].slice(0, messageLimit) } :
+      directives.push(decision ? { question: decision[2].slice(0, messageLimit), topic: decision[1]?.toLowerCase() } :
         { worker: worker[2], provider: ["zai", "z.ai"].includes(provider) ? "zcode" : provider });
     } else if (relayLines && /^FIN RELAIS$/i.test(line)) {
       relayLines = undefined;
@@ -264,8 +327,8 @@ export function splitLinkedReply(value) {
 
 function directivesOf(value) {
   return (Array.isArray(value) ? value : [value]).flatMap((item) => {
-    if (typeof item !== "string") return item?.targets || item?.question || item?.worker ? [item] : [];
-    const marker = /(?:^|\n) {0,3}(?:RELAIS[ \t]|LUC[ \t]*:|COULOIR[ \t]|T[ÂA]CHE[ \t])/i;
+    if (typeof item !== "string") return item?.targets || item?.question || item?.worker || item?.close || item?.withdrawQuestion ? [item] : [];
+    const marker = /(?:^|\n) {0,3}(?:RELAIS[ \t]|LUC[ \t:]|RETIRER QUESTION[ \t]|COULOIR[ \t]|T[ÂA]CHE[ \t]|FERMER[ \t])/i;
     return marker.test(item) ? splitLinkedReply(item).directives : [];
   });
 }
@@ -274,10 +337,15 @@ export function parseLinkedReply(value, routes, sender) {
   const outgoing = [];
   const unresolved = new Set();
   const workers = [];
-  let question;
+  const questionChanges = [];
+  const closures = [];
   let invalidRelay = false;
   for (const item of directivesOf(value)) {
-    if (item.question) { question = item.question; continue; }
+    if (item.question || item.withdrawQuestion) {
+      questionChanges.push(item);
+      continue;
+    }
+    if (item.close) { closures.push(item); continue; }
     if (item.worker) { workers.push(item); continue; }
     if (!item.text || item.text.length > relayLimit) { invalidRelay = true; continue; }
     const targets = item.targets.split(",").map((target) => target.trim());
@@ -291,18 +359,71 @@ export function parseLinkedReply(value, routes, sender) {
       }
     }
   }
-  return { outgoing, question, workers, unresolved: [...unresolved], invalidRelay };
+  return { outgoing, questionChanges, workers, closures, unresolved: [...unresolved], invalidRelay };
 }
 
 function groupRoutes(group) {
   return group.members.map((item, index) => ({ id: memberKey(item), alias: alias(item, index) }));
 }
 
+function routesForDecision(group, from) {
+  const index = group.members.findIndex((member) => memberKey(member) === from);
+  return index < 0 ? "" : alias(group.members[index], index);
+}
+
+const questionKey = (text) => text.normalize("NFC").toLowerCase().trim().replace(/\s+/g, " ").replace(/[?!. ]+$/, "");
+
+function updateQuestions(group, sender, changes) {
+  if (!changes.length) return "";
+  const coordinator = sender === group.coordinator;
+  const decisions = group.exchange.decisions ??= [];
+  let error = "";
+  for (const { question, topic, withdrawQuestion, text } of changes) {
+    const key = withdrawQuestion || topic;
+    const index = key ? decisions.findIndex((item) => !item.answer && !item.closeTarget &&
+      (item.id === key || (item.from === sender && item.topic === key))) : -1;
+    if (withdrawQuestion) {
+      if (!coordinator || index < 0) { error = "Cette question ne peut plus être retirée par le coordinateur."; continue; }
+      decisions[index].answer = text;
+      decisions[index].withdrawn = true;
+      continue;
+    }
+    if (index >= 0 && !coordinator && decisions[index].from !== sender) continue;
+    if (decisions.some((item, position) => !item.closeTarget && item.from === sender &&
+        questionKey(item.question) === questionKey(question) && (!topic || position === index || item.topic === topic))) continue;
+    if (index < 0 && key && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(key)) {
+      error = "Cette question n’est plus en attente.";
+      continue;
+    }
+    const previous = decisions[index];
+    const item = { id: crypto.randomUUID(), from: sender, question, topic: previous ? previous.topic : topic,
+      at: previous?.at ?? Date.now(), updated: index >= 0 };
+    if (previous) decisions[index] = item;
+    else {
+      if (decisions.length >= 40) {
+        const archived = decisions.findIndex(({ answer }) => answer);
+        if (archived < 0) { error = "La liste de décisions est pleine."; continue; }
+        decisions.splice(archived, 1);
+      }
+      decisions.push(item);
+    }
+  }
+  return error;
+}
+
 function applyReply(group, sender, response, label, entry, routes = groupRoutes(group)) {
   const ex = group.exchange;
-  const { outgoing, question, workers, unresolved, invalidRelay } = parseLinkedReply(response || "", routes, sender);
+  const { outgoing, questionChanges, workers, closures, unresolved, invalidRelay } = parseLinkedReply(response || "", routes, sender);
   let problem = unresolved.length ? "Destinataire introuvable dans ce groupe : " + unresolved.join(", ") : "";
   if (invalidRelay) problem = "Le relais est vide ou dépasse 8 000 caractères. Raccourcis le message puis renvoie-le.";
+  if (sender === group.coordinator) for (const { close, text } of closures) {
+    const target = routes.find((route) => route.id !== sender && route.alias === close);
+    if (!target || !peers(group).includes(target.id)) continue;
+    ex.decisions ??= [];
+    if (ex.decisions.length < 40 && !ex.decisions.some((item) => item.closeTarget === target.id && !item.answer)) {
+      ex.decisions.push({ id: crypto.randomUUID(), from: sender, question: text, closeTarget: target.id, closeAlias: close, at: Date.now() });
+    }
+  }
   if (workers.length && sender !== group.coordinator) problem = "Seul le coordinateur peut demander un couloir.";
   if (workers.length && sender === group.coordinator) {
     const previous = ex.workers || [];
@@ -337,12 +458,7 @@ function applyReply(group, sender, response, label, entry, routes = groupRoutes(
     }
     ex.workers = [...approved.slice(-12), ...pending];
   }
-  if (question) {
-    ex.decisions ??= [];
-    if (ex.decisions.length >= 40) ex.decisions = ex.decisions.filter((decision) => !decision.answer);
-    if (ex.decisions.length < 40) ex.decisions.push({ id: crypto.randomUUID(), from: sender, question, at: Date.now() });
-    else problem = "La liste de décisions est pleine.";
-  }
+  problem = updateQuestions(group, sender, questionChanges) || problem;
   const relayed = new Set();
   for (const { to, text } of outgoing) {
     if (!peers(group).includes(to) || ex.queue.some((pending) => pending.from === sender && pending.to === to && pending.text === text)) continue;
@@ -418,19 +534,23 @@ export function createThreadExchange({ key, read, mutate, enabled, busy, dispatc
         if (entry) entry.error = "Remise incertaine après la fermeture d’une fenêtre.";
         return false;
       });
-      const updated = activeJobs.length !== previous.length;
+      let updated = activeJobs.length !== previous.length;
       if (activeJobs.length) ex.inFlight = activeJobs;
       else delete ex.inFlight;
       for (const [to, timer] of Object.entries(ex.timers)) {
-        if (timer.due <= Date.now()) {
-          if (enqueue(group, to, "timer")) delete ex.timers[to];
+        if (timer.due > Date.now() ||
+          ex.queue.some((job) => job.kind === "timer" && job.to === to) ||
+          ex.journal.some((job) => job.kind === "timer" && job.to === to && activeJobs.includes(job.id))) continue;
+        if (enqueue(group, to, "timer")) {
+          armAfterActivity(ex, to);
+          updated = true;
         }
       }
       const index = ex.queue.findIndex((job) => {
         if (job.retryAt > Date.now()) return false;
         if (job.kind === "relay" && (ex.pairs?.[pairKey(job.from, job.to)]?.until ?? 0) > Date.now()) return false;
         const member = group.members.find((item) => memberKey(item) === job.to);
-        return member && !dispatching.has(dispatchKey(member)) &&
+        return member && !member.paused && !dispatching.has(dispatchKey(member)) &&
           !ex.journal.some((entry) => entry.to === job.to && activeJobs.includes(entry.id)) &&
           !busy(member, held, storage);
       });
@@ -490,8 +610,11 @@ export function createThreadExchange({ key, read, mutate, enabled, busy, dispatc
         if (entry) entry.delivered = Date.now();
       }).then(changed).catch(failed);
     };
-    try { response = await deliver(member, text, true, stillActive, delivered, source, owner); }
-    catch (failure) { error = failure.message; cancelled = failure.deliveryCancelled; }
+    if (unboundDecision(job)) error = "Réponse ancienne sans question associée. Renvoyer depuis sa question dans Décisions.";
+    else {
+      try { response = await deliver(member, text, true, stillActive, delivered, source, owner); }
+      catch (failure) { error = failure.message; cancelled = failure.deliveryCancelled; }
+    }
     await mutate(storage, groupId, (group) => {
       const ex = group?.exchange;
       if (!ex || !running(ex).includes(job.id)) return;
@@ -511,10 +634,11 @@ export function createThreadExchange({ key, read, mutate, enabled, busy, dispatc
         }
         entry.error = error;
         if (cancelled) entry.cancelled = true;
+        armAfterActivity(ex, job.to);
         return;
       }
       entry.reply = (Array.isArray(response) ? response.join("\n\n") : response || "").trim().slice(-messageLimit);
-      if (job.kind !== "timer") armAfterActivity(ex, job.to);
+      armAfterActivity(ex, job.to);
       if (peers(group).includes(job.to)) applyReply(group, job.to, response, label, entry, routes);
     });
     changed();

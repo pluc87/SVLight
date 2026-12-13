@@ -81,20 +81,73 @@ fn github_repo(remote: &str) -> Option<&str> {
     }
 }
 
+fn github_origin(root: &Path, jobs: &CommandJobs) -> Result<Option<String>> {
+    let mut git = git_command(root)?;
+    let origin = capture(
+        git.current_dir(root).args(["remote", "get-url", "origin"]),
+        jobs,
+        4096,
+    );
+    Ok(origin
+        .ok()
+        .and_then(|(url, _)| github_repo(&url).map(str::to_owned)))
+}
+
+fn github_command(root: &Path) -> Result<Command> {
+    let executable =
+        cli_for_workspace("gh", Some(root)).ok_or("GitHub CLI (gh) est introuvable.")?;
+    let mut command = scoped_command(&executable, root);
+    command
+        .current_dir(root)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_PAGER", "cat");
+    Ok(command)
+}
+
+pub fn pull_requests(root: &Path, jobs: &CommandJobs, body: &Value) -> Result<Value> {
+    let state = match body["state"].as_str() {
+        Some(state @ ("open" | "all")) => state,
+        _ => return Err("Filtre de PR invalide.".into()),
+    };
+    let Some(repository) = github_origin(root, jobs)? else {
+        return Ok(Value::Null);
+    };
+    let (records, _) = capture(
+        github_command(root)?.args([
+            "pr",
+            "list",
+            "--repo",
+            &repository,
+            "--state",
+            state,
+            "--limit",
+            "30",
+            "--json",
+            "number,title,state,isDraft,updatedAt",
+        ]),
+        jobs,
+        128_000,
+    )?;
+    serde_json::from_str(&records).map_err(detail)
+}
+
 pub fn review(root: &Path, jobs: &CommandJobs, body: &Value) -> Result<Value> {
     let kind = required(body, "kind")?;
     let id = required(body, "id")?;
-    let (title, context, diff, truncated) = match kind {
+    let (title, context, revision, diff, truncated, pull_request) = match kind {
         "commit"
             if (7..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
         {
             let mut git = git_command(root)?;
-            let (title, _) = capture(
+            let (metadata, _) = capture(
                 git.current_dir(root)
-                    .args(["show", "-s", "--format=%s", id, "--"]),
+                    .args(["show", "-s", "--format=%H%x1f%s", id, "--"]),
                 jobs,
                 4096,
             )?;
+            let (sha, title) = metadata
+                .split_once('\u{1f}')
+                .ok_or("Commit Git introuvable.")?;
             let mut git = git_command(root)?;
             let (diff, truncated) = capture(
                 git.current_dir(root).args([
@@ -108,7 +161,7 @@ pub fn review(root: &Path, jobs: &CommandJobs, body: &Value) -> Result<Value> {
                     "--no-textconv",
                     "--no-color",
                     "--find-renames",
-                    id,
+                    sha,
                     "--",
                 ]),
                 jobs,
@@ -116,48 +169,42 @@ pub fn review(root: &Path, jobs: &CommandJobs, body: &Value) -> Result<Value> {
             )?;
             (
                 title.trim().to_owned(),
-                format!("Commit {id}"),
+                format!("Commit {sha}"),
+                sha.to_owned(),
                 diff,
                 truncated,
+                None,
             )
         }
         "pr" if id.parse::<u32>().is_ok_and(|number| number > 0)
             && id.bytes().all(|byte| byte.is_ascii_digit()) =>
         {
-            let mut git = git_command(root)?;
-            let (origin, _) = capture(
-                git.current_dir(root).args(["remote", "get-url", "origin"]),
-                jobs,
-                4096,
-            )?;
-            let repository = github_repo(&origin)
+            let repository = github_origin(root, jobs)?
                 .ok_or("La revue de PR exige un dépôt GitHub configuré sur origin.")?;
-            let executable =
-                cli_for_workspace("gh", Some(root)).ok_or("GitHub CLI (gh) est introuvable.")?;
-            let gh = || {
-                let mut command = scoped_command(&executable, root);
-                command
-                    .current_dir(root)
-                    .env("GH_PROMPT_DISABLED", "1")
-                    .env("GH_PAGER", "cat");
-                command
-            };
             let (metadata, _) = capture(
-                gh().args([
+                github_command(root)?.args([
                     "pr",
                     "view",
                     id,
                     "--repo",
-                    repository,
+                    &repository,
                     "--json",
-                    "title,baseRefName,headRefName",
+                    "title,baseRefName,headRefName,baseRefOid,headRefOid",
                 ]),
                 jobs,
                 16_000,
             )?;
             let metadata: Value = serde_json::from_str(&metadata).map_err(detail)?;
             let (diff, truncated) = capture(
-                gh().args(["pr", "diff", id, "--repo", repository, "--color", "never"]),
+                github_command(root)?.args([
+                    "pr",
+                    "diff",
+                    id,
+                    "--repo",
+                    &repository,
+                    "--color",
+                    "never",
+                ]),
                 jobs,
                 DIFF_LIMIT,
             )?;
@@ -169,13 +216,15 @@ pub fn review(root: &Path, jobs: &CommandJobs, body: &Value) -> Result<Value> {
                     metadata["headRefName"].as_str().unwrap_or(""),
                     metadata["baseRefName"].as_str().unwrap_or("")
                 ),
+                format!("{}:{}", metadata["baseRefOid"], metadata["headRefOid"]),
                 diff,
                 truncated,
+                Some(format!("{repository}#{}", id.parse::<u32>().unwrap())),
             )
         }
         _ => return Err("Sélectionne un commit ou saisis un numéro de PR valide.".into()),
     };
     Ok(
-        json!({"title":title,"context":context,"digest":version(diff.as_bytes()),"diff":diff,"truncated":truncated}),
+        json!({"title":title,"context":context,"revision":revision,"digest":version(diff.as_bytes()),"diff":diff,"truncated":truncated,"pullRequest":pull_request}),
     )
 }

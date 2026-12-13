@@ -355,7 +355,12 @@ export function mount(state, parent, { searchProject, semanticNavigation, codeAc
   return editor;
 }
 
-export function mountReader(source, parent, annotate, text) {
+export async function readerSource(title, text) {
+  const syntax = await LanguageDescription.matchFilename(languages, title)?.load().catch(() => null);
+  return EditorState.create({ doc: text.replaceAll("\r\n", "\n"), extensions: syntax || [] });
+}
+
+export function mountReader(source, parent, annotate, text, { label = "Fichier à droite, lecture seule", moved } = {}) {
   const syntax = source.facet(activeLanguage);
   const reader = new EditorView({
     parent,
@@ -363,10 +368,11 @@ export function mountReader(source, parent, annotate, text) {
       doc: text === undefined ? source.doc : Text.of(text.split(/\r?\n/)),
       extensions: [
         EditorState.readOnly.of(true), EditorView.editable.of(false),
-        EditorView.contentAttributes.of({ tabindex: "0", "aria-label": "Fichier à droite, lecture seule" }),
+        EditorView.contentAttributes.of({ tabindex: "0", "aria-label": label }),
         theme, labels, syntaxHighlighting(colors), syntax?.extension || [],
         lineNumbers(), reviewMarkers, secretMask.extension, lineWrap.of([]), drawSelection(), highlightActiveLineGutter(),
         search({ top: true }), keymap.of(searchKeymap), editorMenu(undefined, false),
+        moved ? EditorView.updateListener.of((update) => { if (update.selectionSet) moved(); }) : [],
       ],
     }),
   });

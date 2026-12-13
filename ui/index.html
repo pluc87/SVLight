@@ -94,9 +94,12 @@
       </div>
       <div id="file-history" class="sidebar-body" hidden></div>
       <div id="git" class="sidebar-body" hidden>
+        <div id="git-review-toolbar" hidden>
+          <select id="git-review-repository" aria-label="Dépôt pour la revue Git" hidden></select>
+          <button id="git-review-open" class="outline" type="button" title="Examiner un commit ou une PR" aria-label="Examiner un commit ou une PR">Revue Git…</button>
+        </div>
         <div id="git-toolbar" hidden>
           <select id="git-branch" aria-label="Branche Git"></select>
-          <button id="git-review-open" class="outline" type="button" title="Examiner un commit ou une PR" aria-label="Examiner un commit ou une PR">Revue Git…</button>
           <button id="git-pull" class="outline" type="button" title="Pull en avance rapide uniquement">Pull</button>
           <button id="git-push" class="outline" type="button" title="Push de la branche active">Push</button>
           <button id="git-worktrees-toggle" class="outline" type="button" aria-controls="git-worktrees" aria-expanded="false">Worktrees</button>
@@ -448,6 +451,7 @@
       <div class="bar">
         <span class="panel-label">Terminal</span>
         <div id="terminal-tabs" class="tabs" aria-label="Terminaux ouverts"></div>
+        <button id="terminal-json" class="icon" type="button" title="Afficher le JSON" aria-label="Afficher le JSON" disabled>{}</button>
         <button id="new-terminal" class="icon" type="button" title="Nouveau terminal" aria-label="Nouveau terminal">＋</button>
         <button id="admin-terminal" class="icon" type="button" title="PowerShell administrateur" aria-label="PowerShell administrateur">⛨</button>
         <button id="hide-terminal" class="icon" type="button" title="Replier" aria-label="Replier">⌄</button>
@@ -459,6 +463,7 @@
   </main>
   <footer class="statusbar">
     <div class="status-start">
+      <button id="status-workspace" type="button" hidden></button>
       <button id="workspace-trust" type="button" title="Gérer la confiance du dossier" hidden></button>
       <button id="branch" title="Afficher Git" type="button">Git</button>
       <output id="status" aria-live="polite"></output>
@@ -510,8 +515,14 @@
   <dialog class="result-dialog" id="git-review-picker" aria-labelledby="git-review-title">
     <header class="dialog-bar"><h2 id="git-review-title">Examiner un commit ou une PR</h2></header>
     <form id="git-review-form">
+      <p id="git-review-scope" class="group-label"></p>
       <label>Commits récents <select id="git-review-commit"></select></label>
       <label>SHA du commit <input id="git-review-sha" pattern="[a-fA-F0-9]{7,64}" maxlength="64"></label>
+      <div id="git-review-pr-picker">
+        <label>PR récentes <select id="git-review-pr-list"></select></label>
+        <select id="git-review-pr-state" aria-label="État des PR"><option value="open">Ouvertes</option><option value="all">Tous les états</option></select>
+        <small id="git-review-pr-status" role="status"></small>
+      </div>
       <label>Numéro de PR GitHub <input id="git-review-pr" inputmode="numeric" pattern="[0-9]+" maxlength="10"></label>
       <div class="entry-actions" id="git-commit-actions">
         <button id="git-copy-sha" class="outline" type="button">Copier le SHA</button>

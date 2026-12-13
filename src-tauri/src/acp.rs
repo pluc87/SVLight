@@ -59,6 +59,7 @@ pub struct Acp {
     busy: AtomicBool,
     initialized: AtomicBool,
     pub prompt_images: AtomicBool,
+    browser_auth: AtomicBool,
     pub alive: AtomicBool,
 }
 
@@ -112,9 +113,6 @@ impl Acp {
             process
                 .args(["app-server", "--stdio"])
                 .env("ZCODE_SVLIGHT_STANDALONE", "1");
-            if let Some(path) = profile.zcode_home() {
-                process.env("ZCODE_DATA_BASE_DIR", path);
-            }
         } else if is_claude_shim
             && std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none()
             && let Ok(claude) = managed_cli("claude", Some(&workspace.root))
@@ -148,6 +146,7 @@ impl Acp {
             busy: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             prompt_images: AtomicBool::new(false),
+            browser_auth: AtomicBool::new(false),
             alive: AtomicBool::new(true),
         });
         let stdout = child.stdout.take().ok_or("Sortie ACP indisponible.")?;
@@ -196,6 +195,12 @@ impl Acp {
                 }
                 self.prompt_images.store(
                     value["agentCapabilities"]["promptCapabilities"]["image"] == true,
+                    Ordering::Release,
+                );
+                self.browser_auth.store(
+                    value["authMethods"].as_array().is_some_and(|methods| {
+                        methods.iter().any(|method| method["id"] == "browser-auth")
+                    }),
                     Ordering::Release,
                 );
                 self.initialized.store(true, Ordering::Release);
@@ -324,7 +329,7 @@ impl Acp {
                             {
                                 reply.push(update["messageId"].as_str(), text);
                             }
-                            self.event("text", json!({ "role": update["sessionUpdate"], "text": update["content"]["text"], "messageId": update["messageId"] }));
+                            self.event("text", json!({ "role": update["sessionUpdate"], "text": update["content"]["text"], "messageId": update["messageId"], "timestamp": update["timestamp"] }));
                         }
                     }
                     Some("tool_call") => self.event("activity", update["title"].clone()),
@@ -581,6 +586,11 @@ impl Acp {
 
     pub fn request(&self, workspace: &Workspace, route: &str, body: &Value) -> Result<Value> {
         match route {
+            "authenticate" if self.agent == Agent::Vibe => {
+                if self.browser_auth.load(Ordering::Acquire) {
+                    self.exclusive(|| self.rpc("authenticate", json!({"methodId":"browser-auth"}), Some(305)))
+                } else { Ok(Value::Null) }
+            }
             "connect" => self.exclusive(|| {
                 let settings = workspace.thread_file.with_extension(self.agent.key());
                 let saved = fs::read_to_string(settings).ok().filter(|id| !id.trim().is_empty());

@@ -44,7 +44,7 @@ fn zcode_login_url(input: &mut impl BufRead) -> io::Result<String> {
 
 #[cfg(test)]
 mod zcode_login_tests {
-    use super::zcode_login_url;
+    use super::{Profile, fs, zcode_login_url};
 
     #[test]
     fn passes_full_oauth_url_to_browser_without_decoding() {
@@ -64,6 +64,42 @@ mod zcode_login_tests {
             let output = format!("Open this URL to sign in:\n{suffix}");
             assert!(zcode_login_url(&mut output.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn restores_workspace_profile_and_reads_only_its_saved_zai_status() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let workspace = crate::workspace::Workspace::open(project.path(), data.path()).unwrap();
+        let selection = workspace.profile_file(data.path());
+        let profile = Profile::select(data.path(), "test", true).unwrap();
+        let other = Profile::select(data.path(), "other", true).unwrap();
+        let directory = profile.zcode_home().unwrap().join(".zcode/v2");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("credentials.json"),
+            r#"{"oauth:zai:access_token":"encrypted-fixture"}"#,
+        )
+        .unwrap();
+        profile.remember(&selection).unwrap();
+
+        let restored = Profile::remembered(data.path(), &selection).unwrap();
+        assert_eq!(restored.id, "test");
+        assert_eq!(
+            restored.zcode_account().unwrap(),
+            serde_json::json!({"method": "Connexion Z.ai enregistrée", "configured":true})
+        );
+        assert_eq!(
+            other.zcode_account().unwrap(),
+            serde_json::json!({"method": "Aucune connexion Z.ai enregistrée", "configured":false})
+        );
+        Profile::default().remember(&selection).unwrap();
+        assert!(
+            Profile::remembered(data.path(), &selection)
+                .unwrap()
+                .id
+                .is_empty()
+        );
     }
 }
 
@@ -87,6 +123,25 @@ fn valid(id: &str) -> bool {
 }
 
 impl Profile {
+    pub fn remembered(data: &Path, file: &Path) -> Option<Self> {
+        let mut id = String::new();
+        fs::File::open(file)
+            .ok()?
+            .take(33)
+            .read_to_string(&mut id)
+            .ok()?;
+        Self::select(data, &id, false).ok()
+    }
+
+    pub fn remember(&self, file: &Path) -> Result<()> {
+        let directory = file.parent().ok_or("Dossier des profils introuvable.")?;
+        crate::platform::private_directory(directory, true).map_err(detail)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(detail)?;
+        temporary.write_all(self.id.as_bytes()).map_err(detail)?;
+        temporary.persist(file).map_err(detail)?;
+        Ok(())
+    }
+
     pub fn shortcuts(&self, data: &Path, save: Option<&Value>) -> Result<Value> {
         let directory = if self.id.is_empty() {
             data
@@ -184,6 +239,46 @@ impl Profile {
     pub fn zcode_home(&self) -> Option<PathBuf> {
         (!self.id.is_empty()).then(|| self.directory.join("zcode"))
     }
+
+    pub fn zcode_account(&self) -> Result<Value> {
+        let file = if let Some(home) = self.zcode_home() {
+            home.join(".zcode/v2/credentials.json")
+        } else if let Some(file) =
+            std::env::var_os("ZCODE_CREDENTIALS_FILE").filter(|file| !file.is_empty())
+        {
+            let file = PathBuf::from(file);
+            if !file.is_absolute() {
+                return Ok(Value::Null);
+            }
+            file
+        } else {
+            let home = std::env::var_os("ZCODE_DATA_BASE_DIR")
+                .filter(|home| !home.is_empty())
+                .map(PathBuf::from)
+                .or_else(crate::platform::home_directory)
+                .ok_or("Dossier de connexion Z.ai indisponible.")?;
+            if !home.is_absolute() {
+                return Ok(Value::Null);
+            }
+            home.join(".zcode/v2/credentials.json")
+        };
+        let file = match fs::File::open(file) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(
+                    json!({"method": "Aucune connexion Z.ai enregistrée", "configured":false}),
+                );
+            }
+            Err(error) => return Err(detail(error)),
+        };
+        let credentials: Value = serde_json::from_reader(file.take(256 * 1024)).map_err(detail)?;
+        let saved = credentials["oauth:zai:access_token"]
+            .as_str()
+            .is_some_and(|entry| !entry.is_empty());
+        Ok(
+            json!({ "configured":saved, "method": if saved { "Connexion Z.ai enregistrée" } else { "Aucune connexion Z.ai enregistrée" } }),
+        )
+    }
     pub fn list(data: &Path) -> Value {
         let mut names: Vec<_> = fs::read_dir(data.join("profiles"))
             .into_iter()
@@ -267,6 +362,13 @@ impl Profile {
                     .env("VIBE_HOME", self.directory.join("vibe"))
                     .env_remove("MISTRAL_API_KEY");
             }
+            "zcode" => {
+                if let Some(home) = self.zcode_home() {
+                    process
+                        .env("ZCODE_DATA_BASE_DIR", home)
+                        .env_remove("ZCODE_CREDENTIALS_FILE");
+                }
+            }
             "opencode" => {
                 for (variable, folder) in [
                     ("XDG_DATA_HOME", "data"),
@@ -321,9 +423,7 @@ impl Profile {
         use crate::process_job::with_deadline;
 
         let mut command = scoped_command(managed_cli("zcode", Some(root))?, root);
-        if let Some(path) = self.zcode_home() {
-            command.env("ZCODE_DATA_BASE_DIR", path);
-        }
+        self.configure(&mut command, "zcode");
         command
             .args(["login", "zai", "--no-browser", "--no-color"])
             .current_dir(data)

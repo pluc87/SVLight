@@ -9,12 +9,18 @@ export function relayMessage(text, source) {
   if (!text.startsWith(header)) return;
   const quoted = /^Message cité de (.+) :\r?\n([^\r\n]+)/m.exec(text);
   const decision = /^Décision émise par Luc :\r?\n([^\r\n]+)/m.exec(text);
+  const question = /^Question d’origine de l’agent :\r?\n([^\r\n]+)/m.exec(text);
   const sender = source || quoted?.[1];
   const fallback = decision ? "Décision de Luc" : "Consigne des fils liés";
   const title = sender ? t("Message reçu de") + " " + sender : t(fallback);
   let content = "";
   try { content = JSON.parse(quoted?.[2] || decision?.[1] || "\"\""); } catch { /* Older prompts may use plain text. */ }
-  const card = details(title, typeof content === "string" && content ? content : text, "message user relay-message");
+  let original;
+  try { if (question && decision) original = JSON.parse(question[1]); } catch { /* The full prompt remains available. */ }
+  const linked = typeof original === "string" && typeof content === "string" && original && content;
+  const body = linked ? t("Question d’origine") + "\n" + original + "\n\n" + t("Réponse de Luc") + "\n" + content :
+    typeof content === "string" && content ? content : text;
+  const card = details(title, body, "message user relay-message", linked ? content + " · " + original : body);
   if (content) {
     const instructions = element("details", "", "relay-protocol");
     instructions.append(element("summary", t("Consigne complète envoyée à l’agent")), element("pre", text, "relay-content"));
@@ -23,9 +29,9 @@ export function relayMessage(text, source) {
   return card;
 }
 
-function details(title, text, classes) {
+function details(title, text, classes, preview = text) {
   if (!text) return element("div", title, classes);
-  const brief = text.replace(/\s+/g, " ").trim();
+  const brief = preview.replace(/\s+/g, " ").trim();
   const card = element("details", "", classes);
   card.append(element("summary", title + " · " + brief.slice(0, 105) + (brief.length > 105 ? "…" : "")),
     element("pre", text, "relay-content"));
@@ -38,7 +44,7 @@ export async function formatRelayReply(node, text, root, open, replay) {
   if (body) await formatAgentReply(node, body, root, open);
   else node.replaceChildren();
   for (const item of directives) {
-    const title = item.assignee ? t("Tâche proposée pour") + " " + item.assignee :
+    const title = item.withdrawQuestion ? t("Retrait d’une question") : item.close ? t("Fermeture demandée pour") + " " + item.close : item.assignee ? t("Tâche proposée pour") + " " + item.assignee :
       item.worker ? (!item.provider || item.provider === "codex" ? t("Couloir Codex demandé") :
         t("Couloir demandé") + " · " + workerNames[item.provider]) : item.question ? t("Question pour Luc") :
       t("Demandé à") + " " + item.targets;

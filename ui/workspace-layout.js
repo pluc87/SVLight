@@ -8,9 +8,22 @@ export function workspaceLayout({ scope, tabsScope, snapshot, restore }) {
     try { return JSON.parse(localStorage.getItem(name) || "null"); }
     catch (error) { console.warn("Workspace layout:", error); return null; }
   }
+  function lastLayout() {
+    const stored = read(key());
+    if (stored) return stored;
+    const prefix = "vslight.workspaceLayout:" + JSON.stringify([tabsScope()]).slice(0, -1) + ",";
+    let newest;
+    for (let index = 0; index < localStorage.length; index++) {
+      const name = localStorage.key(index);
+      if (!name?.startsWith(prefix)) continue;
+      const candidate = read(name);
+      if (candidate && (!newest || (candidate.savedAt || 0) > (newest.savedAt || 0))) newest = candidate;
+    }
+    return newest;
+  }
   return {
     async load() {
-      const layout = read(key());
+      const layout = lastLayout();
       const sharedFiles = read(tabsKey());
       const files = Array.isArray(sharedFiles?.tabs) ? sharedFiles : layout?.files;
       try {
@@ -36,7 +49,7 @@ export function workspaceLayout({ scope, tabsScope, snapshot, restore }) {
           localStorage.setItem(tabsKey(), serialized);
           lastFiles = serialized;
         }
-        localStorage.setItem(key(), JSON.stringify(layout));
+        localStorage.setItem(key(), JSON.stringify({ ...layout, savedAt: Date.now() }));
       } catch (error) { console.warn("Workspace layout:", error); }
     },
   };

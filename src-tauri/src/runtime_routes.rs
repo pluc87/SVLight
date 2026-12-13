@@ -28,7 +28,7 @@ impl Desktop {
         state
             .agent_reservation
             .take()
-            .map_or_else(|| self.agent_slots.reserve(), Ok)
+            .map_or_else(|| state.agent_slots.reserve(), Ok)
     }
 
     fn same_runtime(
@@ -216,7 +216,10 @@ impl Desktop {
                     profile.opencode_account(&self.data)
                 }
                 "vibe" => Ok(serde_json::json!({ "method": "Connexion gérée par Vibe" })),
-                "zcode" => Ok(Value::Null),
+                "zcode" => {
+                    drop(state);
+                    profile.zcode_account()
+                }
                 _ => Err("Agent inconnu.".into()),
             },
             "profile/version" => {
@@ -414,7 +417,7 @@ impl Desktop {
                     "codex/compact" => codex.compact(),
                     "codex/usage" => codex.usage(),
                     "codex/new" => codex.new_thread(&workspace),
-                    "codex/prepare-thread" => codex.prepare_thread(&workspace),
+                    "codex/prepare-thread" => codex.prepare_thread(&workspace, body),
                     _ => codex.approve(body),
                 }
             }

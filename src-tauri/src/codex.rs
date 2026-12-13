@@ -645,7 +645,7 @@ impl Codex {
         Ok(id)
     }
 
-    pub fn prepare_thread(&self, workspace: &Workspace) -> Result<Value> {
+    pub fn prepare_thread(&self, workspace: &Workspace, body: &Value) -> Result<Value> {
         self.exclusive(false, || {
             if self.thread_id().is_some()
                 || self.observed_thread().is_some()
@@ -653,7 +653,21 @@ impl Codex {
             {
                 return Err("Cet onglet Codex est déjà associé à un fil.".into());
             }
-            Ok(json!({"id": self.start_thread(workspace, &Value::Null)?}))
+            let id = self.start_thread(workspace, &Value::Null)?;
+            let title: String = body["title"]
+                .as_str()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(140)
+                .collect();
+            if !title.is_empty() {
+                // Naming a prepared thread persists its rollout before the first prompt.
+                let _ = self.rpc("thread/name/set", json!({"threadId": id, "name": title}));
+            }
+            Ok(json!({"id": id}))
         })
     }
 
@@ -758,6 +772,30 @@ impl Codex {
 
     pub fn sessions(&self, workspace: &Workspace, body: &Value) -> Result<Value> {
         let external_exec = body["worktree"].is_string() && body["externalExec"] == true;
+        if body["archived"] != true
+            && let Some(id) = body["search"].as_str().filter(|id| {
+                id.len() == 36
+                    && id.bytes().enumerate().all(|(index, byte)| {
+                        if matches!(index, 8 | 13 | 18 | 23) {
+                            byte == b'-'
+                        } else {
+                            byte.is_ascii_hexdigit()
+                        }
+                    })
+            })
+        {
+            let response = self.rpc("thread/read", json!({"threadId":id, "includeTurns":false}))?;
+            let thread = &response["thread"];
+            if thread["cwd"]
+                .as_str()
+                .and_then(|cwd| dunce::canonicalize(cwd).ok())
+                .as_deref()
+                == Some(workspace.root.as_path())
+            {
+                return Ok(json!({"data":[thread], "nextCursor":null}));
+            }
+            return Ok(json!({"data":[], "nextCursor":null}));
+        }
         self.rpc(
             "thread/list",
             json!({
@@ -835,7 +873,17 @@ impl Codex {
                 };
                 shorten(&mut text, 32_000);
                 if text.as_str().is_some_and(|text| !text.is_empty()) {
-                    messages.push(json!({ "id": item["id"], "role": role, "text": text }));
+                    let timestamp = item
+                        .get("createdAt")
+                        .filter(|value| !value.is_null())
+                        .unwrap_or_else(|| {
+                            if role == "user" {
+                                &turn["startedAt"]
+                            } else {
+                                &turn["completedAt"]
+                            }
+                        });
+                    messages.push(json!({ "id": item["id"], "role": role, "text": text, "timestamp": timestamp }));
                 }
             }
         }

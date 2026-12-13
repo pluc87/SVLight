@@ -1,7 +1,9 @@
 import { button, element, report } from "./dom.js";
 import { t } from "./i18n.js";
 
-export function agentImages({ prompt, scope, available, previewImage }) {
+const formats = /^image\/(png|jpeg|gif|webp)$/;
+
+export function agentImages({ prompt, scope, supported = () => true, available, previewImage, signal }) {
   const attachment = element("div", "", "agent-image");
   const thumbnail = element("img");
   thumbnail.alt = t("Image jointe");
@@ -9,11 +11,20 @@ export function agentImages({ prompt, scope, available, previewImage }) {
   attachment.append(thumbnail, remove);
   attachment.hidden = true;
   let data, owner, revision = 0;
+  const chooser = element("input");
+  chooser.type = "file";
+  chooser.accept = "image/png,image/jpeg,image/gif,image/webp";
+  chooser.hidden = true;
+  const pick = button("📎", () => chooser.click(), "icon composer-tool agent-image-picker");
+  const composer = prompt.closest("form")?.querySelector(".composer-actions");
+  composer?.querySelector('[type="submit"]')?.before(chooser, pick);
 
   function update() {
     const active = Boolean(data && owner === scope());
     attachment.hidden = !active;
     prompt.required = !active || !available();
+    pick.disabled = !available();
+    pick.title = pick.ariaLabel = t(supported() ? "Joindre une image" : "Cet agent ne prend pas en charge les images.");
   }
 
   function clear(expected) {
@@ -24,17 +35,17 @@ export function agentImages({ prompt, scope, available, previewImage }) {
     update();
   }
 
-  prompt.addEventListener("paste", (event) => {
-    const file = [...(event.clipboardData?.files || [])].find(({ type }) => /^image\/(png|jpeg|gif|webp)$/.test(type));
+  function attach(file, fromClipboard = false) {
     if (!file) return;
-    event.preventDefault();
+    if (!formats.test(file.type)) { report(Error(t("Format d’image non pris en charge."))); return; }
+    if (!available() && !fromClipboard) return;
     if (file.size > 3 * 1024 * 1024) { report(Error(t("Cette image dépasse 3 Mio."))); return; }
     const thread = scope();
     const ticket = ++revision;
     const reader = new FileReader();
     reader.onerror = () => report(reader.error);
     reader.onload = () => {
-      if (revision !== ticket || scope() !== thread) return;
+      if (revision !== ticket || scope() !== thread || signal?.aborted) return;
       if (!available()) { previewImage?.(reader.result); return; }
       owner = thread;
       data = reader.result;
@@ -43,7 +54,20 @@ export function agentImages({ prompt, scope, available, previewImage }) {
       update();
     };
     reader.readAsDataURL(file);
+  }
+
+  chooser.addEventListener("change", () => {
+    attach(chooser.files[0]);
+    chooser.value = "";
   });
+  prompt.addEventListener("paste", (event) => {
+    const file = [...(event.clipboardData?.files || [])].find(({ type }) => formats.test(type));
+    if (!file) return;
+    event.preventDefault();
+    attach(file, true);
+  });
+  document.addEventListener("vslight:languagechange", update, { signal });
+  update();
 
   return { data: () => owner === scope() ? data : undefined, clear, update };
 }

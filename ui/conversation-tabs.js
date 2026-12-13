@@ -1,10 +1,48 @@
-import { button, element, report } from "./dom.js";
+import { button, element, modalChoice, report } from "./dom.js";
 import { t } from "./i18n.js";
+import { actionPopover } from "./action-popover.js";
 
 // Each provider mounts just its selected pane. Detached panes still receive
 // their own connection events and keep their drafts and bounded output.
-export function conversationTabs({ api, reveal, changed, mounted }) {
+export function conversationTabs({ api, reveal, changed, mounted, scope, linkedNumbers }) {
   const groups = new Map();
+  const menu = actionPopover();
+
+  function titleKey(group, entry) {
+    return "vslight.threadName:" + JSON.stringify([scope(), group.agent, entry.panel.current]);
+  }
+
+  function customTitle(group, entry) {
+    try { return entry.panel.current && localStorage.getItem(titleKey(group, entry)); }
+    catch { return undefined; }
+  }
+
+  async function rename(group, entry) {
+    if (!entry.panel.current) return;
+    const key = titleKey(group, entry);
+    const dialog = element("dialog", "", "result-dialog");
+    const form = element("form");
+    form.method = "dialog";
+    const label = element("label", t("Renommer le fil"));
+    const input = element("input");
+    input.autofocus = true;
+    input.maxLength = 100;
+    input.value = customTitle(group, entry) || entry.panel.title || "";
+    label.append(input);
+    const save = element("button", t("Enregistrer"), "primary");
+    save.value = "save";
+    form.append(label, button(t("Annuler"), () => dialog.close()), save);
+    dialog.append(form);
+    document.body.append(dialog);
+    try {
+      if (await modalChoice(dialog) === "save") {
+        const title = input.value.trim();
+        if (title) localStorage.setItem(key, title);
+        else localStorage.removeItem(key);
+        render(group);
+      }
+    } finally { dialog.remove(); }
+  }
 
   function make(group, body, id, worktree) {
     const lifetime = new AbortController();
@@ -36,21 +74,29 @@ export function conversationTabs({ api, reveal, changed, mounted }) {
 
   function render(group) {
     const { selected, entries, strip } = group;
-    selected.body.classList.toggle("has-conversation-tabs", entries.length > 1);
-    if (entries.length === 1) { strip.remove(); return; }
+    const shown = entries.filter((entry) => entry.id !== null || entry.panel.enabled || entry.panel.current);
+    selected.body.classList.toggle("has-conversation-tabs", shown.length > 0);
+    if (!shown.length) { strip.remove(); return; }
+    const numbers = linkedNumbers(group.agent);
     for (const entry of entries) {
+      if (!shown.includes(entry)) { entry.tab?.tab.remove(); continue; }
       if (!entry.tab) {
         const tab = element("div", "", "session-tab");
         const select = button("", () => { show(group, entry); reveal(group.agent); });
         tab.append(select);
-        if (entry.id !== null) {
-          const close = button("×", () => closeTab(group, entry), "session-close", t("Fermer le fil"));
-          tab.append(close);
-        }
+        const close = button("×", () => closeTab(group, entry), "session-close", t("Fermer le fil"));
+        tab.append(close);
+        select.ondblclick = () => rename(group, entry).catch(report);
+        tab.oncontextmenu = (event) => {
+          event.preventDefault();
+          menu.open(select, t("Conversations ouvertes"), [[t("Renommer le fil"), () => rename(group, entry), Boolean(entry.panel.current)],
+            [t("Fermer le fil"), () => closeTab(group, entry)]], event);
+        };
         entry.tab = { tab, select };
       }
       const { tab, select } = entry.tab;
-      const title = entry.panel.title || t(entry.id === null ? "Fil principal" : "Nouveau fil");
+      const number = numbers.get(entry.panel.current);
+      const title = [number, customTitle(group, entry) || entry.panel.title || t(entry.id === null ? "Fil principal" : "Nouveau fil")].filter(Boolean).join(" · ");
       if (select.textContent !== title) select.textContent = select.title = title;
       if (entry === selected) select.setAttribute("aria-current", "true");
       else select.removeAttribute("aria-current");
@@ -116,6 +162,14 @@ export function conversationTabs({ api, reveal, changed, mounted }) {
     if (!group.entries.includes(entry) || entry.closing) return;
     entry.closing = true;
     try {
+      if (entry.id === null) {
+        await entry.api(group.agent + "/stop", {});
+        if (group.agent === "codex") entry.panel.setCodex(false);
+        else entry.panel.stop();
+        if (group.selected === entry && group.entries.length > 1) show(group, group.entries[1]);
+        changed();
+        return;
+      }
       await api("agent/tab/close", { id: entry.id });
       remove(group, entry);
     } finally { entry.closing = false; }
@@ -139,6 +193,23 @@ export function conversationTabs({ api, reveal, changed, mounted }) {
 
   return {
     register, open, busy,
+    async restore(agent, thread, options) {
+      const group = groups.get(agent);
+      if (!group) return;
+      const existing = group.entries.find(({ panel }) => panel.current === thread);
+      if (existing) return existing;
+      const [base] = group.entries;
+      if (base.panel.enabled || base.panel.running || busy(base)) return open(agent, thread, { ...options, background: true });
+      try {
+        await base.panel.startTab(thread, options);
+        render(group);
+        return base;
+      } catch (error) {
+        await closeTab(group, base).catch(report);
+        throw error;
+      }
+    },
+    display(agent, entry) { show(groups.get(agent), entry); },
     close: (agent, entry) => closeTab(groups.get(agent), entry),
     closed(id) {
       for (const group of groups.values()) {

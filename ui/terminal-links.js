@@ -8,6 +8,9 @@ export function terminalLinks(terminal, row) {
   while (first > 0 && buffer.getLine(first)?.isWrapped && row - first < limit) first--;
   while (buffer.getLine(last + 1)?.isWrapped && last - first < limit) last++;
   if (buffer.getLine(first)?.isWrapped || buffer.getLine(last + 1)?.isWrapped) return [];
+  let candidate = "";
+  for (let y = first; y <= last; y++) candidate += buffer.getLine(y)?.translateToString(false, 0, terminal.cols) || "";
+  if (!/https?:\/\//i.test(candidate)) return [];
   let text = "";
   const ranges = [];
   const cell = buffer.getNullCell();
