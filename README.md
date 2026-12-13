@@ -1,8 +1,14 @@
 # SVLight
 
-**Un éditeur de code Windows pour travailler avec plusieurs agents dans le même projet.**
+**Un éditeur Windows pour les projets où plusieurs agents écrivent du code et où vous devez relire leurs changements.**
 
-Ouvrez un dépôt, écrivez ou relisez le code, puis suivez une conversation Codex, Claude Code, Mistral Vibe, OpenCode ou ZCode à côté du diff. SVLight pilote les CLI installées sur votre machine. Vous choisissez quels agents démarrer, dans quel dossier et avec quel profil.
+Si vous utilisez déjà VS Code pour faire travailler plusieurs agents sur un même dépôt, SVLight rassemble le suivi de leurs fils et la revue de leurs changements dans la fenêtre du projet, à côté du code, de Git et du terminal. Les agents utilisent les CLI installées sur votre machine et leurs connexions habituelles.
+
+## Ce que ça change dans une journée de travail
+
+- **Plusieurs agents peuvent avancer dans le même projet.** Confiez l’implémentation à Codex et une relecture à Claude Code. Les deux fils restent accessibles pendant leurs tours. Vous pouvez les relier pour qu’un coordinateur répartisse les tâches et vous soumette les décisions qui bloquent la suite.
+- **Un constat vous ramène au code.** Ouvrez une PR, cliquez sur le bloc cité dans une synthèse et voyez ce qui a changé depuis votre dernière revue. Si deux agents divergent, confrontez leurs analyses sur la même version du diff.
+- **Chaque fenêtre démarre les agents dont elle a besoin.** Vous pouvez les arrêter individuellement, replier l’explorateur ou le chat pour faire de la place au code, puis retrouver les fils ouverts à la réouverture.
 
 [**Télécharger pour Windows**](https://github.com/pluc87/SVLight/releases) · [Démarrer](#démarrer) · [Coordonner plusieurs agents](#coordonner-plusieurs-agents) · [Compiler depuis les sources](#compiler-depuis-les-sources) · [AGPL-3.0-or-later](LICENSE)
 
