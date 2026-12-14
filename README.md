@@ -1,6 +1,6 @@
 # SVLight
 
-[Installer SVLight 0.4.3 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.3/SVLight-0.4.3-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
+[Installer SVLight 0.4.4 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.4/SVLight-0.4.4-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
 
 **Un éditeur Windows pour coordonner plusieurs agents et relire le code qu’ils produisent.**
 
@@ -42,6 +42,8 @@ Dans le planning de l’exemple, l’import coupe la date après les minutes. Le
 Quand une décision attend ta réponse, clique sur **Décisions** dans la barre d’état, même si le panneau des agents est masqué. Le compteur reprend celui de **Fils liés** pour le dossier et le profil actifs. Il inclut les questions sans réponse, les demandes de fermeture et les tâches à valider. Le sélecteur affiche le nombre de décisions par groupe.
 
 Les questions apparaissent avant les demandes de fermeture, avec les huit premiers caractères de leur identifiant. **Vider** efface l’historique des décisions traitées après confirmation et conserve les demandes en attente.
+
+Si un agent colle `RELAIS FIL-1:` à la fin d’une phrase et termine son message par `FIN RELAIS`, SVLight peut proposer un aperçu. Vérifiez le contenu et le destinataire avant de cliquer sur **Envoyer à FIL-1**. La récupération bloque un message identique déjà présent pour cette paire dans la file ou le journal conservé. Consultez **Fils liés → Journal** pour vérifier la remise.
 
 Dans un groupe coordonné, les questions ordinaires des agents vont au coordinateur. Il regroupe les arbitrages et transmet tes réponses aux fils concernés. Un agent peut exceptionnellement demander une **Confirmation personnelle** avec `LUC! sujet:` pour une action lourde qui exige ton accord explicite. Ta réponse revient directement à cet agent. Sans coordinateur, chaque agent peut te poser ses questions dans **Décisions**.
 

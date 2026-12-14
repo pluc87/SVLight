@@ -1,4 +1,8 @@
 export default {
+  "Relais mal formé, envoi à vérifier": "Malformed relay, check before sending",
+  "Vérifie le texte et le destinataire avant l’envoi. La directive RELAIS doit commencer sur une nouvelle ligne.": "Check the text and recipient before sending. The RELAIS directive must start on a new line.",
+  "Ce relais figure déjà dans la file ou le journal. Vérifie sa remise dans Fils liés.": "This relay is already in the queue or log. Check delivery in Linked conversations.",
+  "Envoyer à": "Send to",
   "Confirmation personnelle": "Personal confirmation",
   "Question soumise": "Question submitted",
   "Demande de": "Requested by",

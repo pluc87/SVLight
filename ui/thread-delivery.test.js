@@ -4,7 +4,7 @@ import { assistantReplies } from "./agent-replies.js";
 import assert from "node:assert/strict";
 import { migrateGroups, pendingCount, pruneJournal, recoverAttempts, rollbackGroups } from "./thread-delivery.js";
 import { answerDecision, automaticWorkerRequests, createThreadExchange, launchWorker, memberKey, pairKey,
-  parseLinkedReply, relayBlockedUntil, relayHourlyLimit, relayMissionReview, repeatedRelay, resolveHeldRelay,
+  parseLinkedReply, splitLinkedReply, relayBlockedUntil, relayHourlyLimit, relayMissionReview, repeatedRelay, resolveHeldRelay,
   retryDelivery, threadPrompt, workerNames } from "./thread-exchange.js";
 import { threadStore } from "./thread-store.js";
 import { beforeLinkedSubmission, linkedAvailability } from "./thread-availability.js";
@@ -187,6 +187,32 @@ test("long reports keep both ends and oversized relays fail without partial deli
   await assert.rejects(exchange.receive(sender, "RELAIS FIL-2: " + "é".repeat(32_000)), /64 000/);
   await assert.rejects(exchange.receive(sender, "RELAIS FIL-2: \nFIN RELAIS"), /vide/);
   assert.equal(fixture.exchange.queue.length, 1);
+});
+
+test("un relais collé à une annonce reste un brouillon jusqu’au clic, sans double envoi", async t => {
+  fakeWindow(t);
+  const fixture = group();
+  const exchange = createThreadExchange({ key: () => "fixture", read: () => [fixture],
+    refresh: async () => {}, mutate: async (_scope, _id, change) => change(fixture),
+    enabled: () => true, label: member => member.alias, changed() {},
+  });
+  const text = "Bilan transmis au coordinateur.RELAIS FIL-1: Première partie\r\n\r\nLUC: exemple\r\nDernier point. FIN RELAIS";
+  const { body, drafts, directives } = splitLinkedReply(text);
+  assert.equal(body, "Bilan transmis au coordinateur.");
+  assert.deepEqual(directives, []);
+  assert.deepEqual(drafts, [{ manual: true, targets: "FIL-1", text: "Première partie\n\nLUC: exemple\nDernier point." }]);
+  assert.equal(splitLinkedReply("~~~\n" + text + "\n~~~").drafts.length, 0);
+  assert.equal(splitLinkedReply("Annonce.RELAIS FIL-1: message tronqué").drafts.length, 0);
+  await exchange.receive(target, text);
+  assert.equal(fixture.exchange.queue.length, 0);
+  assert.equal(fixture.exchange.decisions?.length || 0, 0);
+  await exchange.receive(target, drafts);
+  const [sent] = fixture.exchange.queue;
+  assert.deepEqual([sent.from, sent.to, sent.text], [to, from, drafts[0].text]);
+  await assert.rejects(exchange.receive(target, drafts), /déjà/);
+  fixture.exchange.journal.push({ ...fixture.exchange.queue.shift(), phase: "uncertain" });
+  await assert.rejects(exchange.receive(target, drafts), /déjà/);
+  assert.equal(fixture.exchange.queue.length, 0);
 });
 
 test("questions ordinaires au coordinateur, confirmation personnelle à l’auteur et questions entre pairs", async t => {

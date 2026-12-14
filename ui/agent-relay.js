@@ -40,12 +40,13 @@ function details(title, text, classes, preview = text) {
 }
 
 export async function formatRelayReply(node, text, root, open, replay) {
-  const { body, directives } = splitLinkedReply(text);
-  if (!directives.length) return formatAgentReply(node, text, root, open);
+  const { body, directives, drafts } = splitLinkedReply(text);
+  if (!directives.length && !drafts.length) return formatAgentReply(node, text, root, open);
   if (body) await formatAgentReply(node, body, root, open);
   else node.replaceChildren();
-  for (const item of directives) {
-    const title = item.withdrawQuestion ? t("Retrait d’une question") : item.close ? t("Fermeture demandée pour") + " " + item.close : item.assignee ? t("Tâche proposée pour") + " " + item.assignee :
+  for (const item of [...directives, ...drafts]) {
+    const title = item.manual ? t("Relais mal formé, envoi à vérifier") + " · " + item.targets :
+      item.withdrawQuestion ? t("Retrait d’une question") : item.close ? t("Fermeture demandée pour") + " " + item.close : item.assignee ? t("Tâche proposée pour") + " " + item.assignee :
       item.worker ? (!item.provider || item.provider === "codex" ? t("Couloir Codex demandé") :
         t("Couloir demandé") + " · " + workerNames[item.provider]) : item.question ? t(item.personal ? "Confirmation personnelle" : "Question soumise") :
       t("Relais demandé vers") + " " + item.targets;
@@ -53,7 +54,25 @@ export async function formatRelayReply(node, text, root, open, replay) {
     const card = details(problem ? t(problem) + " · " + item.targets : title,
       item.worker || item.question || item.text, "relay-message outgoing-relay");
     if (problem) card.classList.add("linked-error");
-    else if (replay && item.targets) card.append(button(t("Relayer ce message"), async () => {
+    else if (item.manual) {
+      card.open = true;
+      const notice = element("p", t("Vérifie le texte et le destinataire avant l’envoi. La directive RELAIS doit commencer sur une nouvelle ligne."));
+      card.prepend(notice);
+      if (replay) {
+        const send = button(t("Envoyer à") + " " + item.targets, async () => {
+          send.disabled = true;
+          try {
+            await replay([item]);
+            notice.textContent = t("Relais mis en file.");
+            send.remove();
+          } catch (error) {
+            notice.textContent = t(error.message);
+            send.disabled = false;
+          }
+        }, "outline");
+        card.append(send);
+      }
+    } else if (replay && item.targets) card.append(button(t("Relayer ce message"), async () => {
       await replay([item]);
       status(t("Relais mis en file."));
     }, "outline"));

@@ -303,6 +303,7 @@ export function threadPrompt(group, job, label) {
     "Écris les directives en texte brut, au début d’une ligne, hors liste et hors bloc de code. RELAIS ALIAS: message envoie une information ou une question. Remplace ALIAS par l’alias exact du tableau. Sépare les alias par des virgules pour plusieurs destinataires, ou utilise RELAIS TOUS: pour les autres fils du groupe. Un relais peut avoir plusieurs paragraphes ; termine-le par une ligne FIN RELAIS avant de reprendre ta réponse. Pour demander une décision dans SVLight, écris une question autonome par ligne LUC: avec l’action et le couloir concernés. Un simple accusé de réception reste dans ton fil.",
   ];
   header.push("Un relais est limité à 64 000 octets après encodage JSON UTF-8. Pour un rapport plus long, transmets un résumé et le chemin du fichier. N’annonce une remise qu’après confirmation dans le journal.");
+  header.push("Pour transmettre un bilan ou une partie demandée, commence directement par RELAIS suivi de l’alias et des deux-points, sans phrase d’annonce. Termine par FIN RELAIS seul sur une nouvelle ligne. Si le destinataire précise les parties manquantes, renvoie uniquement celles-ci dans le périmètre autorisé. En cas de doute sur la réception, demande confirmation avant tout renvoi.");
   if (leadRole) {
     header.push("Réponds aux questions des agents avec les informations et autorisations déjà acquises. Regroupe les demandes similaires, soumets à Luc les arbitrages indispensables et retransmets sa réponse aux fils concernés sans en élargir la portée. Tu ne peux pas accorder une autorisation à sa place.");
     const pending = (group.exchange?.decisions || []).filter(({ answer, closeTarget, personal }) => !answer && !closeTarget && !personal);
@@ -367,18 +368,38 @@ export function threadPrompt(group, job, label) {
 export function splitLinkedReply(value) {
   const body = [];
   const directives = [];
+  const drafts = [];
   let relayLines;
+  let draft;
   let fence;
   for (const raw of value.split(/\r?\n/)) {
     const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw);
     if (fence || delimiter) {
-      (relayLines || body).push(raw);
+      (draft?.lines || relayLines || body).push(raw);
       if (!fence) fence = delimiter[1];
       else if (delimiter && delimiter[1][0] === fence[0] &&
           delimiter[1].length >= fence.length && !delimiter[2].trim()) fence = undefined;
       continue;
     }
     const line = /^(?: {4}|\t)/.test(raw) ? "" : raw.trim();
+    // A marker glued to prose may be a quotation. Never execute it or any
+    // directive inside the proposed text without a deliberate user action.
+    const glued = !relayLines && !draft && !/^[>`~]/.test(line) &&
+      /[.!?…]RELAIS[ \t]+(FIL-\d+):[ \t]*/i.exec(line);
+    if (glued) {
+      body.push(line.slice(0, glued.index + 1));
+      draft = { targets: glued[1].toUpperCase(), lines: [] };
+    }
+    if (draft) {
+      const part = glued ? line.slice(glued.index + glued[0].length) : raw;
+      const end = /(?:^|[ \t]+)FIN RELAIS[ \t]*$/i.exec(part);
+      draft.lines.push(end ? part.slice(0, end.index) : part);
+      if (end) {
+        drafts.push({ targets: draft.targets, text: draft.lines.join("\n").trim(), manual: true });
+        draft = undefined;
+      }
+      continue;
+    }
     const relay = /^RELAIS[ \t]+([\w, -]{1,180}):[ \t]*(.*)$/i.exec(line);
     const decision = /^LUC(!)?(?:[ \t]+([a-z0-9][a-z0-9_-]{0,47}))?[ \t]*:[ \t]*(\S.*)$/i.exec(line);
     const withdrawal = /^RETIRER QUESTION[ \t]+([a-z0-9][a-z0-9_-]{0,47})[ \t]*:[ \t]*(\S.*)$/i.exec(line);
@@ -408,8 +429,10 @@ export function splitLinkedReply(value) {
       relayLines = undefined;
     } else (relayLines || body).push(raw);
   }
+  if (draft) body.push("RELAIS " + draft.targets + ": " + draft.lines.join("\n"));
   return {
     body: body.join("\n").trimEnd(),
+    drafts,
     directives: directives.map((item) => item.lines ? { targets: item.targets, text: item.lines.join("\n").trim() } : item),
   };
 }
@@ -841,12 +864,17 @@ export function createThreadExchange({ key, read, refresh, mutate, enabled, busy
   }
 
   async function receive(member, response, receipt) {
+    const manual = Array.isArray(response) && response.length === 1 && response[0]?.manual;
+    if (manual && !enabled()) throw Error("Échange suspendu.");
     if (!enabled()) return;
     const directives = directivesOf(response);
     if (!directives.length) return;
     const storage = key();
     await refresh(storage);
-    if (key() !== storage || !enabled()) return;
+    if (key() !== storage || !enabled()) {
+      if (manual) throw Error("Échange suspendu.");
+      return;
+    }
     const sender = memberKey(member);
     const groups = read(storage).filter((group) => group.exchange && !group.exchange.paused &&
       canExchange(group) && peers(group).includes(sender));
@@ -854,7 +882,19 @@ export function createThreadExchange({ key, read, refresh, mutate, enabled, busy
     if (!groups.length) throw Error("Ce fil ne fait partie d’aucun groupe de relais actif.");
     const problem = await mutate(storage, groups[0].id, (group) => {
       if (key() !== storage || !enabled() || !group?.exchange || group.exchange.paused ||
-          !canExchange(group) || !peers(group).includes(sender)) return;
+          !canExchange(group) || !peers(group).includes(sender)) {
+        if (manual) throw Error("Échange suspendu.");
+        return;
+      }
+      if (manual) {
+        const { targets, text } = response[0];
+        const dest = groupRoutes(group).filter(route => route.alias === targets && route.id !== sender);
+        if (dest.length !== 1) throw Error("Destinataire introuvable dans ce groupe : " + targets);
+        const same = job => job.kind === "relay" && job.from === sender && job.to === dest[0].id && job.text === text;
+        if (group.exchange.queue.some(same) || group.exchange.journal.some(same)) {
+          throw Error("Ce relais figure déjà dans la file ou le journal. Vérifie sa remise dans Fils liés.");
+        }
+      }
       if (typeof receipt?.turnId === "string" && receipt.turnId.length > 0 && receipt.turnId.length <= 512) {
         const turn = JSON.stringify([sender, receipt.turnId]);
         const seen = group.exchange.directiveTurns ?? [];

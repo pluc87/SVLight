@@ -192,7 +192,8 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
   function flush() {
     if (draft?.role === "agent_message_chunk") {
       const text = draft.node.textContent;
-      formatRelayReply(draft.node, text, root(), openReference, (text) => linkedReply(sessions.current, text)).then(scroll);
+      const id = sessions.current;
+      formatRelayReply(draft.node, text, root(), openReference, id && ((items) => linkedReply(id, items))).then(scroll);
     } else if (draft?.role === "user_message_chunk") {
       const relay = relayMessage(draft.node.textContent);
       if (relay) {
