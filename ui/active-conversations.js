@@ -10,75 +10,120 @@ function read(key) {
   } catch { return null; }
 }
 
-export function activeConversations({ api, scope, snapshot, resume }) {
-  let observed;
-  let held = false;
-  const withLock = (key, write) => navigator.locks ? navigator.locks.request(key, write) : Promise.resolve().then(write);
-  const writeLocal = (key, records) => {
-    try { localStorage.setItem(key, JSON.stringify(records)); }
-    catch (error) { console.warn(error); }
-  };
-  const readDisk = () => api("conversations/load").catch((error) => { console.warn(error); return null; });
-  async function commit(key, update) {
-    return withLock(key, async () => {
-      if (key !== prefix + scope()) return;
-      const records = update(read(key) ?? await readDisk() ?? []);
-      writeLocal(key, records);
-      if (key === prefix + scope()) await api("conversations/save", { records });
-    });
+function normalize(records) {
+  const identities = new Set();
+  const selected = new Set();
+  return records.filter((item) => {
+    const key = identity(item);
+    if (identities.has(key)) return false;
+    identities.add(key);
+    return true;
+  }).map((item) => {
+    const current = Boolean(item.selected) && !selected.has(item.agent);
+    if (current) selected.add(item.agent);
+    return { ...item, selected: current };
+  });
+}
+
+// Keep failed or paused restore candidates in their former position whenever
+// there is room. The visible tabs always follow the current strip order.
+function withUnavailable(current, unavailable, previous) {
+  const records = current.slice();
+  let next = records.length;
+  for (const item of previous.slice().reverse()) {
+    const key = identity(item);
+    if (unavailable.has(key) && records.length < limit) {
+      records.splice(next, 0, item);
+    } else {
+      const index = records.findIndex((entry) => identity(entry) === key);
+      if (index >= 0) next = index;
+    }
   }
-  function save(force = false) {
-    if (!observed) return;
-    const key = prefix + scope();
-    const current = snapshot();
-    const previous = observed;
-    if (!force && JSON.stringify(previous) === JSON.stringify(current)) return;
-    observed = current;
-    return commit(key, (records) => {
-      const merged = new Map(records.map((item) => [identity(item), item]));
-      for (const item of previous) merged.delete(identity(item));
-      for (const item of current) merged.set(identity(item), item);
-      return [...merged.values()].slice(-limit);
+  return normalize(records);
+}
+
+export function windowConversations({ api, scope, snapshot, resume }) {
+  let key;
+  let ready = false;
+  let loading;
+  let pending = Promise.resolve();
+  let scheduled;
+  let durable = [];
+  let previous = [];
+  const unavailable = new Set();
+  const forgottenWhileLoading = new Set();
+
+  function save(force = false, forgotten) {
+    if (!ready || key !== scope()) return pending;
+    const current = normalize(snapshot());
+    for (const record of current) unavailable.delete(identity(record));
+    const records = withUnavailable(current, unavailable, previous);
+    const serialized = JSON.stringify(records);
+    if (!forgotten && (scheduled === serialized || (!force && scheduled === undefined &&
+        JSON.stringify(durable) === serialized))) return pending;
+    previous = records;
+    scheduled = serialized;
+    const work = pending.catch(() => {}).then(async () => {
+      if (key !== scope()) return;
+      await api("conversations/save", { scope: key, records, forgotten });
+      durable = records;
     });
+    const tracked = work.finally(() => {
+      if (pending === tracked) scheduled = undefined;
+    });
+    pending = tracked;
+    return tracked;
   }
+
   return {
-    save() { save()?.catch(console.warn); },
-    checkpoint: () => save(true),
-    track() { observed ??= []; this.save(); },
-    async forget(member) {
-      const key = prefix + scope();
+    save() { save().catch(console.warn); },
+    checkpoint() { return save(true); },
+    track() {
+      if (key !== undefined) return;
+      key = scope();
+      ready = true;
+      this.save();
+    },
+    forget(member) {
       const id = identity(member);
-      await commit(key, (records) => records.filter((item) => identity(item) !== id));
+      if (loading && !ready) {
+        forgottenWhileLoading.add(id);
+        return loading.then(() => save(false, member));
+      }
+      unavailable.delete(id);
+      return save(false, member);
     },
     load(fallback = []) {
-      if (held || observed) return Promise.resolve();
-      const key = prefix + scope();
-      const prepare = async () => {
-        const stored = read(key) ?? await readDisk();
-        const candidates = stored ?? fallback;
-        observed = candidates.slice(0, limit);
-        const previous = observed;
-        observed = undefined;
-        try { await resume(previous); }
+      if (loading || key !== undefined) return loading ?? Promise.resolve();
+      const loadingScope = scope();
+      loading = (async () => {
+        const legacyRecords = read(prefix + loadingScope);
+        const layoutRecords = normalize(fallback).slice(0, limit);
+        const stored = await api("conversations/load", { scope: loadingScope, legacyRecords, layoutRecords });
+        if (scope() !== loadingScope) return;
+        const candidates = normalize((stored ?? fallback).slice(0, limit))
+          .filter((item) => !forgottenWhileLoading.has(identity(item)));
+        key = loadingScope;
+        previous = candidates;
+        try { await resume(candidates); }
         finally {
-          observed = previous;
-          await save(true);
+          if (scope() === loadingScope) {
+            for (const item of candidates) {
+              const id = identity(item);
+              if (!forgottenWhileLoading.has(id)) unavailable.add(id);
+            }
+            ready = true;
+            await save(true);
+          }
         }
-      };
-      if (!navigator.locks) return prepare();
-      return new Promise((resolve) => {
-        navigator.locks.request(key + ":window", { ifAvailable: true }, async (lock) => {
-          if (!lock) { observed = snapshot(); resolve(); return; }
-          held = true;
-          try { await prepare(); }
-          finally { resolve(); }
-          await new Promise((done) => window.addEventListener("pagehide", done, { once: true }));
-        }).catch((error) => { console.warn(error); resolve(); });
+      })().finally(() => {
+        forgottenWhileLoading.clear();
+        loading = undefined;
       });
+      return loading;
     },
   };
 }
-
 export function projectsWithActiveConversations() {
   const projects = new Set();
   try {

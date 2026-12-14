@@ -1,0 +1,7 @@
+groupe,app,scenario,config,passages,private_mediane_Mio,private_min_Mio,private_max_Mio,ws_mediane_Mio,cpu_pct_mediane,processus_median,fenetres_mediane,conversations_max,tours_sim,demarrage_ms,profil_chaud_ms,residu_pids,verdict
+B B-w3,svlight,B,B-w3,6,628.5,624.4,633.1,468.2,0.1,21,3,0,0,209,,0,
+B B-w3,vscode,B,B-w3,6,3900.4,3738.7,10924.7,2783.5,42.8,31,3,0,0,1018,,0,
+B B-w5,svlight,B,B-w5,6,1046.6,1044.8,1053.8,784.8,2.1,35,5,0,0,255,,0,
+B B-w5,vscode,B,B-w5,6,7464.8,7236.7,8174.1,5992.6,54.9,53,5,0,0,1156,,0,
+B B,svlight,B,B,6,208.7,207.0,212.3,153.5,0.0,7,1,0,0,196,,0,
+B B,vscode,B,B,6,1245.6,1237.8,1330.4,889.5,7.8,12,1,0,0,1027,,0,

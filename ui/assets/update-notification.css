@@ -1,0 +1,42 @@
+.svlight-update-notice {
+  position: fixed;
+  inset: auto .75rem 2rem auto;
+  inline-size: min(25rem, calc(100vw - 1.5rem));
+  z-index: 45;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  box-shadow: 0 4px 18px #0005;
+  box-sizing: border-box;
+  padding: .5rem .75rem;
+  font-size: .9em;
+  overflow-wrap: anywhere;
+}
+
+.svlight-update-notice [hidden] {
+  display: none;
+}
+
+.svlight-update-message {
+  margin: 0;
+  font-weight: 600;
+}
+
+.svlight-update-notes {
+  margin-block-start: .35rem;
+}
+
+.svlight-update-notes p {
+  margin-block: .35rem 0;
+  max-block-size: 8em;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.svlight-update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  margin-block-start: .35rem;
+}

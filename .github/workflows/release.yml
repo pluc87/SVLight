@@ -1,15 +1,15 @@
-name: Release
+name: Windows distribution candidate
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag à publier, par exemple v0.4.0"
-        required: true
+        description: "Tag facultatif du commit sélectionné, par exemple v0.4.0"
+        required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
@@ -18,38 +18,34 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "24"
-      - name: Check tag matches version
+      - name: Install NSIS
         shell: pwsh
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
+        run: choco install nsis --version=3.11 --yes --no-progress
+      - name: Set build directory
+        shell: pwsh
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ("$env:RELEASE_TAG" -ne "v$version") {
-            throw "Le tag $env:RELEASE_TAG ne correspond pas à la version v$version de package.json."
-          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$env:RUNNER_TEMP/svlight-target"
       - run: npm ci --ignore-scripts
+      - run: npm run build
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol
       - run: npm run desktop:build
-      - name: Package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory release | Out-Null
-          Copy-Item src-tauri/target/release/svlight.exe release/
-          Copy-Item LICENSE release/LICENSE.txt
-          Get-ChildItem release -File | ForEach-Object {
-            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-          } | Set-Content release/SHA256SUMS.txt -Encoding ascii
-          Get-Content release/SHA256SUMS.txt
-      - name: Publish
+      - name: Package unsigned candidate
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          gh release create "$env:RELEASE_TAG" release/svlight.exe release/LICENSE.txt release/SHA256SUMS.txt `
-            --repo "$env:GITHUB_REPOSITORY" --title "$env:RELEASE_TAG" --generate-notes `
-            --notes "Binaire Windows non signé. Vérifie son empreinte SHA-256 avec SHA256SUMS.txt avant de l'ouvrir."
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'
+          ./tools/distribution/build-windows.ps1 `
+            -Binary (Join-Path $env:CARGO_TARGET_DIR 'release/svlight.exe') `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP 'svlight-candidate') `
+            -Tag $env:RELEASE_TAG -MakeNsis $nsis
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: svlight-windows-x64-unsigned
+          path: ${{ runner.temp }}/svlight-candidate/
+          if-no-files-found: error
+          retention-days: 7

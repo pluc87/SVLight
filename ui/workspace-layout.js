@@ -1,4 +1,4 @@
-export function workspaceLayout({ scope, tabsScope, snapshot, restore }) {
+export function workspaceLayout({ scope, legacyScope, tabsScope, snapshot, restore }) {
   let timer;
   let ready = false;
   let lastFiles;
@@ -11,6 +11,8 @@ export function workspaceLayout({ scope, tabsScope, snapshot, restore }) {
   function lastLayout() {
     const stored = read(key());
     if (stored) return stored;
+    const legacy = legacyScope && read("vslight.workspaceLayout:" + legacyScope());
+    if (legacy) return legacy;
     const prefix = "vslight.workspaceLayout:" + JSON.stringify([tabsScope()]).slice(0, -1) + ",";
     let newest;
     for (let index = 0; index < localStorage.length; index++) {

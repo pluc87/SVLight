@@ -1,4 +1,9 @@
-use super::{Acp, AcpReply, Ordering, Result, Value, json, mpsc};
+use super::{Acp, Ordering, Result, Value, json, mpsc};
+
+#[path = "zcode_delivery.rs"]
+mod delivery;
+use delivery::Event;
+pub(super) use delivery::ZCodeTurn;
 
 // session/setMode exposes these values; session settings only report the current mode.
 const ZCODE_MODES: [(&str, &str); 5] = [
@@ -256,7 +261,10 @@ impl Acp {
             .iter()
             .find_map(|part| part["text"].as_str())
             .unwrap_or_default();
-        let mut request = json!({"sessionId":params["sessionId"], "content":content});
+        let session = params["sessionId"]
+            .as_str()
+            .ok_or("Session ZCode manquante.")?;
+        let mut request = json!({"sessionId":session, "content":content});
         if let Some(image) = parts.iter().find(|part| part["type"] == "image") {
             request["attachments"] = json!([{
                 "kind":"image", "mimeType":image["mimeType"], "dataBase64":image["data"]
@@ -270,6 +278,12 @@ impl Acp {
             )?;
         }
         let id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(crate::detail)?
+            .as_nanos();
+        let query = format!("svlight-{}-{timestamp:x}-{id:x}", std::process::id());
+        request["queryId"] = json!(query);
         let (send, receive) = mpsc::sync_channel(1);
         {
             let mut pending = self.pending.lock().unwrap();
@@ -278,17 +292,32 @@ impl Acp {
             }
             pending.insert(id, send);
         }
-        *self.reply.lock().unwrap() = Some((id, AcpReply::default()));
+        *self.zcode_turn.lock().unwrap() = Some(ZCodeTurn::new(id, session, query));
         let result = self
             .wire_rpc("session/send", request, Some(30))
-            .and_then(|_| {
+            .and_then(|ack| {
+                if !ZCodeTurn::acknowledge(session, &ack) {
+                    return Err("ZCode n’a pas confirmé la soumission à ce fil.".into());
+                }
                 receive
                     .recv()
                     .map_err(|_| "Le processus ZCode s’est arrêté.")?
             });
         self.pending.lock().unwrap().remove(&id);
-        self.take_reply(id);
+        let mut tracking = self.zcode_turn.lock().unwrap();
+        if tracking.as_ref().is_some_and(|turn| turn.request == id) {
+            tracking.take();
+        }
         result
+    }
+
+    pub(super) fn interrupt_zcode_delivery(&self) {
+        let Some(turn) = self.zcode_turn.lock().unwrap().take() else {
+            return;
+        };
+        if let Some(waiter) = self.pending.lock().unwrap().remove(&turn.request) {
+            let _ = waiter.send(Ok(json!({"stopReason":"cancelled"})));
+        }
     }
 
     fn zcode_text(
@@ -317,23 +346,7 @@ impl Acp {
                 if self.current().ok().as_deref() != Some(session) {
                     return;
                 }
-                let payload = &params["payload"];
-                match params["type"].as_str() {
-                    Some("model.streaming") if payload["kind"] == "text_delta" => {
-                        self.zcode_text(
-                            session,
-                            "agent_message_chunk",
-                            &payload["assistantMessageId"],
-                            &payload["delta"],
-                            payload.get("timestamp"),
-                        );
-                    }
-                    Some("tool.updated") if payload["kind"] == "scheduled" => {
-                        self.event("activity", payload["toolName"].clone())
-                    }
-                    Some("turn.completed" | "turn.failed") => self.finish_zcode(params),
-                    _ => {}
-                }
+                self.observe_zcode_delivery(session, params);
             }
             Some("session/requestRuntimePreferences") => {
                 let _ = self.send(&json!({"id":message["id"],"result":{
@@ -375,12 +388,44 @@ impl Acp {
         }}));
     }
 
-    fn finish_zcode(&self, params: &Value) {
-        let Some((request, captured)) = self.reply.lock().unwrap().take() else {
+    fn observe_zcode_delivery(&self, session: &str, params: &Value) {
+        let mut tracking = self.zcode_turn.lock().unwrap();
+        let Some(turn) = tracking.as_mut() else {
             return;
         };
         let payload = &params["payload"];
-        let mut parts = captured.into_parts();
+        match turn.observe(params) {
+            Event::Ignore | Event::Started => {}
+            Event::Progress => {
+                let delta = params["type"] == "model.streaming" && payload["kind"] == "text_delta";
+                let scheduled = params["type"] == "tool.updated" && payload["kind"] == "scheduled";
+                if delta && let Some(text) = payload["delta"].as_str() {
+                    turn.reply
+                        .push(payload["assistantMessageId"].as_str(), text);
+                    drop(tracking);
+                    self.zcode_text(
+                        session,
+                        "agent_message_chunk",
+                        &payload["assistantMessageId"],
+                        &payload["delta"],
+                        payload.get("timestamp"),
+                    );
+                } else if scheduled {
+                    drop(tracking);
+                    self.event("activity", payload["toolName"].clone());
+                }
+            }
+            Event::Finished => {
+                let turn = tracking.take().expect("le tour est suivi");
+                drop(tracking);
+                self.finish_zcode(turn, params);
+            }
+        }
+    }
+
+    fn finish_zcode(&self, turn: ZCodeTurn, params: &Value) {
+        let payload = &params["payload"];
+        let mut parts = turn.reply.into_parts();
         let result = match (params["type"].as_str(), payload["resultType"].as_str()) {
             (Some("turn.completed"), Some("success")) => {
                 if parts.is_empty()
@@ -390,7 +435,11 @@ impl Acp {
                     self.event("text", json!({"role":"agent_message_chunk","text":text}));
                     parts.push(text.to_owned());
                 }
-                Ok(json!({"stopReason":"end_turn","vslightReply":parts}))
+                Ok(json!({
+                    "stopReason":"end_turn",
+                    "vslightReply":parts,
+                    "vslightZCode":{"sessionId":params["sessionId"], "turnId":params["turnId"]}
+                }))
             }
             (Some("turn.completed"), Some("cancelled")) => Ok(json!({"stopReason":"cancelled"})),
             _ if payload["error"]["message"].as_str().is_some_and(|message| {
@@ -405,7 +454,7 @@ impl Acp {
             }.to_owned()),
         };
         self.event("prompt-finished", Value::Null);
-        if let Some(reply) = self.pending.lock().unwrap().remove(&request) {
+        if let Some(reply) = self.pending.lock().unwrap().remove(&turn.request) {
             let _ = reply.send(result);
         }
     }

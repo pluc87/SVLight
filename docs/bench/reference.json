@@ -1,0 +1,23 @@
+{
+  "frozenAt": "2026-12-13T16:47:29.1634892+01:00",
+  "commit": "594439aaf0110c3b8d7b6e96014b09dd4523d194",
+  "commitShort": "594439a",
+  "commitDate": "2026-12-13T14:41:15+01:00",
+  "branch": "main",
+  "expectedCommit": "594439aaf0110c3b8d7b6e96014b09dd4523d194",
+  "svlightBinary": {
+    "path": "src-tauri/target/release/svlight.exe",
+    "sha256": "aafcfb8dad870153cd4bd04a893e379fad721631678368001299a097fd9c062c",
+    "sizeBytes": 16414720,
+    "lastWriteTime": "2026-12-13T14:44:12.9091113+01:00"
+  },
+  "vscode": {
+    "exe": "Code.exe",
+    "version": "1.150.0"
+  },
+  "webview2Runtime": "158.0.4370.61",
+  "tooling": {
+    "node": "v24.10.0",
+    "pwsh": "7.6.11"
+  }
+}

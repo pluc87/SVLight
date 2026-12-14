@@ -6,7 +6,8 @@ import { languageFor } from "./language-services.js";
 import { fileCreation } from "./file-creation.js";
 import { diffComments } from "./diff-comments.js";
 import { gitReviewView, reviewFiles } from "./git-review-view.js";
-import { actionPopover } from "./action-popover.js";
+import { actionPopover, bindContextMenu } from "./action-popover.js";
+import { configuredShortcut, copyMenuAction, selectionText } from "./context-menus.js";
 import { editorStatus } from "./editor-status.js";
 import { highlightWords, wordChanges } from "./diff-words.js";
 import { explorerDrag } from "./explorer-drag.js";
@@ -43,6 +44,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
   const comments = diffComments({ api, workspace, settings: reviewSettings,
     async openExport(name) { await openFile(name); await refreshFiles(); await refreshGit(); } });
   const gitReview = gitReviewView({ api, settings: reviewSettings, scope: reviewScope, trusted: () => workspace()?.trusted });
+  const diffTargets = new WeakMap();
   let createIn = "";
   let explorerRoot = "";
   let treeRevision = 0;
@@ -306,23 +308,28 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
   function showFileMenu(event, control, name, directory) {
     event.preventDefault();
     const current = workspace();
+    if (!current) return;
     const parent = name.split("/").slice(0, -1).join("/");
     const absolute = current.platform === "windows"
       ? current.root.replace(/[\\/]+$/, "") + "\\" + name.replaceAll("/", "\\")
       : current.root.replace(/\/+$/, "") + "/" + name;
-    const copy = async (value) => {
-      await navigator.clipboard.writeText(value);
-      status(t("Copié dans le presse-papiers."));
-    };
-    const actions = [
-      [t("Copier le chemin relatif"), () => copy(name), Boolean(navigator.clipboard?.writeText)],
-      [t("Copier le chemin absolu"), () => copy(absolute), Boolean(navigator.clipboard?.writeText)],
-      [t("Révéler dans l’Explorateur"), () => api("shell/reveal", { name }), current.trusted && current.platform === "windows"],
-      [t("Terminal ici"), () => terminalHere(directory ? name : parent), current.trusted],
+    const trusted = () => workspace() === current && current.trusted;
+    const more = [
+      copyMenuAction(t("Copier le chemin absolu"), absolute),
+      ...(trusted() ? [
+        ...(current.platform === "windows" ? [[t("Révéler dans l’Explorateur"), () => {
+          if (trusted()) return api("shell/reveal", { name });
+        }]] : []),
+        [t("Terminal ici"), () => { if (trusted()) return terminalHere(directory ? name : parent); }],
+      ] : []),
     ];
-    if (!directory) actions.push(
-      [t("Ouvrir à droite"), () => splitView.open(name), true],
-      [t("Dupliquer le fichier"), async () => {
+    const actions = [
+      ...(!directory ? [[t("Ouvrir à droite"), () => splitView.open(name)]] : []),
+      copyMenuAction(t("Copier le chemin relatif"), name),
+    ];
+    if (directory) actions.push(null, ...entryActions(name));
+    else {
+      more.push([t("Dupliquer le fichier"), async () => {
         const tab = tabs.get(name);
         const text = tab?.dirty ? tab.state.sliceDoc() : undefined;
         const copyName = name.replace(/(\.[^./]+)?$/, (extension) => " - " + t("copie") + extension);
@@ -330,8 +337,8 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
         const result = await create("file", parent, null, { title: t("Dupliquer le fichier"), name: copyName,
           run: (destination) => api("files/create", { name: destination, kind: "file", ...content }) });
         if (result) { await refreshFiles(); await openFile(result.name); await refreshGit(); }
-      }, true],
-      [t("Renommer ou déplacer"), async () => {
+      }]);
+      actions.push([t("Renommer ou déplacer"), async () => {
         const tab = tabs.get(name);
         if (tab && hasEdits(tab)) throw Error(t("Enregistre d’abord tes fichiers ouverts."));
         const result = await create("file", parent, null, { title: t("Renommer ou déplacer"), name,
@@ -342,10 +349,35 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
           await openFile(result.name);
           await refreshGit();
         }
-      }, true],
-    );
-    fileMenu.open(control, name, actions, event.type === "contextmenu" ? event : undefined);
+      }]);
+    }
+    actions.push(null, [t("Autres actions", "More actions"), more]);
+    fileMenu.open(control, name, actions, event);
   }
+
+  function entryActions(directory) {
+    const current = workspace();
+    const createHere = (kind) => () => workspace() === current && createEntry(kind, undefined, directory);
+    return [
+      [t("Nouveau fichier"), createHere("file")],
+      [t("Nouveau dossier"), createHere("directory")],
+    ];
+  }
+
+  $("files").tabIndex = 0;
+  bindContextMenu($("files"), (event) => {
+    if (event.target.closest(".tree-row")) return;
+    event.preventDefault();
+    const current = workspace();
+    if (!current) return;
+    const destination = explorerRoot;
+    const title = t("Créer dans", "Create in") + " " + (destination || current.root);
+    fileMenu.open($("files"), title, [
+      ...entryActions(destination),
+      null,
+      [t("Actualiser"), refreshFiles],
+    ], event, { heading: true });
+  });
 
   async function tree(name = "") {
     const entries = await api("files" + query({ name }));
@@ -382,10 +414,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
         if (entry.directory) toggle.setAttribute("aria-expanded", directories.has(full));
       }, "tree-row", full);
       if (entry.directory) toggle.setAttribute("aria-expanded", expanded);
-      toggle.oncontextmenu = (event) => showFileMenu(event, toggle, full, entry.directory);
-      toggle.onkeydown = (event) => {
-        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) showFileMenu(event, toggle, full, entry.directory);
-      };
+      bindContextMenu(toggle, (event) => showFileMenu(event, toggle, full, entry.directory));
       toggle.dataset.path = full;
       if (entry.directory) toggle.dataset.directory = full;
       else toggle.draggable = true;
@@ -404,13 +433,13 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
     if (revision === treeRevision) $("files").replaceChildren(files);
   }
 
-  async function createEntry(kind, draft) {
+  async function createEntry(kind, draft, destination = createIn) {
     const ticket = beginNavigation();
     if (!workspace()) {
       status(t("Ouvre un dossier de travail pour enregistrer le fichier.", "Open a workspace folder to save the file."), true);
       return false;
     }
-    const directory = draft && !draft.draft ? draft.name.split("/").slice(0, -1).join("/") : createIn;
+    const directory = draft && !draft.draft ? draft.name.split("/").slice(0, -1).join("/") : destination;
     const result = await create(kind, directory, draft);
     if (!result) return false;
     const { name, version } = result;
@@ -460,12 +489,24 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
   $("file-tabs").ondblclick = (event) => {
     if (event.target === event.currentTarget) newDraft().catch(report);
   };
+  $("file-tabs").tabIndex = 0;
+  bindContextMenu($("file-tabs"), (event) => {
+    if (event.target.closest(".tab")) return;
+    event.preventDefault();
+    const destination = explorerRoot;
+    tabMenu.open($("file-tabs"), t("Fichiers ouverts", "Open files"), [
+      [t("Nouveau fichier vierge", "New blank file"), newDraft, true, false, configuredShortcut("newDraft")],
+      [t("Nouveau notebook"), () => createEntry("notebook", undefined, destination), Boolean(workspace())],
+      null,
+      [t("Réouvrir le dernier onglet fermé"), reopenClosed, Boolean(closedTabs.length), false, configuredShortcut("reopen")],
+    ], event);
+  });
 
   function renderFileTabs() {
     $("file-tabs").replaceChildren(...tabOrder().map(([id, tab]) => {
       const node = tabNode((tab.dirty ? "● " : "") + (tab.pinned ? "◆ " : "") + tab.title, activeFile === id,
         () => selectFile(id), () => closeFiles([id]), tab.name);
-      node.oncontextmenu = (event) => {
+      bindContextMenu(node, (event) => {
         event.preventDefault();
         const order = tabOrder().map(([key]) => key);
         const unpinned = (keys) => keys.filter((key) => !tabs.get(key)?.pinned);
@@ -473,20 +514,20 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
         const right = unpinned(order.slice(order.indexOf(id) + 1));
         const action = (keys) => () => closeFiles(keys);
         const actions = [
+          [t("Fermer l’onglet", "Close tab"), action([id]), true, false,
+            activeFile === id ? configuredShortcut("closeTab") : undefined],
+          [t("Fermer les autres onglets"), action(other), Boolean(other.length)],
+          [t("Fermer les onglets à droite"), action(right), Boolean(right.length)],
+          null,
           [t(tab.pinned ? "Désépingler l’onglet" : "Épingler l’onglet"), () => {
             tab.pinned = !tab.pinned; renderFileTabs(); layoutChanged();
           }],
           [t("Ouvrir à droite"), () => splitView.open(tab.name), Boolean(tab.state && !tab.draft)],
           [t("Historique local"), () => showHistory(tab.name), Boolean(tab.state && !tab.draft)],
-          [t("Fermer les autres onglets"), action(other), Boolean(other.length)],
-          [t("Fermer les onglets à droite"), action(right), Boolean(right.length)],
-          [t("Réouvrir le dernier onglet fermé"), reopenClosed, Boolean(closedTabs.length)],
+          [t("Réouvrir le dernier onglet fermé"), reopenClosed, Boolean(closedTabs.length), false, configuredShortcut("reopen")],
         ];
-        tabMenu.open(node.firstElementChild, t("Actions de l’onglet"), actions, event);
-      };
-      node.onkeydown = (event) => {
-        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) node.oncontextmenu(event);
-      };
+        tabMenu.open(event.target.closest("button") || node.firstElementChild, t("Actions de l’onglet"), actions, event);
+      });
       return node;
     }));
     for (const row of $("files").querySelectorAll(".tree-row")) {
@@ -613,7 +654,55 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
     selectFile(id);
   }
 
+  for (const id of ["diff", "markdown-preview", "git-review-summary"]) $(id).tabIndex = 0;
+
+  bindContextMenu($("diff"), (event) => {
+    const control = event.target.closest(".diff-line, .diff-hunk, .diff-word-toggle");
+    if (!control || event.target.closest("input, textarea, a, .diff-comment")) return;
+    const target = diffTargets.get(control);
+    if (!target && !control.matches(".diff-word-toggle")) return;
+    event.preventDefault();
+    const selected = selectionText($("diff"));
+    const actions = selected ? [copyMenuAction(t("Copier la sélection"), selected)] : [];
+    if (target) {
+      if (!selected) actions.push(copyMenuAction(t("Copier"), control.querySelector("code")?.textContent ||
+        control.firstChild.textContent));
+      const { name, line, oldLine, block } = target;
+      if (name) {
+        actions.push(
+          [t("Ouvrir le fichier", "Open file"), () => revealReference({ name, line })],
+          copyMenuAction(t("Copier la référence", "Copy reference"), name + (line || oldLine ? ":" + (line || oldLine) : "")),
+        );
+      }
+      if (block?.comment) {
+        actions.push(null, [t("Commenter le diff", "Comment on diff"), () => block.comment()]);
+        if (workspace()?.trusted) actions.push([t("Expliquer avec l’IA", "Explain with AI"), () => {
+          if (workspace()?.trusted) block.comment(true);
+        }]);
+      }
+    } else {
+      actions.push([control.textContent, () => control.click()]);
+    }
+    tabMenu.open(event.target, t("Actions du diff", "Diff actions"), actions, event);
+  });
+
+  bindContextMenu($("markdown-preview"), (event) => {
+    if (event.target.closest("a, button, input, textarea")) return;
+    const tab = tabs.get(activeFile);
+    const block = event.target.closest("pre > code, p, li, td, th, h1, h2, h3, h4, h5, h6");
+    const selected = selectionText($("markdown-preview"));
+    if (!tab?.markdown || (!selected && !block && event.target !== event.currentTarget)) return;
+    event.preventDefault();
+    const actions = [];
+    if (selected) actions.push(copyMenuAction(t("Copier la sélection"), selected));
+    else if (block) actions.push(copyMenuAction(t(block.matches("pre > code") ? "Copier le bloc" : "Copier"), block.textContent));
+    actions.push([t("Ouvrir le fichier source", "Open source file"), () => selectFile(tab.markdown)],
+      copyMenuAction(t("Copier la référence", "Copy reference"), tab.name));
+    tabMenu.open(event.target, t("Aperçu Markdown"), actions, event);
+  });
+
   function renderDiff(diff) {
+    tabMenu.dispose();
     const tab = tabs.get(activeFile);
     const fragment = document.createDocumentFragment();
     const revisions = tab?.revisions || [{ diff: diff || "Aucun changement à afficher." }];
@@ -632,15 +721,25 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
       let oldLine;
       let newLine;
       let hunkIndex = 0;
-      let path = tab?.name;
+      let path = tab?.layer || tab?.blockActions ? tab.name : undefined;
       let pendingBlock;
       function finishBlock() {
         if (!pendingBlock) return;
-        const { row, index, patch } = pendingBlock;
+        const { row, index, patch, name } = pendingBlock;
         const content = patch.join("\n").slice(0, 12_000);
         const card = element("section", "", "diff-comment");
-        const key = JSON.stringify([activeFile, revision.id, tab?.gitReview ? null : index, path, content]);
-        row.append(comments.card(key, path, content, card));
+        const key = JSON.stringify([activeFile, revision.id, tab?.gitReview ? null : index, name, content]);
+        const visibleControl = tab?.revisions || tab?.blockActions || tab?.gitReview;
+        let toggle;
+        if (visibleControl) {
+          toggle = comments.card(key, name, content, card);
+          row.append(toggle);
+        } else card.hidden = true;
+        pendingBlock.comment = (explain) => {
+          toggle ??= comments.card(key, name, content, card);
+          if (card.hidden || !explain) toggle.click();
+          if (explain) card.querySelector(".diff-comment-actions button")?.click();
+        };
         fragment.append(card);
         pendingBlock = undefined;
       }
@@ -651,8 +750,10 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
           finishBlock();
           oldLine = newLine = undefined;
           const destination = line.lastIndexOf(" b/");
-          path = destination === -1 ? line.slice(11) : line.slice(destination + 3);
-          fragment.append(element("span", path, "diff-file"));
+          const label = destination === -1 ? line.slice(11) : line.slice(destination + 3);
+          path = tab?.layer || tab?.blockActions ? tab.name :
+            [tab?.source?.repository, label].filter(Boolean).join("/");
+          fragment.append(element("span", label, "diff-file"));
           continue;
         }
         const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
@@ -662,7 +763,8 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
           newLine = Number(hunk[2]);
           const row = element("span", line, "hunk diff-meta diff-hunk");
           const index = hunkIndex++;
-          if (tab?.revisions || tab?.blockActions || tab?.gitReview) pendingBlock = { row, index, patch: [line] };
+          pendingBlock = { row, index, name: path, patch: [line] };
+          diffTargets.set(row, { name: path, line: newLine || undefined, oldLine, block: pendingBlock });
           if (tab?.blockActions) row.append(...tab.blockActions(index, Math.max(1, newLine), Math.max(1, newLine + Number(hunk[3] ?? 1) - 1)));
           if (tab?.layer && !tab.untracked) {
             const apply = button(tab.layer === "index" ? t("Retirer ce bloc", "Unstage hunk") : t("Indexer ce bloc", "Stage hunk"), async () => {
@@ -691,6 +793,8 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
         const row = element("span", "", "diff-line " + change);
         if (change !== "added") row.dataset.old = oldLine++;
         if (change !== "removed") row.dataset.new = newLine++;
+        diffTargets.set(row, { name: path, line: Number(row.dataset.new) || undefined,
+          oldLine: Number(row.dataset.old) || undefined, block: pendingBlock });
         const code = element("code");
         if (highlighted.has(lineIndex)) highlightWords(code, line[0], highlighted.get(lineIndex));
         else code.textContent = line || " ";

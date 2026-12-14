@@ -1,0 +1,434 @@
+// Run with node ui/context-menus.test.js. Set VSLIGHT_MENU_BROWSER for another Chromium binary.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { build } from "esbuild";
+
+const ui = dirname(fileURLToPath(import.meta.url));
+const browser = process.env.VSLIGHT_MENU_BROWSER || [
+  process.env["ProgramFiles(x86)"], process.env.ProgramFiles,
+].filter(Boolean).map((root) => join(root, "Microsoft", "Edge", "Application", "msedge.exe")).find(existsSync);
+assert(browser, "Set VSLIGHT_MENU_BROWSER to a Chromium browser executable.");
+
+const { outputFiles } = await build({
+  stdin: {
+    resolveDir: ui,
+    contents: `
+      import { workspaceFiles } from "./workspace-files.js";
+      import { agentClipboard } from "./agent-clipboard.js";
+      import { conversationTabs } from "./conversation-tabs.js";
+      import { terminalPanel } from "./terminal-panel.js";
+      import { EditorView } from "@codemirror/view";
+      import { bindWebLinks } from "./web-links.js";
+      import { initI18n } from "./i18n.js";
+      (${run.toString()})().then(
+        (checks) => document.querySelector("#menu-test-result").textContent = "PASS " + checks.join(", "),
+        (error) => document.querySelector("#menu-test-result").textContent = "FAIL " + error.stack
+      );
+    `,
+  },
+  bundle: true,
+  format: "esm",
+  outfile: "app.js",
+  write: false,
+});
+const source = await readFile(join(ui, "index.html"), "utf8");
+const html = source.replace(/<script\b[^>]*><\/script>/g, "").replace("</body>", `
+  <output id="menu-test-result"></output>
+  <script type="module" src="/fixture.js"></script>
+  </body>`);
+const assets = new Map([
+  ["/", ["text/html", html]],
+  ["/fixture.js", ["text/javascript", outputFiles.find(({ path }) => path.endsWith("app.js")).contents]],
+  ["/app.css", ["text/css", outputFiles.find(({ path }) => path.endsWith("app.css")).contents]],
+  ["/terminal.css", ["text/css", await readFile(join(ui, "../node_modules/@xterm/xterm/css/xterm.css"))]],
+  ["/style.css", ["text/css", await readFile(join(ui, "style.css"))]],
+]);
+const server = createServer((request, response) => {
+  const asset = assets.get(request.url);
+  if (!asset) return response.writeHead(404).end();
+  response.writeHead(200, { "Content-Type": asset[0] }).end(asset[1]);
+});
+const profile = await mkdtemp(join(tmpdir(), "vslight-menu-test-"));
+try {
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { stdout } = await promisify(execFile)(browser, [
+    "--headless=new", "--disable-gpu", "--disable-software-rasterizer", "--no-first-run", "--disable-background-networking",
+    "--no-proxy-server", "--no-default-browser-check", "--disable-features=msEdgeAccountConsistency",
+    "--user-data-dir=" + profile, "--dump-dom", "--virtual-time-budget=8000",
+    "http://127.0.0.1:" + server.address().port,
+  ], { windowsHide: true, timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
+  const result = /<output id="menu-test-result">([\s\S]*?)<\/output>/.exec(stdout)?.[1];
+  assert(result?.startsWith("PASS "), result || "Edge did not report a test result.");
+  console.log(result);
+} finally {
+  server.close();
+  await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}
+
+async function run() {
+  const $ = (id) => document.getElementById(id);
+  const get = (selector) => document.querySelector(selector);
+  const check = (condition, message) => { if (!condition) throw Error(message); };
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const key = (name, target = document.activeElement, shiftKey = false) => target.dispatchEvent(
+    new KeyboardEvent("keydown", { key: name, shiftKey, bubbles: true, cancelable: true }));
+  const menu = () => get(".vslight-action-menu[popover=auto]:popover-open");
+  const options = (panel = menu()) => [...panel.querySelectorAll("button")];
+  const label = (option) => option.firstElementChild.textContent;
+  const pick = (name, panel) => {
+    const option = options(panel).find((candidate) => label(candidate) === name);
+    check(option && !option.disabled, "Expected enabled action " + name);
+    option.click();
+  };
+  function rightClick(node, x = 20, y = 20) {
+    const nativeAllowed = node.dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true, cancelable: true, button: 2, clientX: x, clientY: y,
+    }));
+    check(!nativeAllowed, "Native menu still allowed on " + node.id + " " + node.className);
+  }
+  const textSelection = (node) => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    window.getSelection().removeAllRanges();
+    window.getSelection().addRange(range);
+  };
+
+  const checks = [];
+  let clipboard = "";
+  let pendingRead;
+  let trusted = true;
+  let scope = "thread-a";
+  const calls = [];
+  Object.defineProperty(navigator, "clipboard", { value: {
+    writeText: async (text) => { clipboard = text; },
+    readText: () => pendingRead || Promise.resolve(clipboard),
+  } });
+  const project = { root: "C:/Fixture", platform: "windows", get trusted() { return trusted; } };
+  const noop = () => {};
+  const diff = "diff --git a/main.js b/main.js\n@@ -1 +1 @@\n-const old = 1;\n+const value = 2;";
+  const api = async (route, body) => {
+    calls.push([route, body]);
+    if (route.startsWith("files?")) return [{ name: "nested", directory: true }, { name: "main.js" }, { name: "README.md" }];
+    if (route.startsWith("file?")) return {
+      text: route.endsWith("README.md") ? "# Heading\n\n[Web](https://example.test/) and **bold**." : "const value = 2;\n",
+      version: "v1", encoding: "UTF-8",
+    };
+    if (route.startsWith("diff?")) return diff;
+    return [];
+  };
+  function trust(value) {
+    trusted = value;
+    $("workspace-trust").hidden = false;
+    $("workspace-restricted").hidden = value;
+  }
+  trust(true);
+  initI18n();
+  bindWebLinks(api, () => trusted);
+  const stylesheet = get('link[href="/app.css"]');
+  if (!stylesheet.sheet) await new Promise((resolve, reject) => {
+    stylesheet.addEventListener("load", resolve, { once: true });
+    stylesheet.addEventListener("error", () => reject(Error("Menu stylesheet failed to load")), { once: true });
+  });
+  const files = workspaceFiles({
+    api, workspace: () => project, quickAction: noop, reviewSettings: noop, reviewScope: () => "fixture",
+    searchProject: noop, semanticNavigation: noop, refreshGit: async () => {},
+    sendReview: noop, layoutChanged: noop,
+    lsp: { attach: noop, close: noop, changed: noop, running: () => false, query: noop },
+    showHistory: noop, terminalHere: noop,
+  });
+  await files.refreshFiles();
+  $("files").hidden = false;
+  await files.setExplorerRoot("repo");
+  await get(".tree-row[data-path='repo/nested']").onclick({ altKey: false });
+  rightClick($("files"), innerWidth - 1, innerHeight - 1);
+  check(menu().textContent.includes("Créer dans repo"), "Explorer background lost its root");
+  const bounds = menu().getBoundingClientRect();
+  check(bounds.right <= innerWidth && bounds.bottom <= innerHeight, "Root menu exceeds the viewport");
+  key("ArrowDown");
+  key("Enter");
+  check($("entry-name").value === "repo/", "Creation inherited the selected subfolder");
+  $("entry-dialog").close();
+  await tick();
+  const row = get(".tree-row[data-path='repo/main.js']");
+  row.focus();
+  key("F10", row, true);
+  check(label(options()[0]) === "Ouvrir à droite", "Wrong file-row menu with Shift+F10");
+  key("End");
+  key("ArrowRight");
+  const submenu = get(".vslight-action-menu[popover=manual]:popover-open");
+  check(submenu?.contains(document.activeElement), "ArrowRight did not focus the submenu");
+  key("ArrowLeft");
+  check(!submenu.isConnected && label(document.activeElement) === "Autres actions", "ArrowLeft did not restore parent focus");
+  key("Escape");
+  check(document.activeElement === row, "Escape did not restore row focus");
+  checks.push("explorer and submenus");
+
+  $("file-tabs").focus();
+  key("ContextMenu", $("file-tabs"));
+  check(options().some((option) => label(option) === "Nouveau notebook"), "Missing background tab actions");
+  key("Escape");
+  await files.openFile("repo/main.js");
+  const editorTab = get("#file-tabs .tab-label");
+  rightClick(editorTab);
+  check(label(options()[0]) === "Fermer l’onglet", "Missing file tab close action");
+  key("Escape");
+  const content = get(".cm-content");
+  content.focus();
+  key("ContextMenu", content);
+  check(menu()?.ariaLabel === "Actions de l’éditeur", "CodeMirror did not handle the menu key");
+  check(options().some((option) => label(option) === "Actions IA"), "Missing editor AI submenu");
+  key("Escape");
+  check(document.activeElement === content, "CodeMirror did not regain focus");
+  const view = EditorView.findFromDOM(content);
+  view.dispatch({ selection: { anchor: 0, head: 8 } });
+  const coords = view.coordsAtPos(3);
+  rightClick(content, coords.left, (coords.top + coords.bottom) / 2);
+  check(view.state.selection.main.from === 0 && view.state.selection.main.to === 8,
+    "A right-click inside a CodeMirror selection moved the caret");
+  key("Escape");
+  const conversation = document.createElement("section");
+  conversation.className = "agent-body";
+  conversation.style.width = "720px";
+  const bar = document.createElement("div");
+  bar.className = "session-bar";
+  const strip = document.createElement("div");
+  strip.className = "session-tabs";
+  const service = Object.assign(document.createElement("button"), { id: "toggle-codex", title: "Arrêter Codex" });
+  const interrupt = Object.assign(document.createElement("button"), { id: "interrupt", title: "Interrompre le tour" });
+  const approvals = Object.assign(document.createElement("section"), { id: "codex-approvals", hidden: true });
+  const progress = Object.assign(document.createElement("span"), { className: "composer-progress", hidden: true });
+  const conversationPrompt = document.createElement("textarea");
+  conversationPrompt.id = "prompt";
+  bar.append(service, strip);
+  conversation.append(bar, approvals, interrupt, progress, conversationPrompt);
+  document.body.append(conversation);
+  let slot = 0;
+  let activityUpdates = 0;
+  const tabCalls = [];
+  const conversations = conversationTabs({
+    api: async (route, body) => {
+      tabCalls.push([route, body]);
+      if (route === "agent/tab/open") return ++slot;
+    }, reveal: noop, changed: noop, mounted: noop, activityChanged: () => activityUpdates++,
+    scope: () => '["fixture","default"]', linkedNumbers: () => new Map() });
+  conversations.register("codex", conversation, ({ api: scoped, lookup }) => {
+    let current = "principal";
+    lookup("toggle-codex").onclick = () => scoped("codex/stop", {});
+    lookup("interrupt").onclick = () => scoped("codex/interrupt", {});
+    return {
+      enabled: true, get current() { return current; }, get title() { return current; },
+      async startTab(thread) { current = thread; },
+      restoreScroll: noop, setCodex: noop,
+    };
+  });
+  conversations.render("codex");
+  const conversationTab = conversation.querySelector(".conversation-tabs button");
+  conversationTab.focus();
+  key("ContextMenu", conversationTab);
+  check(options().some((option) => label(option) === "Renommer le fil"), "Conversation tab lost its keyboard menu");
+  key("Escape");
+  check(document.activeElement === conversationTab, "Conversation tab did not regain focus");
+  const mainClose = conversation.querySelector(".conversation-tabs .session-close");
+  check(mainClose.disabled, "Closing the main tab must not stop its service");
+  let mainRejected = false;
+  try { await conversations.close("codex", conversations.selected("codex")); }
+  catch { mainRejected = true; }
+  check(mainRejected && !tabCalls.length, "Closing the main conversation called the service");
+
+  for (let index = 1; index < 10; index++) await conversations.open("codex", "Fil " + index, { background: true });
+  check(conversations.activity().active === 0, "Idle conversations counted as active");
+  const closeConversation = conversation.querySelectorAll(".conversation-tabs .session-close")[1];
+  closeConversation.focus();
+  key("F10", closeConversation, true);
+  key("Escape");
+  check(document.activeElement === closeConversation, "Conversation close button did not regain focus");
+  for (const { body } of conversations.entries("codex")) body.style.width = "320px";
+  const waiting = conversations.entries("codex")[4];
+  const working = conversations.entries("codex")[5].body.querySelector(".composer-progress");
+  const activityUpdatesBefore = activityUpdates;
+  working.hidden = false;
+  waiting.body.querySelector(".composer-progress").hidden = false;
+  const approval = waiting.body.querySelector("[id=codex-approvals]");
+  const card = document.createElement("article");
+  card.className = "pending-approval";
+  approval.append(card);
+  approval.hidden = false;
+  await tick();
+  check(conversations.activity().active === 2 && conversations.activity().waiting === 1 &&
+    activityUpdates > activityUpdatesBefore, "Detached conversations did not report activity and waiting once each");
+  const pane = () => conversations.selected("codex").body;
+  const picker = () => pane().querySelector('.agent-pane-control[aria-haspopup="menu"]');
+  picker().focus();
+  key("ArrowDown");
+  check(options().length === 10 && label(options()[0]).includes("Autorisation requise"), "Narrow conversation chooser omitted tabs or waiting state");
+  key("Home");
+  key("Enter");
+  check(conversations.selected("codex") === waiting && document.activeElement === picker(), "Keyboard thread switch lost selection or focus");
+  check(pane().querySelector('.agent-pane-control[aria-label*="Attends"]').disabled, "Pending approval could be closed");
+  approval.hidden = true;
+  await tick();
+  const more = pane().querySelectorAll('.agent-pane-control[aria-haspopup="menu"]')[1];
+  more.focus();
+  key("ArrowDown");
+  check(options().some((option) => label(option) === "Renommer le fil"), "Narrow tabs lost the rename action");
+  pick("Interrompre le tour en cours");
+  check(tabCalls.at(-1)[1].route === "codex/interrupt" && tabCalls.at(-1)[1].id === waiting.id, "Interrupt did not target the selected turn");
+  await conversations.close("codex", waiting);
+  check(tabCalls.at(-1)[0] === "agent/tab/close" && tabCalls.at(-1)[1].id === waiting.id &&
+    conversations.entries("codex").length === 9 && !tabCalls.some(([route, body]) => route.endsWith("/stop") || body?.route?.endsWith("/stop")),
+  "Closing a thread stopped an agent or removed another conversation");
+  check(conversations.activity().active === 1 && conversations.activity().waiting === 0, "Closing a conversation left an active count behind");
+  working.hidden = true;
+  await tick();
+  check(conversations.activity().active === 0, "The last completed turn left an active count behind");
+  checks.push("file and conversation tabs, ten narrow tabs, isolated close and interrupt, CodeMirror");
+
+  await files.openFile("repo/README.md");
+  files.openMarkdownPreview();
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error("Markdown preview failed to load")), 1500);
+    const find = setInterval(() => {
+      if (!get("#markdown-preview h1")) return;
+      clearInterval(find);
+      clearTimeout(timer);
+      resolve();
+    }, 10);
+  });
+  const heading = get("#markdown-preview h1");
+  textSelection(heading);
+  rightClick(heading);
+  pick("Copier la sélection");
+  check(clipboard.includes("Heading"), "Markdown selection was lost");
+  const webLink = get("#markdown-preview .web-link");
+  rightClick(webLink);
+  check(menu().ariaLabel === "Lien Web", "Markdown link did not take priority");
+  pick("Copier l’adresse du lien");
+  check(clipboard === "https://example.test/", "Wrong copied link");
+  trust(false);
+  rightClick(webLink);
+  check(!options().some((option) => label(option) === "Ouvrir dans le navigateur"), "Web launch in restricted mode");
+  key("Escape");
+  trust(true);
+  checks.push("Markdown and links");
+
+  await files.openDiff("repo/main.js", "worktree", false);
+  const line = get(".diff-line.added");
+  rightClick(line);
+  pick("Copier la référence");
+  check(clipboard === "repo/main.js:1", "Wrong diff reference");
+  rightClick(line);
+  pick("Commenter le diff");
+  check(document.activeElement.matches(".diff-comment textarea"), "Diff comment did not focus its field");
+  trust(false);
+  rightClick(line);
+  check(!options().some((option) => label(option).includes("IA")), "Diff AI action in restricted mode");
+  key("Escape");
+  rightClick($("save"));
+  check(!menu(), "A surface without an action opened a menu");
+  $("git-review-summary").hidden = false;
+  const summary = document.createElement("h2");
+  summary.textContent = "Git review";
+  $("git-review-summary").append(summary);
+  rightClick(summary);
+  pick("Copier");
+  check(clipboard === "Git review", "Git summary could not be copied");
+  $("line-wrap").hidden = false;
+  rightClick($("line-wrap"));
+  check(options()[0].querySelector("kbd").textContent === "Alt+Z", "Missing configured shortcut");
+  const wrapped = $("line-wrap").ariaPressed;
+  pick("Retour à la ligne");
+  check($("line-wrap").ariaPressed !== wrapped, "Status menu did not toggle wrapping");
+  checks.push("diff, Git summary, and status");
+
+  const form = document.createElement("form");
+  const log = document.createElement("div");
+  form.append(Object.assign(document.createElement("textarea"), { value: "Hello world" }));
+  document.body.append(form, log);
+  const prompt = form.firstElementChild;
+  let inputs = 0;
+  prompt.addEventListener("input", () => inputs++);
+  agentClipboard({ api, log, prompt, scope: () => scope, pasteCommand: noop });
+  prompt.focus();
+  prompt.setSelectionRange(6, 11);
+  rightClick(prompt);
+  clipboard = "SVLight";
+  pick("Coller");
+  await tick();
+  check(prompt.value === "Hello SVLight" && inputs === 1, "Paste did not preserve the field selection");
+  key("ContextMenu", prompt);
+  pick("Annuler");
+  check(prompt.value === "Hello world", "Context paste lost native text undo");
+  let release;
+  pendingRead = new Promise((resolve) => { release = resolve; });
+  rightClick(prompt);
+  pick("Coller");
+  scope = "thread-b";
+  release("leak");
+  await tick();
+  check(prompt.value === "Hello world", "An asynchronous paste reached a different thread");
+  prompt.readOnly = true;
+  rightClick(prompt);
+  check(options().find((option) => label(option) === "Coller").disabled, "Paste enabled on a read-only field");
+  const message = document.createElement("article");
+  message.className = "message";
+  const pre = document.createElement("pre");
+  const code = document.createElement("code");
+  code.textContent = "Write-Output test";
+  pre.append(code);
+  message.append(pre);
+  log.append(message);
+  window.getSelection().removeAllRanges();
+  rightClick(code);
+  check(label(options()[0]) === "Copier le bloc", "Copy block did not come first");
+  check(!options().some((option) => label(option) === "Coller dans le terminal"), "Terminal action in restricted mode");
+  textSelection(code);
+  rightClick(code);
+  check(label(options()[0]) === "Copier la sélection", "Selection did not take priority");
+  check(document.querySelectorAll(".vslight-action-menu:popover-open").length === 1, "Multiple root menus");
+  checks.push("prompt selection, native undo, scope, and agent responses");
+
+  document.documentElement.dataset.theme = "light";
+  const language = get("#profiles-menu select[aria-label*='Langue']") || get("#ui-language");
+  language.value = "en";
+  language.dispatchEvent(new Event("change"));
+  rightClick(prompt);
+  check(menu().ariaLabel === "Edit text" && label(options()[0]) === "Undo", "English labels missing");
+  const light = getComputedStyle(menu()).backgroundColor;
+  document.documentElement.dataset.theme = "dark";
+  check(light !== getComputedStyle(menu()).backgroundColor, "Menu did not follow the theme");
+  trust(true);
+  const terminal = terminalPanel({ api, agentNames: {}, renderAgents: noop, addContext: noop, explain: noop });
+  const record = await terminal.startTerminal("shell");
+  const terminalMenu = $("terminal-selection-menu");
+  try {
+    await new Promise((resolve) => record.xterm.write("  GNU nano 8.0", resolve));
+    rightClick(record.host);
+    check(terminalMenu.matches(":popover-open") && !menu(), "Terminal did not take ownership of the menu");
+    check(terminalMenu.textContent.includes("Nano"), "Nano actions are missing");
+    check(!calls.some(([route]) => route === "terminal/input"), "Right-click sent input to the terminal");
+    terminalMenu.hidePopover();
+    record.xterm.focus();
+    key("F10", document.activeElement, true);
+    check(terminalMenu.matches(":popover-open"), "Shift+F10 did not reach xterm");
+    check(!calls.some(([route]) => route === "terminal/input"), "Shift+F10 sent input to the terminal");
+    terminalMenu.hidePopover();
+    record.xterm.focus();
+    key("ContextMenu", document.activeElement);
+    check(terminalMenu.matches(":popover-open"), "The Menu key did not reach xterm");
+    rightClick(document.activeElement);
+    check(terminalMenu.matches(":popover-open"), "A second contextmenu dismissed the terminal menu");
+    check(!calls.some(([route]) => route === "terminal/input"), "The Menu key sent input to the terminal");
+    terminalMenu.hidePopover();
+  } finally {
+    terminal.removeTerminal(record);
+  }
+  checks.push("English, themes, xterm, and Nano");
+  return checks;
+}

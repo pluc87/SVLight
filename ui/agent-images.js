@@ -21,13 +21,15 @@ export function sentImage(message, image, preview) {
   message.append(open);
 }
 
-export function agentImages({ prompt, scope, supported = () => true, available, previewImage, signal }) {
+export function agentImages({ prompt, scope, supported = () => true, available, previewImage, signal, draft }) {
   const attachment = element("div", "", "agent-image");
   const thumbnail = element("img");
   thumbnail.alt = t("Image jointe");
+  const missingLabel = element("span");
   const remove = button("×", () => clear(), "outline", t("Retirer l’image"));
-  attachment.append(thumbnail, remove);
+  attachment.append(thumbnail, missingLabel, remove);
   attachment.hidden = true;
+  prompt.before(attachment);
   let data, owner, revision = 0;
   const chooser = element("input");
   chooser.type = "file";
@@ -38,18 +40,30 @@ export function agentImages({ prompt, scope, supported = () => true, available, 
   composer?.querySelector('[type="submit"]')?.before(chooser, pick);
 
   function update() {
-    const active = Boolean(data && owner === scope());
-    attachment.hidden = !active;
-    prompt.required = !active || !available();
+    if (data && owner !== scope()) {
+      revision++;
+      data = undefined;
+      thumbnail.removeAttribute("src");
+    }
+    const active = Boolean(data);
+    const missing = draft?.missingAttachment();
+    thumbnail.hidden = !active;
+    missingLabel.hidden = !missing;
+    missingLabel.textContent = missing
+      ? [t("Image du brouillon indisponible", "Draft image unavailable"), missing.name].filter(Boolean).join(" · ")
+      : "";
+    attachment.hidden = !active && !missing;
+    prompt.required = !missing && (!active || !available());
     pick.disabled = !available();
     pick.title = pick.ariaLabel = t(supported() ? "Joindre une image" : "Cet agent ne prend pas en charge les images.");
   }
 
   function clear(expected) {
-    if (expected && data !== expected) return;
+    if (expected && (data !== expected || owner !== scope())) return;
     revision++;
     data = undefined;
     thumbnail.removeAttribute("src");
+    draft?.clearAttachment();
     update();
   }
 
@@ -68,7 +82,7 @@ export function agentImages({ prompt, scope, supported = () => true, available, 
       owner = thread;
       data = reader.result;
       thumbnail.src = data;
-      if (!attachment.isConnected) prompt.before(attachment);
+      draft?.attach(file);
       update();
     };
     reader.readAsDataURL(file);
@@ -87,5 +101,9 @@ export function agentImages({ prompt, scope, supported = () => true, available, 
   document.addEventListener("vslight:languagechange", update, { signal });
   update();
 
-  return { data: () => owner === scope() ? data : undefined, clear, update };
+  return {
+    data: () => owner === scope() ? data : undefined,
+    canSend: (image) => draft?.canSend(image) ?? true,
+    clear, update,
+  };
 }

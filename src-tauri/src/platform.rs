@@ -16,7 +16,7 @@ pub use imp::{
 };
 
 #[cfg(windows)]
-pub use imp::set_webview_focus;
+pub use imp::{set_webview_focus, system_shell};
 
 #[cfg(unix)]
 pub fn set_webview_focus(_window: &tauri::Window, _focused: bool) {}

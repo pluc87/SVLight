@@ -533,7 +533,7 @@ impl Codex {
                 "workspace-write" => ("never", "user", "workspaceWrite"),
                 _ => return Err("Mode d’autorisation Codex inconnu.".into()),
             };
-            self.rpc(
+            let result = self.rpc(
                 "turn/start",
                 json!({
                     "threadId": id,
@@ -547,7 +547,7 @@ impl Codex {
                     "input": input
                 }),
             )?;
-            Ok(json!({ "id": id }))
+            Ok(json!({ "id": id, "turnId": result["turn"]["id"] }))
         })
     }
 
@@ -893,7 +893,7 @@ impl Codex {
                                 &turn["completedAt"]
                             }
                         });
-                    messages.push(json!({ "id": item["id"], "role": role, "text": text, "timestamp": timestamp, "image":image }));
+                    messages.push(json!({ "id": item["id"], "turnId": turn["id"], "role": role, "text": text, "timestamp": timestamp, "image":image }));
                 }
             }
         }

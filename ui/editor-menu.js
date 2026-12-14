@@ -1,3 +1,6 @@
+import { actionPopover, isContextKey } from "./action-popover.js";
+import { configuredShortcut, menuShortcut, redoShortcut, workspaceMenuTrusted } from "./context-menus.js";
+import { t } from "./i18n.js";
 import { redo, redoDepth, selectAll, toggleComment, undo, undoDepth } from "@codemirror/commands";
 import { foldable, foldedRanges, toggleFold } from "@codemirror/language";
 import { gotoLine, openSearchPanel } from "@codemirror/search";
@@ -16,8 +19,8 @@ class ActionBulb extends GutterMarker {
     const button = view.dom.ownerDocument.createElement("button");
     button.type = "button";
     button.className = "cm-action-bulb";
-    button.title = "Actions IA (Ctrl+.)";
-    button.setAttribute("aria-label", "Actions IA");
+    button.title = t("Actions IA") + " (" + menuShortcut("Mod-.") + ")";
+    button.setAttribute("aria-label", t("Actions IA"));
     button.textContent = "💡";
     button.onmousedown = (event) => event.preventDefault();
     button.onclick = () => {
@@ -35,10 +38,10 @@ const actionMarker = lineNumberMarkers.compute(["doc", "selection"], (state) => 
   return from !== to || line.text.trim() ? RangeSet.of(bulb.range(line.from)) : RangeSet.empty;
 });
 
-function actionSnapshot(state) {
+function actionSnapshot(state, pointedOffset) {
   let { from, to } = state.selection.main;
   if (from === to) {
-    const line = state.doc.lineAt(from);
+    const line = state.doc.lineAt(pointedOffset ?? from);
     ({ from, to } = line);
   }
   const diagnostics = [];
@@ -66,22 +69,6 @@ export function focusReplace(view) {
 }
 
 const menuTheme = EditorView.theme({
-  ".cm-vslight-menu": {
-    position: "fixed", zIndex: "50", margin: 0, padding: "4px", minWidth: "182px",
-    background: "#242d30", color: "#e5f0f0", border: "1px solid #556b70",
-    borderRadius: "7px", boxShadow: "0 8px 24px #0008", maxHeight: "calc(100vh - 4px)",
-    overflowY: "auto", boxSizing: "border-box",
-  },
-  ".cm-vslight-menu button": {
-    display: "block", textAlign: "left", width: "100%", border: 0, padding: "4px 8px",
-    color: "inherit", background: "transparent", borderRadius: "4px",
-  },
-  ".cm-vslight-menu button:focus, .cm-vslight-menu button:not(:disabled):hover": {
-    outline: "none", background: "#39565b", color: "#f0fafa",
-  },
-  ".cm-vslight-menu button:disabled": { color: "#8ca2a5", opacity: ".62", cursor: "default" },
-  ".cm-vslight-menu kbd": { float: "right", marginLeft: "12px", color: "#a8c0c4", font: "inherit" },
-  ".cm-vslight-menu [role=separator]": { borderTop: "1px solid #475c61", margin: "4px" },
   ".cm-action-bulb": { border: 0, padding: 0, background: "transparent", fontSize: "12px", cursor: "pointer" },
   ".cm-vslight-notice": {
     position: "absolute", zIndex: "6", right: "8px", bottom: "8px", maxWidth: "min(400px, 90%)",
@@ -94,19 +81,13 @@ export function editorMenu(showSymbols, showActions = true) {
   const menu = ViewPlugin.fromClass(class {
     constructor(view) {
       this.view = view;
+      this.menu = actionPopover();
       actionMenus.set(view, this);
-    }
-
-    close(focus = false) {
-      this.events?.abort();
-      this.menu?.remove();
-      this.menu = null;
-      if (focus) this.view.focus();
     }
 
     destroy() {
       actionMenus.delete(this.view);
-      this.close();
+      this.menu.dispose();
       clearTimeout(this.noticeTimer);
       this.notice?.remove();
     }
@@ -144,68 +125,64 @@ export function editorMenu(showSymbols, showActions = true) {
           view.dispatch(view.state.replaceSelection(text), { userEvent: action === "cut" ? "delete.cut" : "input.paste" });
         }
       } catch {
-        const shortcut = { copy: "Ctrl+C", cut: "Ctrl+X", paste: "Ctrl+V" }[action];
-        this.announce(`Presse-papiers indisponible depuis le menu. Utilise ${shortcut}.`);
+        const binding = menuShortcut({ copy: "Mod-c", cut: "Mod-x", paste: "Mod-v" }[action]);
+        this.announce(t("Presse-papiers indisponible depuis le menu. Utilise", "Clipboard unavailable from the menu. Use") + " " + binding + ".");
       }
     }
 
     open(x, y, pointedOffset) {
-      this.close();
       const { view } = this;
       const { state } = view;
-      const doc = view.dom.ownerDocument;
-      const win = doc.defaultView;
       const selection = state.selection.ranges.some((range) => !range.empty);
-      const line = state.doc.lineAt(state.selection.main.head);
+      const line = state.doc.lineAt(pointedOffset ?? state.selection.main.head);
       let isFolded = false;
       foldedRanges(state).between(line.from, line.to, () => { isFolded = true; });
       const canFold = isFolded || foldable(state, line.from, line.to);
       const canComment = !state.readOnly && state.languageDataAt("commentTokens", line.from).length > 0;
-      const clipboard = win.navigator.clipboard;
-      const entries = [
-        ...(semanticNavigationHandlers.has(view) ? [
-          ["Aller à la définition", () => navigateSymbol(view, "definition", pointedOffset), true, "F12"],
-          ["Aller à la définition du type", () => navigateSymbol(view, "typeDefinition", pointedOffset), true],
-          ["Aller aux implémentations", () => navigateSymbol(view, "implementation", pointedOffset), true, "Ctrl+F12"],
-          ["Rechercher les références", () => navigateSymbol(view, "references", pointedOffset), true, "Maj+F12"],
-          null,
-        ] : []),
-        ["Couper", () => this.clipboard("cut"), selection && !state.readOnly && clipboard?.writeText],
-        ["Copier", () => this.clipboard("copy"), selection && clipboard?.writeText],
-        ["Coller", () => this.clipboard("paste"), !state.readOnly && clipboard?.readText],
-        ["Tout sélectionner", selectAll, state.doc.length > 0],
-        null,
-        ["Annuler", undo, !state.readOnly && undoDepth(state) > 0],
-        ["Rétablir", redo, !state.readOnly && redoDepth(state) > 0],
-        ["Commenter / décommenter", toggleComment, canComment],
-        ...(reviewHandlers.has(view) ? [["Ajouter une note de revue…",
-          () => reviewHandlers.get(view)(state, pointedOffset), true]] : []),
-        [isFolded ? "Déplier le bloc" : "Replier le bloc", toggleFold, canFold],
-        null,
-        ["Rechercher", openSearchPanel, true],
-        ["Remplacer", focusReplace, !state.readOnly],
-        ["Aller à la ligne", gotoLine, true],
-        ["Symboles du fichier", showSymbols, Boolean(showSymbols)],
-      ];
-      if (codeActionHandlers.has(view)) entries.push(["Actions IA…", () => this.openActions(x, y), true, "Ctrl+."]);
+      const clipboard = view.dom.ownerDocument.defaultView.navigator.clipboard;
+      const navigate = (action) => () => navigateSymbol(view, action, pointedOffset);
       const searchProject = projectSearchHandlers.get(view);
-      if (searchProject) {
-        entries.push(["Rechercher dans le projet", () => {
-          const { from, to } = view.state.selection.main;
-          searchProject(view.state.sliceDoc(from, to));
-        }, true]);
-      }
-      this.showMenu(x, y, entries, "Actions de l’éditeur");
+      const ai = this.actionEntries(pointedOffset);
+      const entries = [
+        [t("Copier"), () => this.clipboard("copy"), selection && clipboard?.writeText, menuShortcut("Mod-c")],
+        [t("Couper"), () => this.clipboard("cut"), selection && !state.readOnly && clipboard?.writeText, menuShortcut("Mod-x")],
+        [t("Coller"), () => this.clipboard("paste"), !state.readOnly && clipboard?.readText, menuShortcut("Mod-v")],
+        null,
+        ...(semanticNavigationHandlers.has(view) ? [
+          [t("Aller à la définition"), navigate("definition"), true, configuredShortcut("definition")],
+          [t("Rechercher les références"), navigate("references"), true, configuredShortcut("references")],
+        ] : []),
+        ...(reviewHandlers.has(view) ? [[t("Ajouter une note de revue…"),
+          () => reviewHandlers.get(view)(state, pointedOffset), true]] : []),
+        ...(ai.length ? [[t("Actions IA"), ai, true, menuShortcut("Mod-.")]] : []),
+        [t("Autres actions", "More actions"), [
+          [t("Tout sélectionner"), selectAll, state.doc.length > 0, menuShortcut("Mod-a")],
+          [t("Annuler", "Undo"), undo, !state.readOnly && undoDepth(state) > 0, menuShortcut("Mod-z")],
+          [t("Rétablir"), redo, !state.readOnly && redoDepth(state) > 0, redoShortcut()],
+          [t("Commenter / décommenter"), toggleComment, canComment, configuredShortcut("lineComment")],
+          [t(isFolded ? "Déplier le bloc" : "Replier le bloc"), toggleFold, canFold, configuredShortcut(isFolded ? "unfold" : "fold")],
+          null,
+          [t("Rechercher"), openSearchPanel, true, configuredShortcut("find")],
+          [t("Remplacer"), focusReplace, !state.readOnly, configuredShortcut("replace")],
+          [t("Aller à la ligne"), gotoLine, true, configuredShortcut("gotoLine")],
+          [t("Symboles du fichier"), showSymbols, Boolean(showSymbols), configuredShortcut("symbols")],
+          ...(semanticNavigationHandlers.has(view) ? [
+            [t("Aller à la définition du type"), navigate("typeDefinition"), true],
+            [t("Aller aux implémentations"), navigate("implementation"), true, configuredShortcut("implementation")],
+          ] : []),
+          ...(searchProject ? [[t("Rechercher dans le projet"), () => searchProject(state.sliceDoc(
+            state.selection.main.from, state.selection.main.to)), true, configuredShortcut("search")]] : []),
+        ], true],
+      ];
+      this.showMenu(x, y, entries, t("Actions de l’éditeur"));
     }
 
-    openActions(x, y) {
+    actionEntries(pointedOffset) {
       const run = codeActionHandlers.get(this.view);
-      const context = actionSnapshot(this.view.state);
-      if (!run || !context.text.trim()) {
-        this.announce("Sélectionne du code ou place le curseur sur une ligne de code.");
-        return false;
-      }
-      const entries = [
+      if (!run || !workspaceMenuTrusted()) return [];
+      const context = actionSnapshot(this.view.state, pointedOffset);
+      if (!context.text.trim()) return [];
+      return [
         ["add", "Ajouter au chat"],
         ["explain", "Expliquer"],
         ["review", "Relire"],
@@ -213,69 +190,33 @@ export function editorMenu(showSymbols, showActions = true) {
         ...(context.diagnostics.length ? [["fix", "Corriger les diagnostics"]] : []),
         ["improve", "Améliorer"],
         ["modify", "Modifier…"],
-      ].map((entry) => entry && [entry[1], () => run(entry[0], context), true]);
-      this.showMenu(x, y, entries, "Actions IA");
+      ].map((entry) => entry && [t(entry[1]), () => {
+        if (workspaceMenuTrusted()) run(entry[0], context);
+      }, true]);
+    }
+
+    openActions(x, y) {
+      const entries = this.actionEntries();
+      if (!entries.length) {
+        if (workspaceMenuTrusted() && codeActionHandlers.has(this.view)) {
+          this.announce(t("Sélectionne du code ou place le curseur sur une ligne de code.",
+            "Select some code or place the cursor on a line of code."));
+        }
+        return false;
+      }
+      this.showMenu(x, y, entries, t("Actions IA"));
       return true;
     }
 
     showMenu(x, y, entries, label) {
-      this.close();
       const { view } = this;
-      const doc = view.dom.ownerDocument;
-      const win = doc.defaultView;
-      const popup = doc.createElement("div");
-      popup.className = "cm-vslight-menu";
-      popup.setAttribute("role", "menu");
-      popup.setAttribute("aria-label", label);
-      const enabled = [];
-      for (const entry of entries) {
-        if (!entry) {
-          const separator = doc.createElement("div");
-          separator.setAttribute("role", "separator");
-          popup.append(separator);
-          continue;
-        }
-        const [label, command, available, shortcut] = entry;
-        const button = doc.createElement("button");
-        button.type = "button";
-        button.tabIndex = -1;
-        button.textContent = label;
-        button.disabled = !available;
-        button.setAttribute("role", "menuitem");
-        if (shortcut) {
-          const key = doc.createElement("kbd");
-          key.setAttribute("aria-hidden", "true");
-          key.textContent = shortcut;
-          button.append(key);
-        }
-        button.onclick = () => { this.close(true); command(view); };
-        popup.append(button);
-        if (available) enabled.push(button);
-      }
-      view.dom.append(popup);
-      const { width, height } = popup.getBoundingClientRect();
-      popup.style.left = Math.max(2, Math.min(x, win.innerWidth - width - 2)) + "px";
-      popup.style.top = Math.max(2, Math.min(y, win.innerHeight - height - 2)) + "px";
-      this.menu = popup;
-      this.events = new AbortController();
-      const { signal } = this.events;
-      doc.addEventListener("pointerdown", (event) => {
-        if (!popup.contains(event.target)) this.close();
-      }, { capture: true, signal });
-      win.addEventListener("resize", () => this.close(true), { signal });
-      win.addEventListener("blur", () => this.close(), { signal });
-      popup.addEventListener("keydown", (event) => {
-        const active = enabled.indexOf(doc.activeElement);
-        if (event.key === "Escape" || event.key === "Tab") this.close(true);
-        else if (event.key === "Home") enabled[0].focus();
-        else if (event.key === "End") enabled.at(-1).focus();
-        else if (event.key === "ArrowDown") enabled[(active + 1) % enabled.length].focus();
-        else if (event.key === "ArrowUp") enabled[(active - 1 + enabled.length) % enabled.length].focus();
-        else return;
-        event.preventDefault();
-        event.stopPropagation();
+      const actions = (items) => items.map((entry) => {
+        if (!entry) return null;
+        const [text, command, enabled, shortcut] = entry;
+        return [text, Array.isArray(command) ? actions(command) : () => command(view), Boolean(enabled), false, shortcut];
       });
-      enabled[0].focus({ preventScroll: true });
+      this.menu.open(view.contentDOM, label, actions(entries), { clientX: x, clientY: y, button: 2 },
+        { focus: () => { if (view.dom.isConnected) view.focus(); } });
     }
   }, {
     eventHandlers: {
@@ -299,9 +240,9 @@ export function editorMenu(showSymbols, showActions = true) {
   return [menu, menuTheme, showActions ? actionMarker : [], EditorView.domEventHandlers({
     keydown(event, view) {
       const quick = (event.ctrlKey || event.metaKey) && event.key === ".";
-      if (!quick && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return false;
-      const coords = view.coordsAtPos(view.state.selection.main.head);
-      if (!coords) return false;
+      if (event.defaultPrevented || (!quick && !isContextKey(event))) return false;
+      if (event.target !== view.contentDOM) return false;
+      const coords = view.coordsAtPos(view.state.selection.main.head) || view.contentDOM.getBoundingClientRect();
       if (quick) return view.plugin(menu)?.openActions(coords.left, coords.bottom);
       view.plugin(menu)?.open(coords.left, coords.bottom);
       return true;

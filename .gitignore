@@ -4,3 +4,13 @@ dist/
 .vslight-state/
 .cargo-cache/
 src-tauri/target/
+
+# Les journaux détaillés de mesure contiennent des chemins locaux.
+/docs/bench/resultats/raw*/*/*
+!/docs/bench/resultats/raw*/*/totals.csv
+/docs/bench/resultats/raw*/smoke*/
+/docs/bench/resultats/raw*/dbg*/
+/docs/bench/resultats/raw*/*.json
+/docs/bench/t/
+/docs/bench/t2/
+/tools/docs/bench/

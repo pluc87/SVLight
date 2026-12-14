@@ -52,6 +52,7 @@ pub struct Acp {
     approvals: Mutex<HashMap<String, (Value, Vec<String>)>>,
     session: Mutex<Option<SessionLease>>,
     reply: Mutex<Option<(u64, AcpReply)>>,
+    zcode_turn: Mutex<Option<zcode::ZCodeTurn>>,
     zcode_plan: AtomicBool,
     claude_turn: Mutex<Option<String>>,
     children: Mutex<HashMap<String, String>>,
@@ -139,6 +140,7 @@ impl Acp {
             approvals: Mutex::default(),
             session: Mutex::default(),
             reply: Mutex::default(),
+            zcode_turn: Mutex::default(),
             zcode_plan: AtomicBool::new(false),
             claude_turn: Mutex::default(),
             children: Mutex::default(),
@@ -654,6 +656,7 @@ impl Acp {
                 let session_id = self.current()?;
                 if self.agent == Agent::ZCode {
                     self.wire_rpc("session/stop", json!({"sessionId":session_id}), Some(15))?;
+                    self.interrupt_zcode_delivery();
                 } else {
                     self.send(&json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":session_id}}))?;
                 }

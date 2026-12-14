@@ -44,6 +44,7 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
             | "resolve-file"
             | "file/open-reference"
             | "debug/memory"
+            | "updates/ready"
             | "profile/shortcuts/read"
             | "profile/shortcuts/save"
             | "history/list"
@@ -59,6 +60,8 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
             Some(("agent", "tab/open" | "tab/close" | "tab/request")) => true,
             Some(("workspace", "restore")) => true,
             Some(("conversations", "load" | "save")) => true,
+            Some(("threads", "store")) => true,
+            Some(("updates", "check" | "schedule" | "later")) => true,
             Some(("profile", action)) => {
                 matches!(
                     action,
@@ -179,6 +182,7 @@ mod tests {
     fn restricted_mode_permits_editor_operations_only() {
         for route in [
             "files",
+            "updates/ready",
             "session/export",
             "file",
             "save",
@@ -236,6 +240,10 @@ mod tests {
             "workspace/restore",
             "conversations/load",
             "conversations/save",
+            "threads/store",
+            "updates/check",
+            "updates/schedule",
+            "updates/later",
             "git/commits",
             "git/pull-requests",
             "git/review",
@@ -293,6 +301,8 @@ mod tests {
             "git/commit",
             "codex/exec",
             "vibe/start/more",
+            "threads/store/more",
+            "updates/install",
         ] {
             for trusted in [true, false] {
                 assert_eq!(authorize(route, trusted).unwrap_err(), "Action inconnue.");

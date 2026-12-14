@@ -1,0 +1,84 @@
+.agent-pane-with-actions { container: agent-pane / inline-size; }
+.agent-pane-actions { display: none; }
+.agent-pane-activity {
+  margin-inline-start: .4em;
+  padding-inline: .35em;
+  border: 1px solid currentColor;
+  border-radius: .35em;
+  color: var(--accent);
+}
+.agent-pane-activity[data-waiting=true] { color: var(--syntax-error); }
+
+@container agent-pane (max-width: 640px) {
+  .agent-pane-actions {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 4px;
+    min-width: 0;
+    padding: 3px 5px;
+    border-bottom: 1px solid var(--edge);
+    background: var(--panel);
+  }
+  .agent-pane-with-actions:has(.agent-pane-actions:not([hidden])) .session-bar .conversation-tabs,
+  .agent-pane-with-actions:has(.agent-pane-actions:not([hidden])) [data-agent-pane-overflow] {
+    display: none;
+  }
+  .agent-pane-identity { flex: 1; min-width: 0; }
+  .agent-pane-project, .agent-pane-thread, .agent-pane-state {
+    display: block;
+    overflow: hidden;
+    font-size: 11px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .agent-pane-project { color: var(--muted); }
+  .agent-pane-thread { font-size: 12px; font-weight: 600; }
+  .agent-pane-state { color: var(--accent); }
+  .agent-pane-state[data-waiting=true], .agent-pane-control[data-waiting=true] { color: var(--syntax-error); }
+  .agent-pane-state[data-busy=true]::before {
+    display: inline-block;
+    width: .66em;
+    height: .66em;
+    margin-inline-end: .4em;
+    border: 1px solid currentColor;
+    border-inline-end-color: transparent;
+    border-radius: 50%;
+    content: "";
+    animation: composer-spin .85s linear infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .agent-pane-state[data-busy=true]::before { animation: none; }
+  }
+  .agent-pane-control {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-width: 27px;
+    min-height: 27px;
+    padding: 3px;
+    font-size: 11px;
+  }
+  .agent-pane-control svg {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .agent-pane-control:focus-visible { outline: 1px solid var(--accent); }
+  .agent-pane-with-actions .composer-actions { flex-wrap: wrap; }
+  .agent-pane-with-actions .composer-permissions { flex: 0 1 auto; max-width: 100%; }
+  .agent-pane-with-actions .composer-actions .permission-mode {
+    max-width: min(190px, 100%);
+    width: auto;
+    white-space: normal;
+  }
+  .agent-pane-with-actions .composer-actions button[type=submit] { flex: none; }
+  .agent-pane-with-actions .session-bar { flex-wrap: wrap; }
+}

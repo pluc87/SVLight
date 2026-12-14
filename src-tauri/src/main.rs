@@ -4,6 +4,8 @@ mod acp;
 mod acp_reply;
 mod agent_slots;
 mod agent_worktree;
+#[cfg(windows)]
+mod app_updates;
 mod cli_releases;
 mod cli_upgrade;
 mod codex;
@@ -28,7 +30,10 @@ mod project_tasks;
 mod runtime_routes;
 mod skill_library;
 mod terminal;
+mod thread_exchange_store;
 mod turn_review;
+#[cfg(any(windows, test))]
+mod update_coordinator;
 mod workspace;
 
 use acp::Acp;
@@ -57,6 +62,8 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Default)]
 struct WindowState {
     agent_slots: agent_slots::AgentSlots,
+    checkpoint_id: String,
+    migrate_checkpoint: bool,
     workspace: Option<Workspace>,
     initial_reference: Option<Value>,
     initial_agent: Option<String>,
@@ -139,9 +146,13 @@ impl WindowState {
 }
 
 struct Desktop {
+    #[cfg(windows)]
+    updates: Option<app_updates::Updates>,
     restore_projects: AtomicBool,
+    restore_other_projects: bool,
     data: PathBuf,
     next_window: AtomicU64,
+    next_checkpoint: AtomicU64,
     next_agent_tab: AtomicU64,
     agent_tab_scope: u128,
     windows: Mutex<HashMap<String, Arc<Mutex<WindowState>>>>,
@@ -150,6 +161,12 @@ struct Desktop {
     turn_activity: turn_review::TurnActivity,
     editor_writes: Mutex<()>,
     worktree_windows: Mutex<()>,
+    checkpoint_windows: Mutex<()>,
+}
+
+enum ConversationWindow {
+    Fresh,
+    Restore(Option<String>),
 }
 
 impl Desktop {
@@ -244,6 +261,129 @@ impl Desktop {
         Ok(Value::Bool(trusted))
     }
 
+    fn open_conversation_windows(&self, root: &Path, profile: &str) -> (HashSet<String>, bool) {
+        let windows: Vec<_> = self.windows.lock().unwrap().values().cloned().collect();
+        let mut open = HashSet::new();
+        let mut migrating = false;
+        for state in windows {
+            let state = state.lock().unwrap();
+            if !state.closed
+                && state.profile.id == profile
+                && state
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|workspace| workspace.root == root)
+            {
+                open.insert(state.checkpoint_id.clone());
+                migrating |= state.migrate_checkpoint;
+            }
+        }
+        (open, migrating)
+    }
+
+    fn checkpoint_for_workspace(
+        &self,
+        workspace: &Workspace,
+        profile: &Profile,
+    ) -> ConversationWindow {
+        if !workspace.trusted(&self.data) {
+            return ConversationWindow::Fresh;
+        }
+        let (open, migrating) = self.open_conversation_windows(&workspace.root, &profile.id);
+        match conversation_checkpoint::restorable_windows(&self.data, &workspace.root, &profile.id)
+        {
+            Ok(Some(ids)) => ids
+                .into_iter()
+                .find(|id| !open.contains(id))
+                .map_or(ConversationWindow::Fresh, |id| {
+                    ConversationWindow::Restore(Some(id))
+                }),
+            Ok(None) if !migrating => ConversationWindow::Restore(None),
+            Ok(None) | Err(_) => ConversationWindow::Fresh,
+        }
+    }
+
+    fn checkpoint_id(&self, checkpoint: ConversationWindow) -> (String, bool) {
+        match checkpoint {
+            ConversationWindow::Restore(Some(id)) => (id, false),
+            other => (
+                format!(
+                    "w-{:x}-{:x}",
+                    self.agent_tab_scope,
+                    self.next_checkpoint.fetch_add(1, Ordering::Relaxed)
+                ),
+                matches!(other, ConversationWindow::Restore(None)),
+            ),
+        }
+    }
+
+    fn workspace_for_checkpoint(
+        workspace: Workspace,
+        checkpoint: &str,
+        profile: &Profile,
+    ) -> Workspace {
+        workspace.for_window(&format!("{checkpoint}.profile-{}", profile.id))
+    }
+
+    fn restore_workspace_windows(&self, app: &AppHandle, workspace: &Workspace, requested: bool) {
+        let remembered = Profile::remembered(&self.data, &workspace.profile_file(&self.data))
+            .unwrap_or_default();
+        let mut ids: Vec<String> =
+            serde_json::from_value(Profile::list(&self.data)).unwrap_or_default();
+        ids.insert(0, String::new());
+        for id in ids {
+            let (open, migrating) = self.open_conversation_windows(&workspace.root, &id);
+            let checkpoints =
+                match conversation_checkpoint::restorable_windows(&self.data, &workspace.root, &id)
+                {
+                    Ok(Some(windows)) => windows
+                        .into_iter()
+                        .filter(|window| !open.contains(window))
+                        .map(Some)
+                        .collect::<Vec<_>>(),
+                    Ok(None)
+                        if id == remembered.id
+                            && open.is_empty()
+                            && !migrating
+                            && (requested
+                                || conversation_checkpoint::load(
+                                    &self.data,
+                                    &workspace.root,
+                                    &id,
+                                )
+                                .ok()
+                                .flatten()
+                                .is_some_and(|records| !records.is_empty())) =>
+                    {
+                        vec![None]
+                    }
+                    Ok(None) => continue,
+                    Err(error) => {
+                        eprintln!("Restauration SVLight : {error}");
+                        continue;
+                    }
+                };
+            if checkpoints.is_empty() {
+                continue;
+            }
+            let Ok(profile) = Profile::select(&self.data, &id, false) else {
+                continue;
+            };
+            for checkpoint in checkpoints {
+                if let Err(error) = self.create_window(
+                    app,
+                    Some(workspace.clone()),
+                    None,
+                    profile.clone(),
+                    None,
+                    ConversationWindow::Restore(checkpoint),
+                ) {
+                    eprintln!("Restauration SVLight : {error}");
+                }
+            }
+        }
+    }
+
     fn create_window(
         &self,
         app: &AppHandle,
@@ -251,6 +391,7 @@ impl Desktop {
         reference: Option<Value>,
         profile: Profile,
         initial_agent: Option<String>,
+        checkpoint: ConversationWindow,
     ) -> Result<()> {
         let index = self.next_window.fetch_add(1, Ordering::Relaxed);
         let label = if index == 0 {
@@ -259,8 +400,17 @@ impl Desktop {
             format!("workspace-{index}")
         };
         let title = window_title(initial.as_ref(), &label);
+        #[cfg(windows)]
+        if self.updates.as_ref().is_some_and(|u| !u.register(&label)) {
+            return Err("Fermeture de SVLight en cours.".into());
+        }
+        let (checkpoint_id, migrate_checkpoint) = self.checkpoint_id(checkpoint);
         let state = WindowState {
-            workspace: initial.map(|workspace| workspace.for_window(&label)),
+            workspace: initial.map(|workspace| {
+                Self::workspace_for_checkpoint(workspace, &checkpoint_id, &profile)
+            }),
+            checkpoint_id,
+            migrate_checkpoint,
             initial_reference: reference,
             initial_agent,
             profile,
@@ -286,7 +436,13 @@ impl Desktop {
                 )
             })
             .devtools(cfg!(debug_assertions));
+        #[cfg(windows)]
+        let builder = builder.visible(!app_updates::is_probe());
         if let Err(error) = builder.build() {
+            #[cfg(windows)]
+            if let Some(u) = &self.updates {
+                u.closed(&label, false);
+            }
             self.windows.lock().unwrap().remove(&label);
             return Err(detail(error));
         }
@@ -336,8 +492,21 @@ impl Desktop {
                     return Ok(Value::Null);
                 }
                 state.closed = true;
+                #[cfg(windows)]
+                let ready = body["checkpointed"] == true
+                    && state.task_running.is_none()
+                    && state.editor_actions.is_empty()
+                    && !state.zcode_login;
                 state.stop();
+                #[cfg(windows)]
+                if let Some(u) = &self.updates {
+                    u.closed(window.label(), ready);
+                }
                 if let Err(error) = window.destroy() {
+                    #[cfg(windows)]
+                    if let Some(u) = &self.updates {
+                        u.cancel_close(window.label());
+                    }
                     state.closed = false;
                     return Err(detail(error));
                 }
@@ -350,7 +519,14 @@ impl Desktop {
                 let workspace = state.workspace.clone();
                 let profile = state.profile.clone();
                 drop(state);
-                self.create_window(window.app_handle(), workspace, None, profile, None)?;
+                self.create_window(
+                    window.app_handle(),
+                    workspace,
+                    None,
+                    profile,
+                    None,
+                    ConversationWindow::Fresh,
+                )?;
                 return Ok(Value::Null);
             }
             "workspace/recent" => {
@@ -374,10 +550,8 @@ impl Desktop {
                 return Ok(Value::from(recent));
             }
             "workspace/restore" => {
-                let trusted = window_state
-                    .lock()
-                    .unwrap()
-                    .workspace
+                let current = window_state.lock().unwrap().workspace.clone();
+                let trusted = current
                     .as_ref()
                     .is_some_and(|workspace| workspace.trusted(&self.data));
                 ipc::authorize(route, trusted)?;
@@ -388,50 +562,30 @@ impl Desktop {
                 let paths = body["paths"]
                     .as_array()
                     .ok_or("Liste de dossiers invalide.")?;
+                let _checkpoint = self.checkpoint_windows.lock().unwrap();
+                if let Some(workspace) = current.as_ref() {
+                    self.restore_workspace_windows(window.app_handle(), workspace, false);
+                }
+                if !self.restore_other_projects {
+                    return Ok(Value::Null);
+                }
                 for path in recent_workspaces(&self.data) {
-                    let Some(workspace) = Workspace::open(&path, &self.data)
-                        .ok()
-                        .filter(|workspace| workspace.trusted(&self.data))
+                    let Some(workspace) =
+                        Workspace::open(&path, &self.data).ok().filter(|workspace| {
+                            workspace.trusted(&self.data)
+                                && current
+                                    .as_ref()
+                                    .is_none_or(|current| current.root != workspace.root)
+                        })
                     else {
                         continue;
                     };
-                    let windows: Vec<_> = self.windows.lock().unwrap().values().cloned().collect();
-                    let already_open = windows.iter().any(|entry| {
-                        entry
-                            .lock()
-                            .unwrap()
-                            .workspace
-                            .as_ref()
-                            .is_some_and(|other| other.root == workspace.root)
-                    });
-                    if already_open {
-                        continue;
-                    }
-                    let profile =
-                        Profile::remembered(&self.data, &workspace.profile_file(&self.data))
-                            .unwrap_or_default();
                     let requested = paths.iter().take(RECENT_WORKSPACES).any(|value| {
                         value
                             .as_str()
                             .is_some_and(|requested| path.as_os_str() == requested)
                     });
-                    if !requested
-                        && !conversation_checkpoint::load(&self.data, &workspace.root, &profile.id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|records| !records.is_empty())
-                    {
-                        continue;
-                    }
-                    if let Err(error) = self.create_window(
-                        window.app_handle(),
-                        Some(workspace),
-                        None,
-                        profile,
-                        None,
-                    ) {
-                        eprintln!("Restauration SVLight : {error}");
-                    }
+                    self.restore_workspace_windows(window.app_handle(), &workspace, requested);
                 }
                 return Ok(Value::Null);
             }
@@ -462,18 +616,33 @@ impl Desktop {
                 {
                     workspace = repository;
                 }
-                let workspace = workspace.for_window(window.label());
+                let _checkpoint = self.checkpoint_windows.lock().unwrap();
+                let profile = workspace
+                    .trusted(&self.data)
+                    .then(|| Profile::remembered(&self.data, &workspace.profile_file(&self.data)))
+                    .flatten()
+                    .unwrap_or_default();
                 let mut state = window_state.lock().unwrap();
+                let same_scope = state.profile.id == profile.id
+                    && state
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|current| current.root == workspace.root);
+                if !same_scope {
+                    drop(state);
+                    let checkpoint = self.checkpoint_for_workspace(&workspace, &profile);
+                    state = window_state.lock().unwrap();
+                    (state.checkpoint_id, state.migrate_checkpoint) =
+                        self.checkpoint_id(checkpoint);
+                }
                 if state.closed {
                     return Err("Fenêtre fermée.".into());
                 }
                 remember_workspace(&self.data, &workspace.root).map_err(detail)?;
                 state.stop();
-                state.profile = workspace
-                    .trusted(&self.data)
-                    .then(|| Profile::remembered(&self.data, &workspace.profile_file(&self.data)))
-                    .flatten()
-                    .unwrap_or_default();
+                state.profile = profile;
+                let workspace =
+                    Self::workspace_for_checkpoint(workspace, &state.checkpoint_id, &state.profile);
                 let info = self.workspace_info(&workspace);
                 state.file_watch = None;
                 let _ = window.set_title(&window_title(Some(&workspace), window.label()));
@@ -483,6 +652,8 @@ impl Desktop {
             _ => {}
         }
 
+        let _checkpoint =
+            (route == "profile/select").then(|| self.checkpoint_windows.lock().unwrap());
         let mut state = window_state.lock().unwrap();
         if state.closed {
             return Err("Fenêtre fermée.".into());
@@ -491,6 +662,16 @@ impl Desktop {
             ipc::authorize(route, false)?;
             drop(state);
             return Ok(serde_json::json!(platform::private_bytes()));
+        }
+        if route == "updates/ready" {
+            ipc::authorize(route, false)?;
+            drop(state);
+            #[cfg(windows)]
+            if app_updates::is_probe() {
+                app_updates::acknowledge(&self.data).map_err(detail)?;
+                return Ok(Value::Bool(true));
+            }
+            return Ok(Value::Bool(false));
         }
         if route == "info" {
             let reference = state.initial_reference.take();
@@ -504,6 +685,9 @@ impl Desktop {
             }
             if let Some(agent) = agent {
                 info["initialAgent"] = Value::String(agent);
+            }
+            if info.is_object() {
+                info["checkpointWindow"] = Value::String(state.checkpoint_id.clone());
             }
             return Ok(info);
         }
@@ -533,13 +717,28 @@ impl Desktop {
                 profile.remember(&workspace.profile_file(&self.data))?;
             }
             if profile.id != state.profile.id {
+                let workspace = state.workspace.clone();
+                drop(state);
+                let checkpoint = workspace
+                    .as_ref()
+                    .map_or(ConversationWindow::Fresh, |workspace| {
+                        self.checkpoint_for_workspace(workspace, &profile)
+                    });
+                state = window_state.lock().unwrap();
+                if state.closed {
+                    return Err("Fenêtre fermée.".into());
+                }
                 state.stop();
                 state.profile = profile;
+                (state.checkpoint_id, state.migrate_checkpoint) = self.checkpoint_id(checkpoint);
+                state.workspace = workspace.map(|workspace| {
+                    Self::workspace_for_checkpoint(workspace, &state.checkpoint_id, &state.profile)
+                });
             }
             return Ok(Value::Null);
         }
         let profile = state.profile.clone();
-        let mut workspace = state
+        let workspace = state
             .workspace
             .clone()
             .ok_or("Ouvre d’abord un dossier de travail.")?;
@@ -549,18 +748,87 @@ impl Desktop {
         }
         let trusted = workspace.trusted(&self.data);
         ipc::authorize(route, trusted)?;
+        #[cfg(windows)]
+        if route.starts_with("updates/") {
+            drop(state);
+            let Some(service) = &self.updates else {
+                return Ok(Value::Null);
+            };
+            let status = service.request(route, body)?;
+            let targets: Vec<_> = self.windows.lock().unwrap().keys().cloned().collect();
+            for label in targets {
+                if let Some(target) = window.app_handle().get_webview_window(&label) {
+                    emit(
+                        &target,
+                        serde_json::json!({"type":"update-status","status":status}),
+                    );
+                }
+            }
+            return Ok(status);
+        }
+        if route == "threads/store" {
+            drop(state);
+            return thread_exchange_store::request(&self.data, &workspace.root, &profile.id, body);
+        }
         if matches!(route, "conversations/load" | "conversations/save") {
+            let scope = serde_json::from_str::<Value>(required(body, "scope")?).map_err(detail)?;
+            if scope != serde_json::json!([workspace.root, profile.id]) {
+                return Err("Le dossier ou le profil de la fenêtre a changé.".into());
+            }
+            let checkpoint = state.checkpoint_id.clone();
+            let migrate = state.migrate_checkpoint;
+            if route == "conversations/save"
+                && state.codex.is_none()
+                && body["forgotten"]["agent"] == "codex"
+                && let Some(id) = body["forgotten"]["id"].as_str()
+                && codex::saved_thread(&workspace).as_deref() == Some(id)
+                && let Err(error) = fs::remove_file(&workspace.thread_file)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(detail(error));
+            }
             drop(state);
             if route == "conversations/load" {
-                return serde_json::to_value(conversation_checkpoint::load(
+                let records = conversation_checkpoint::load_window(
                     &self.data,
                     &workspace.root,
                     &profile.id,
-                )?)
-                .map_err(detail);
+                    &checkpoint,
+                    migrate,
+                    serde_json::from_value(body["legacyRecords"].clone()).ok(),
+                    serde_json::from_value(body["layoutRecords"].clone()).ok(),
+                )?;
+                if migrate && records.is_some() {
+                    let mut state = window_state.lock().unwrap();
+                    if state.checkpoint_id == checkpoint {
+                        state.migrate_checkpoint = false;
+                    }
+                }
+                return serde_json::to_value(records).map_err(detail);
             }
-            let records = serde_json::from_value(body["records"].clone()).map_err(detail)?;
-            conversation_checkpoint::save(&self.data, &workspace.root, &profile.id, records)?;
+            let records: Vec<conversation_checkpoint::Conversation> =
+                serde_json::from_value(body["records"].clone()).map_err(detail)?;
+            if !migrate
+                && !records.is_empty()
+                && self
+                    .open_conversation_windows(&workspace.root, &profile.id)
+                    .1
+                && conversation_checkpoint::restorable_windows(
+                    &self.data,
+                    &workspace.root,
+                    &profile.id,
+                )?
+                .is_none()
+            {
+                return Err("La reprise des fils de ce dossier est encore en cours.".into());
+            }
+            conversation_checkpoint::save_window(
+                &self.data,
+                &workspace.root,
+                &profile.id,
+                &checkpoint,
+                records,
+            )?;
             return Ok(Value::Null);
         }
         if route == "agent/tab/open" {
@@ -878,6 +1146,7 @@ impl Desktop {
                         None,
                         profile,
                         agent,
+                        ConversationWindow::Fresh,
                     )?;
                     Ok(Value::Null)
                 }
@@ -1050,9 +1319,6 @@ impl Desktop {
         if route == "search" && !trusted {
             return workspace.search_restricted(body);
         }
-        if !profile.id.is_empty() {
-            workspace = workspace.for_window(&format!("{}.profile-{}", window.label(), profile.id));
-        }
         if ipc::workspace_operation(route) {
             if matches!(
                 route,
@@ -1092,9 +1358,16 @@ async fn desktop_request(
     body: Value,
 ) -> Result<Value> {
     let desktop = desktop.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || desktop.request(window, &route, &params, &body))
-        .await
-        .map_err(detail)?
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        let _activity = desktop
+            .updates
+            .as_ref()
+            .and_then(|u| u.activity(window.label(), &route));
+        desktop.request(window, &route, &params, &body)
+    })
+    .await
+    .map_err(detail)?
 }
 
 fn command(program: impl AsRef<OsStr>) -> Command {
@@ -1285,9 +1558,11 @@ fn detail(error: impl std::fmt::Display) -> String {
 }
 
 fn main() {
+    #[cfg(windows)]
+    let updates = app_updates::bootstrap().expect("Initialisation de la maintenance SVLight");
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             let data = std::env::var_os("VSLIGHT_DATA_DIR")
                 .map(PathBuf::from)
                 .unwrap_or(app.path().app_local_data_dir()?);
@@ -1314,9 +1589,13 @@ fn main() {
                 .and_then(|workspace| Profile::remembered(&data, &workspace.profile_file(&data)))
                 .unwrap_or_default();
             let desktop = Arc::new(Desktop {
-                restore_projects: AtomicBool::new(restore_projects),
+                #[cfg(windows)]
+                updates,
+                restore_projects: AtomicBool::new(true),
+                restore_other_projects: restore_projects,
                 data,
                 next_window: AtomicU64::new(0),
+                next_checkpoint: AtomicU64::new(0),
                 next_agent_tab: AtomicU64::new(1),
                 agent_tab_scope: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1328,10 +1607,16 @@ fn main() {
                 turn_activity: Default::default(),
                 editor_writes: Mutex::default(),
                 worktree_windows: Mutex::default(),
+                checkpoint_windows: Mutex::default(),
             });
             app.manage(desktop.clone());
+            let checkpoint = initial
+                .as_ref()
+                .map_or(ConversationWindow::Fresh, |workspace| {
+                    desktop.checkpoint_for_workspace(workspace, &profile)
+                });
             desktop
-                .create_window(app.handle(), initial, None, profile, None)
+                .create_window(app.handle(), initial, None, profile, None, checkpoint)
                 .map_err(std::io::Error::other)?;
             Ok(())
         })
@@ -1341,6 +1626,10 @@ fn main() {
             }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 let desktop = window.state::<Arc<Desktop>>();
+                #[cfg(windows)]
+                if let Some(u) = &desktop.updates {
+                    u.closed(window.label(), false);
+                }
                 let state = desktop.windows.lock().unwrap().remove(window.label());
                 if let Some(state) = state {
                     // Process cleanup must not block WebView2's event loop.
@@ -1361,6 +1650,12 @@ fn main() {
             let mut windows = desktop.windows.lock().unwrap();
             for (_, state) in windows.drain() {
                 state.lock().unwrap().stop();
+            }
+            #[cfg(windows)]
+            if let Some(u) = &desktop.updates
+                && let Err(e) = u.finish()
+            {
+                eprintln!("Mise à jour reportée : {e}");
             }
         }
     });

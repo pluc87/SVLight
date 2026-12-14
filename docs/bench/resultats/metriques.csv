@@ -1,0 +1,25 @@
+groupe,app,scenario,config,passages,private_mediane_Mio,private_min_Mio,private_max_Mio,ws_mediane_Mio,cpu_pct_mediane,processus_median,fenetres_mediane,conversations_max,tours_sim,demarrage_ms,profil_chaud_ms,residu_pids,verdict
+A A,svlight,A,A,2,207.9,204.8,211.1,467.3,0.0,7,1,0,0,194,126,0,
+A A,vscode,A,A,2,1669.9,1615.1,1724.6,2078.5,1.4,12,1,0,0,854,557,0,
+B B-w3,svlight,B,B-w3,2,647.4,619.0,675.8,1429.4,2.7,21,3,0,0,226,,0,
+B B-w3,vscode,B,B-w3,2,4761.8,4601.1,4922.5,5863.9,28.2,31,3,0,0,856,,0,
+B B-w5,svlight,B,B-w5,2,1040.9,1038.8,1042.9,2344.8,4.3,35,5,0,0,257,,0,
+B B-w5,vscode,B,B-w5,2,8241.3,7890.3,8592.2,10016.6,217.1,48.75,5,0,0,1053,,0,
+B B,svlight,B,B,2,206.3,205.9,206.7,466.3,0.0,7,1,0,0,191,,0,
+B B,vscode,B,B,2,1617.2,1598.7,1635.7,2012.1,1.5,12,1,0,0,844,,0,
+C C-c10,svlight,C,C-c10,2,231.9,229.8,233.9,159.9,0.0,9,1,10,20,191,,0,
+C C-c10,vscode,C,C-c10,2,0.0,0.0,0.0,0.0,-,,,0,0,,,0,NON COMPARABLE : VS Code sans compte agent : aucune conversation IA active possible sans appel payant ni profil utilisateur reel. Charge non comparable; declaree.
+C C-c1,svlight,C,C-c1,2,229.1,228.4,229.7,493.0,0.0,9,1,1,2,187,,0,
+C C-c1,vscode,C,C-c1,2,0.0,0.0,0.0,0.0,-,,,0,0,,,0,NON COMPARABLE : VS Code sans compte agent : aucune conversation IA active possible sans appel payant ni profil utilisateur reel. Charge non comparable; declaree.
+C C-c5,svlight,C,C-c5,2,232.1,231.2,233.0,500.5,0.0,9,1,5,10,165,,0,
+C C-c5,vscode,C,C-c5,2,0.0,0.0,0.0,0.0,-,,,0,0,,,0,NON COMPARABLE : VS Code sans compte agent : aucune conversation IA active possible sans appel payant ni profil utilisateur reel. Charge non comparable; declaree.
+D D-c10,svlight,D,D-c10,2,233.8,231.4,236.2,504.2,0.0,9,1,10,20,188,,0,
+D D-c10,vscode,D,D-c10,2,0.0,0.0,0.0,0.0,-,,,0,0,,,0,NON COMPARABLE : VS Code sans compte agent : aucune conversation IA active possible sans appel payant ni profil utilisateur reel. Charge non comparable; declaree.
+D D-w5-c2,svlight,D,D-w5-c2,2,1167.1,1166.8,1167.5,2470.9,0.5,45,5,10,20,217,,0,
+D D-w5-c2,vscode,D,D-w5-c2,2,0.0,0.0,0.0,0.0,-,,,0,0,,,0,NON COMPARABLE : VS Code sans compte agent : aucune conversation IA active possible sans appel payant ni profil utilisateur reel. Charge non comparable; declaree.
+SIM SIM-t10,svlight,SIM,SIM-t10,2,235.4,233.1,237.7,527.4,0.6,27,1,0,0,176,,0,
+SIM SIM-t10,vscode,SIM,SIM-t10,2,1356.9,1279.8,1434.1,1795.9,4.0,12.5,1,0,0,980,,0,
+SIM SIM-t1,svlight,SIM,SIM-t1,2,213.2,213.0,213.3,436.9,0.4,9,1,0,0,167,,0,
+SIM SIM-t1,vscode,SIM,SIM-t1,2,1727.5,1672.2,1782.8,2145.6,0.4,12,1,0,0,826,,0,
+SIM SIM-t5,svlight,SIM,SIM-t5,2,221.4,221.2,221.7,458.4,1.2,17,1,0,0,169,,0,
+SIM SIM-t5,vscode,SIM,SIM-t5,2,1606.7,1563.5,1650.0,2030.6,10.5,12,1,0,0,968,,0,

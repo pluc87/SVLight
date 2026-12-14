@@ -1,3 +1,8 @@
+import { pendingCount, queueLimit, recoverAttempts, releaseAttempt, requeueAttempt, running,
+  needsResolution, pruneJournal, queuedAgain, setPhase } from "./thread-delivery.js";
+import { beforeLinkedSubmission, blockedBeforeSubmission, linkedAvailability } from "./thread-availability.js";
+import { codexHistoryReceipt, linkedMessageMarker, matchesLiveReceipt } from "./thread-receipts.js";
+
 export const memberKey = ({ agent, id }) => JSON.stringify([agent, id]);
 const pairLimit = 8;
 const hour = 3_600_000;
@@ -5,12 +10,8 @@ const hour = 3_600_000;
 const messageLimit = 4_000;
 export const missionLimit = 2_000;
 const relayLimit = 8_000;
-const queueLimit = 150;
 const pollDelay = 2_000;
-const retryDelay = 5_000;
 const peers = (group) => group.members.map(memberKey);
-const running = (exchange) => Array.isArray(exchange.inFlight) ? exchange.inFlight :
-  exchange.inFlight ? [exchange.inFlight] : [];
 export const canExchange = (group) => group.members.length > 1 ||
   group.members.some((member) => memberKey(member) === group.coordinator);
 export const alias = (member, index) => member.alias || "FIL-" + (index + 1);
@@ -44,7 +45,7 @@ export function assignAliases(group) {
 
 function enqueue(group, to, kind, from, text, context) {
   const exchange = group.exchange;
-  if (exchange.queue.length >= queueLimit) return false;
+  if (pendingCount(exchange) >= queueLimit) return false;
   const job = { ...context, id: crypto.randomUUID(), to, kind, from, text, at: Date.now() };
   const firstDiscussion = ["task", "coordinator"].includes(kind)
     ? exchange.queue.findIndex((entry) => entry.kind !== "task" && (kind === "task" || entry.kind !== "coordinator")) : -1;
@@ -53,11 +54,14 @@ function enqueue(group, to, kind, from, text, context) {
   return true;
 }
 
-export function answerDecision(group, id, answer) {
+export function answerDecision(group, id, answer, displayed) {
   const decision = group?.exchange?.decisions?.find((entry) => entry.id === id);
   if (!decision?.question || decision.withdrawn || !peers(group).includes(decision.from) ||
       (decision.answer && (decision.answeredWithContext || decision.answer !== answer))) {
     throw Error("Cette décision n’est plus disponible.");
+  }
+  if (displayed && (displayed.question !== decision.question || displayed.revision !== decision.revision)) {
+    throw Error("La question a changé. Relis-la avant de répondre.");
   }
   const text = answer.trim().slice(0, messageLimit);
   if (!text) throw Error("Saisis une réponse à cette question.");
@@ -80,14 +84,29 @@ export function relayMissionReview(group, text) {
 
 export const unboundDecision = (job) => job.kind === "decision" && !(job.decision?.id && job.decision?.question);
 
-export function retryDelivery(group, id) {
-  const entry = group?.exchange?.journal?.find((job) => job.id === id && job.error);
-  if (!entry || entry.retried || !peers(group).includes(entry.to)) throw Error("Cet envoi n’est plus disponible.");
+export function retryDelivery(group, id, attemptId) {
+  const exchange = group?.exchange;
+  const entry = exchange?.journal?.find((job) => job.id === id && job.attemptId === attemptId && needsResolution(job));
+  if (!entry || !peers(group).includes(entry.to) || (entry.from && !peers(group).includes(entry.from)) ||
+      (entry.kind === "mission-review" && entry.to !== group.coordinator)) {
+    throw Error("Cet envoi n’est plus disponible.");
+  }
   if (unboundDecision(entry)) throw Error("Renvoyer la réponse depuis sa question dans Décisions.");
-  if (!enqueue(group, entry.to, entry.kind, entry.from, entry.text, {
-    decision: entry.decision, workerRequest: entry.workerRequest,
-  })) throw Error("La file de relais est pleine.");
-  entry.retried = true;
+  if (pendingCount(exchange) >= queueLimit) throw Error("La file de relais est pleine.");
+  exchange.journal = exchange.journal.filter((item) => item !== entry);
+  exchange.queue.unshift(queuedAgain(entry, undefined, Date.now()));
+}
+
+function cancelQueued(group, match) {
+  const { exchange } = group;
+  const now = Date.now();
+  for (const entry of exchange.queue.filter(match)) {
+    const member = group.members.find((item) => memberKey(item) === entry.to);
+    exchange.journal.push({ ...entry, phase: "cancelled", lastEvent: now,
+      target: member?.title || member?.id || entry.to });
+  }
+  exchange.queue = exchange.queue.filter((entry) => !match(entry));
+  pruneJournal(exchange);
 }
 
 export function enroll(group, member) {
@@ -101,7 +120,7 @@ export function enroll(group, member) {
 export function setCoordinator(group, id) {
   if (!group || group.coordinator === id) return;
   if (id && !peers(group).includes(id)) return;
-  if (group.exchange) group.exchange.queue = group.exchange.queue.filter((job) => job.kind !== "coordinator");
+  if (group.exchange) cancelQueued(group, (job) => job.kind === "coordinator" || job.kind === "mission-review");
   if (id) group.coordinator = id;
   else delete group.coordinator;
   delete group.taskCoordinator;
@@ -173,7 +192,7 @@ function usedWorkerProviders({ exchange, members }) {
 
 export function automaticWorkerRequests(group) {
   const exchange = group.exchange;
-  if (!automaticTasks(group) || !exchange || exchange.paused || exchange.queue.length >= queueLimit) return [];
+  if (!automaticTasks(group) || !exchange || exchange.paused || pendingCount(exchange) >= queueLimit) return [];
   const used = usedWorkerProviders(group);
   const ready = [];
   for (const request of exchange.workers || []) {
@@ -208,12 +227,12 @@ export function launchWorker(group, id, member) {
 }
 
 export function unlink(group, key) {
+  if (group.exchange) cancelQueued(group, (job) => job.to === key || job.from === key);
   group.members = group.members.filter((member) => memberKey(member) !== key);
   if (group.coordinator === key) setCoordinator(group, "");
   const exchange = group.exchange;
   if (!exchange) return;
   exchange.ready = exchange.ready.filter((to) => to !== key);
-  exchange.queue = exchange.queue.filter((job) => job.to !== key && job.from !== key);
   delete exchange.timers[key];
   if (exchange.decisions) exchange.decisions = exchange.decisions.filter((decision) => decision.from !== key);
   if (exchange.workers) exchange.workers = exchange.workers.filter((request) =>
@@ -230,6 +249,7 @@ export function threadPrompt(group, job, label) {
     (memberKey(member) === group.coordinator ? " · coordinateur" : "")).join("\n");
   const header = [
     "SVLight · échange entre agents · " + group.name,
+    job.attemptId ? linkedMessageMarker(job.id, job.attemptId) : "",
     "Ton alias SVLight est " + alias(group.members[index], index) + ". " +
       (leadRole ? "Tu es le coordinateur." : lead ? "Le coordinateur est " + lead + "." : "Ce groupe fonctionne en discussion entre pairs.") +
       "\nParticipants (alias exact · agent · fil) :\n" + routes,
@@ -286,7 +306,7 @@ export function threadPrompt(group, job, label) {
       JSON.stringify(job.text) + (job.kind === "relay" ?
         "\nRéponds dans le cadre de la discussion. Réserve les relais aux informations nouvelles, aux questions précises et aux décisions. Un simple accusé de réception se fait sans directive RELAIS." : ""));
   }
-  return header.join("\n\n");
+  return header.filter(Boolean).join("\n\n");
 }
 
 export function splitLinkedReply(value) {
@@ -408,8 +428,8 @@ function updateQuestions(group, sender, changes) {
       continue;
     }
     const previous = decisions[index];
-    const item = { id: crypto.randomUUID(), from: sender, question, topic: previous ? previous.topic : topic,
-      at: previous?.at ?? Date.now(), updated: index >= 0 };
+    const item = { id: previous?.id ?? crypto.randomUUID(), from: previous?.from ?? sender, question, topic: previous ? previous.topic : topic,
+      at: previous?.at ?? Date.now(), revision: (previous?.revision ?? 0) + 1, updated: index >= 0 };
     if (previous) decisions[index] = item;
     else {
       if (decisions.length >= 40) {
@@ -492,12 +512,12 @@ function armAfterActivity(exchange, key) {
   if (timer) timer.due = Date.now() + timer.minutes * 60_000;
 }
 
-export function createThreadExchange({ key, read, mutate, enabled, busy, dispatchKey, deliver, label, changed, failed }) {
+export function createThreadExchange({ key, read, refresh, mutate, enabled, busy, dispatchKey, deliver, label, changed, failed }) {
   let timer;
   let pumping = false;
   let needsWake = false;
   const dispatching = new Set();
-  const jobLock = (storage, group, job) => storage + ":delivery:" + group + ":" + job;
+  const jobLock = (storage, group, attempt) => storage + ":delivery:" + group + ":" + attempt;
   function wake(delay = 0) {
     clearTimeout(timer);
     if (pumping) needsWake = true;
@@ -512,16 +532,16 @@ export function createThreadExchange({ key, read, mutate, enabled, busy, dispatc
     needsWake = false;
     pumping = true;
     try {
+      await refresh(storage);
+      if (!active()) return;
       for (const group of read(storage)) {
         const ex = group.exchange;
-        if (!ex || ex.paused || !canExchange(group)) continue;
-        const deadlines = Object.values(ex.timers).map(({ due }) => due);
-        const due = Math.min(...deadlines);
-        if (!ex.queue.length && !running(ex).length && due > Date.now()) {
+        if (!ex) continue;
+        const due = !ex.paused && canExchange(group) ? Math.min(...Object.values(ex.timers).map(({ due }) => due)) : Infinity;
+        if (!running(ex).length && (ex.paused || !canExchange(group) || !ex.queue.length) && due > Date.now()) {
           next = Math.min(next, due - Date.now());
           continue;
         }
-        if (!navigator.locks) throw Error("Le partage entre fenêtres est indisponible dans cette WebView.");
         const dispatched = await navigator.locks.request(storage + ":dispatch:" + group.id, { ifAvailable: true },
           async (lock) => lock && active() && dispatch(storage, group.id, active));
         if (dispatched) { next = 0; break; }
@@ -529,6 +549,7 @@ export function createThreadExchange({ key, read, mutate, enabled, busy, dispatc
       }
     } catch (error) {
       failed(error);
+      next = pollDelay;
     } finally {
       pumping = false;
       if (needsWake || key() !== storage) wake();
@@ -536,23 +557,43 @@ export function createThreadExchange({ key, read, mutate, enabled, busy, dispatc
     }
   }
 
+  function availability(member, owner, held, storage) {
+    const blocker = busy(member, held, storage);
+    if (typeof blocker === "string") return blocker;
+    if (!owner?.panel) return "unavailable";
+    return owner.panel.linkedAvailability ?? linkedAvailability({
+      running: owner.panel.enabled ?? owner.panel.running, busy: blocker,
+    });
+  }
+
+  function canSend(group, job) {
+    const ex = group.exchange;
+    const member = group.members.find((item) => memberKey(item) === job.to);
+    return !ex.paused && canExchange(group) && member && !member.paused && isRouted(group, job);
+  }
+
+  function isRouted(group, entry) {
+    const members = peers(group);
+    return members.includes(entry.to) && (!entry.from || members.includes(entry.from)) &&
+      (!["coordinator", "mission-review"].includes(entry.kind) || group.coordinator === entry.to);
+  }
+
   async function dispatch(storage, groupId, active) {
     const held = new Set((await navigator.locks.query()).held.map(({ name }) => name));
     const claim = await mutate(storage, groupId, (group) => {
       const ex = group?.exchange;
-      if (!active() || !ex || ex.paused || !canExchange(group)) return;
-      const previous = running(ex);
-      const activeJobs = previous.filter((id) => {
-        if (held.has(jobLock(storage, groupId, id))) return true;
-        const entry = ex.journal.find((job) => job.id === id);
-        if (entry) entry.error = "Remise incertaine après la fermeture d’une fenêtre.";
-        return false;
-      });
-      let updated = activeJobs.length !== previous.length;
-      if (activeJobs.length) ex.inFlight = activeJobs;
-      else delete ex.inFlight;
+      if (!active() || !ex) return;
+      const now = Date.now();
+      let updated = recoverAttempts(ex, (entry) => held.has(jobLock(storage, groupId, entry.attemptId)), now);
+      if (ex.queue.some((entry) => !isRouted(group, entry))) {
+        cancelQueued(group, (entry) => !isRouted(group, entry));
+        updated = true;
+      }
+      if (ex.paused || !canExchange(group)) return { updated };
+      const activeJobs = running(ex);
+      const blockedTimers = new Set(ex.journal.filter((entry) => needsResolution(entry)).map(({ to }) => to));
       for (const [to, timer] of Object.entries(ex.timers)) {
-        if (timer.due > Date.now() ||
+        if (timer.due > now || blockedTimers.has(to) ||
           ex.queue.some((job) => job.kind === "timer" && job.to === to) ||
           ex.journal.some((job) => job.kind === "timer" && job.to === to && activeJobs.includes(job.id))) continue;
         if (enqueue(group, to, "timer")) {
@@ -560,122 +601,202 @@ export function createThreadExchange({ key, read, mutate, enabled, busy, dispatc
           updated = true;
         }
       }
-      const index = ex.queue.findIndex((job) => {
-        if (job.retryAt > Date.now()) return false;
-        if (job.kind === "relay" && (ex.pairs?.[pairKey(job.from, job.to)]?.until ?? 0) > Date.now()) return false;
-        const member = group.members.find((item) => memberKey(item) === job.to);
-        return member && !member.paused && !dispatching.has(dispatchKey(member)) &&
-          !ex.journal.some((entry) => entry.to === job.to && activeJobs.includes(entry.id)) &&
-          !busy(member, held, storage);
-      });
+      if (ex.journal.filter(needsResolution).length + activeJobs.length >= queueLimit) return { updated };
+      let index = -1;
+      let member, owner;
+      for (const [position, job] of ex.queue.entries()) {
+        if (!canSend(group, job) || job.retryAt > now || job.awaitAction) continue;
+        if (job.kind === "relay" && ex.pairs?.[pairKey(job.from, job.to)]?.until > now) continue;
+        if (job.kind === "timer" && blockedTimers.has(job.to)) continue;
+        member = group.members.find((item) => memberKey(item) === job.to);
+        owner = dispatchKey(member);
+        const block = dispatching.has(owner) || ex.journal.some((entry) => entry.to === job.to && activeJobs.includes(entry.id)) ?
+          "busy" : availability(member, owner, held, storage);
+        if (block !== job.block) {
+          if (block) job.block = block;
+          else delete job.block;
+          job.lastEvent = now;
+          updated = true;
+        }
+        if (!block) { index = position; break; }
+      }
       if (index < 0) return { updated };
       const [job] = ex.queue.splice(index, 1);
-      if (job.kind === "relay") {
-        ex.pairs ??= {};
-        const now = Date.now();
-        for (const [key, pair] of Object.entries(ex.pairs)) if (pair.since + hour <= now) delete ex.pairs[key];
-        const pair = ex.pairs[pairKey(job.from, job.to)] ??= { since: now, count: 0 };
-        if (++pair.count >= pairLimit) pair.until = pair.since + hour;
-      }
-      const member = group.members.find((item) => memberKey(item) === job.to);
-      activeJobs.push(job.id);
-      ex.inFlight = activeJobs;
+      const attemptId = crypto.randomUUID();
       const sender = group.members.find((item) => memberKey(item) === job.from);
-      ex.journal.push({ ...job, at: Date.now(), target: label(member), source: sender && label(sender) });
-      const recent = new Set(ex.journal.slice(-50).map(({ id }) => id));
-      ex.journal = ex.journal.filter(({ id }) => recent.has(id) || activeJobs.includes(id));
-      if (job.kind !== "timer") armAfterActivity(ex, job.to);
-      return { job, member, owner: dispatchKey(member), text: threadPrompt(group, job, label), source: sender?.alias, routes: groupRoutes(group) };
+      ex.inFlight = [...activeJobs, job.id];
+      ex.journal.push({ ...job, queuedAt: job.at, at: now, lastEvent: now, phase: "reserved",
+        attempt: (job.attempt ?? 0) + 1, attemptId, target: label(member), source: sender && label(sender) });
+      pruneJournal(ex);
+      return { id: job.id, attemptId, member, owner };
     });
     if (!claim) return false;
-    if (claim.updated || claim.job) changed();
-    if (!claim.job) return false;
-    const { job, owner } = claim;
-    dispatching.add(owner);
+    if (claim.updated || claim.id) changed();
+    if (!claim.id) return false;
+    dispatching.add(claim.owner);
     await new Promise((resolve) => {
-      navigator.locks.request(jobLock(storage, groupId, job.id), async () => {
+      navigator.locks.request(jobLock(storage, groupId, claim.attemptId), async () => {
         resolve();
         await run(storage, groupId, active, claim);
       }).catch((error) => {
         resolve();
         failed(error);
       }).finally(() => {
-        dispatching.delete(owner);
+        dispatching.delete(claim.owner);
         wake();
       });
     });
     return true;
   }
 
-  async function run(storage, groupId, active, claim) {
-    const { job, member, owner, text, source, routes } = claim;
-    const stillActive = () => {
-      if (!active()) return false;
-      const group = read(storage).find(({ id }) => id === groupId);
-      return group?.exchange && running(group.exchange).includes(job.id) && !group.exchange.paused &&
-        canExchange(group) && peers(group).includes(job.to);
-    };
-    let response, error, cancelled;
-    let accepted = false;
-    const delivered = () => {
-      accepted = true;
-      mutate(storage, groupId, (group) => {
-        const entry = group?.exchange?.journal.find(({ id }) => id === job.id);
-        if (entry) entry.delivered = Date.now();
-      }).then(changed).catch(failed);
-    };
-    if (unboundDecision(job)) error = "Réponse ancienne sans question associée. Renvoyer depuis sa question dans Décisions.";
-    else {
-      try { response = await deliver(member, text, true, stillActive, delivered, source, owner); }
-      catch (failure) { error = failure.message; cancelled = failure.deliveryCancelled; }
-    }
-    await mutate(storage, groupId, (group) => {
-      const ex = group?.exchange;
-      if (!ex || !running(ex).includes(job.id)) return;
-      const remaining = running(ex).filter((id) => id !== job.id);
-      if (remaining.length) ex.inFlight = remaining;
-      else delete ex.inFlight;
-      const entry = ex.journal.find(({ id }) => id === job.id);
-      if (error) {
-        if (!accepted && /^(10 agents sont déjà|Codex est (?:arrêté ou )?occupé|Cet agent est (?:arrêté ou )?occupé|Ce fil est occupé|Ce fil Codex est en cours d’utilisation ailleurs|Cette session est déjà ouverte dans une autre fenêtre)/.test(error) &&
-            peers(group).includes(job.to) && ex.queue.length < queueLimit) {
-          job.retryAt = Date.now() + retryDelay;
-          ex.queue.unshift(job);
-          ex.journal = ex.journal.filter(({ id }) => id !== job.id);
-          const pair = ex.pairs?.[pairKey(job.from, job.to)];
-          if (pair && --pair.count < pairLimit) delete pair.until;
-          return;
-        }
-        entry.error = error;
-        if (cancelled) entry.cancelled = true;
-        armAfterActivity(ex, job.to);
+  async function run(storage, groupId, active, { id, attemptId, member, owner }) {
+    const entryFor = (group) => group?.exchange?.journal.find((entry) => entry.id === id && entry.attemptId === attemptId);
+    const submission = await mutate(storage, groupId, (group) => {
+      const entry = entryFor(group);
+      if (!entry || entry.phase !== "reserved") return;
+      const ex = group.exchange;
+      const now = Date.now();
+      const pair = entry.kind === "relay" ? pairKey(entry.from, entry.to) : undefined;
+      if (!isRouted(group, entry)) {
+        releaseAttempt(ex, entry);
+        setPhase(entry, "cancelled", now);
         return;
       }
+      if (!active() || !canSend(group, entry) || (pair && ex.pairs?.[pair]?.until > now)) {
+        requeueAttempt(ex, entry, undefined, now);
+        return;
+      }
+      if (unboundDecision(entry)) {
+        releaseAttempt(ex, entry);
+        setPhase(entry, "failed", now);
+        entry.error = "Réponse ancienne sans question associée. Renvoyer depuis sa question dans Décisions.";
+        return;
+      }
+      if (pair) {
+        ex.pairs ??= {};
+        for (const [key, state] of Object.entries(ex.pairs)) if (state.since + hour <= now) delete ex.pairs[key];
+        const state = ex.pairs[pair] ??= { since: now, count: 0 };
+        if (++state.count >= pairLimit) state.until = state.since + hour;
+        entry.pairSince = state.since;
+      }
+      setPhase(entry, "submitting", now);
+      return { text: threadPrompt(group, entry, label), source: group.members.find((item) => memberKey(item) === entry.from)?.alias,
+        routes: groupRoutes(group) };
+    });
+    changed();
+    if (!submission) return;
+    const stillActive = () => {
+      if (!active()) return false;
+      const group = read(storage).find((item) => item.id === groupId);
+      const entry = entryFor(group);
+      return entry && ["submitting", "accepted"].includes(entry.phase) && canSend(group, entry);
+    };
+    let accepted = false;
+    let acknowledgement;
+    const delivered = (receipt) => {
+      if (accepted || !matchesLiveReceipt(member, receipt)) return;
+      accepted = true;
+      acknowledgement = mutate(storage, groupId, (group) => {
+        const entry = entryFor(group);
+        if (entry?.phase !== "submitting") return;
+        const now = Date.now();
+        setPhase(entry, "accepted", now);
+        entry.delivered = now;
+        entry.evidence = receipt.kind;
+        if (typeof receipt?.turnId === "string") entry.turnId = receipt.turnId.slice(0, 512);
+      }).then(changed).catch(failed);
+    };
+    let response, failure;
+    if (!stillActive()) failure = beforeLinkedSubmission("changed");
+    else {
+      try {
+        response = await deliver(member, submission.text, false, stillActive, delivered, submission.source, owner);
+        if (member.agent === "zcode" && !accepted) {
+          failure = Error("Le résultat ZCode n’a pas pu être associé à la tentative de remise.");
+        }
+      } catch (error) { failure = error ?? Error("La tentative de remise a été interrompue."); }
+    }
+    await acknowledgement;
+    await mutate(storage, groupId, (group) => {
+      const entry = entryFor(group);
+      if (!entry || !["submitting", "accepted"].includes(entry.phase)) return;
+      const ex = group.exchange;
+      const now = Date.now();
+      const code = failure?.code;
+      const preflight = !accepted && entry.phase === "submitting" && blockedBeforeSubmission(failure);
+      if (preflight) {
+        const pair = entry.kind === "relay" && ex.pairs?.[pairKey(entry.from, entry.to)];
+        if (pair && pair.since === entry.pairSince && --pair.count < pairLimit) delete pair.until;
+        requeueAttempt(ex, entry, preflight.code, now, now + 5_000);
+        if (preflight.awaitAction) ex.queue[0].awaitAction = true;
+        return;
+      }
+      releaseAttempt(ex, entry);
+      armAfterActivity(ex, entry.to);
+      if (failure) {
+        setPhase(entry, accepted || entry.delivered ? "interrupted" : "uncertain", now);
+        if (typeof code === "string") entry.block = code;
+        entry.error = failure.message || String(failure);
+        entry.cancelled = Boolean(failure.deliveryCancelled);
+        return;
+      }
+      setPhase(entry, "completed", now);
+      entry.delivered ??= now;
       entry.reply = (Array.isArray(response) ? response.join("\n\n") : response || "").trim().slice(-messageLimit);
-      armAfterActivity(ex, job.to);
-      if (peers(group).includes(job.to)) applyReply(group, job.to, response, label, entry, routes);
+      if (peers(group).includes(entry.to)) applyReply(group, entry.to, response, label, entry, submission.routes);
     });
     changed();
   }
 
-  async function receive(member, response) {
+  async function receive(member, response, receipt) {
     if (!enabled()) return;
     const directives = directivesOf(response);
     if (!directives.length) return;
     const storage = key();
+    await refresh(storage);
+    if (key() !== storage || !enabled()) return;
     const sender = memberKey(member);
     const groups = read(storage).filter((group) => group.exchange && !group.exchange.paused &&
       canExchange(group) && peers(group).includes(sender));
     if (groups.length > 1) throw Error("Ce fil appartient à plusieurs groupes actifs. Mets les autres groupes en pause avant de relayer.");
     if (!groups.length) throw Error("Ce fil ne fait partie d’aucun groupe de relais actif.");
     const problem = await mutate(storage, groups[0].id, (group) => {
-      if (key() === storage && enabled() && group?.exchange && !group.exchange.paused &&
-          canExchange(group) && peers(group).includes(sender)) return applyReply(group, sender, directives, label);
+      if (key() !== storage || !enabled() || !group?.exchange || group.exchange.paused ||
+          !canExchange(group) || !peers(group).includes(sender)) return;
+      if (typeof receipt?.turnId === "string" && receipt.turnId.length > 0 && receipt.turnId.length <= 512) {
+        const turn = JSON.stringify([sender, receipt.turnId]);
+        const seen = group.exchange.directiveTurns ?? [];
+        if (seen.includes(turn) || group.exchange.journal.some((entry) =>
+          entry.to === sender && entry.turnId === receipt.turnId)) return;
+        group.exchange.directiveTurns = [...seen.slice(-149), turn];
+      }
+      return applyReply(group, sender, directives, label);
     });
     changed();
     wake();
     if (problem) throw Error(problem);
   }
 
-  return { wake, receive };
+  async function confirmHistory(member, page, storage) {
+    if (member.agent !== "codex" || storage !== key() || !enabled() || page?.id !== member.id) return;
+    const recipient = memberKey(member);
+    await mutate(storage, undefined, (_, groups) => {
+      if (storage !== key() || !enabled()) return;
+      for (const group of groups) {
+        for (const entry of group.exchange?.journal || []) {
+          if (entry.to !== recipient || !["uncertain", "submitting"].includes(entry.phase) || entry.verified) continue;
+          const evidence = codexHistoryReceipt(member, entry, page);
+          if (!evidence) continue;
+          const now = Date.now();
+          setPhase(entry, entry.phase === "submitting" ? "accepted" : "interrupted", now);
+          entry.delivered ??= now;
+          entry.evidence = evidence.kind;
+          if (evidence.turnId) entry.turnId = evidence.turnId;
+        }
+      }
+    });
+    changed();
+  }
+
+  return { wake, receive, confirmHistory };
 }

@@ -1,6 +1,9 @@
 import { assignAliases, answerDecision, automaticTasks, automaticWorkerModes, automaticWorkerRequests, canExchange, clearDecisions, createThreadExchange, enroll, initializeExchange, launchWorker, memberKey, missionLimit, pairKey, pendingWorker, retryDelivery, setAutomaticTasks, setCoordinator, setMission, unboundDecision, unlink, workerNames } from "./thread-exchange.js";
-import { t } from "./i18n.js";
+import { t, uiLocale } from "./i18n.js";
 import { missionReviewer } from "./mission-reviewer.js";
+import { deliveryStatus, needsResolution } from "./thread-delivery.js";
+import { threadStore } from "./thread-store.js";
+import { codexHistoryEvent, deferredCodexHistory } from "./thread-receipts.js";
 
 const $ = (id) => document.getElementById(id);
 const pageSize = 40;
@@ -15,7 +18,16 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
   const coordinatorViews = new WeakMap();
   const decisionDrafts = new Map();
   const openingScopes = new Set();
-  const date = new Intl.DateTimeFormat("fr-FR", { dateStyle: "short", timeStyle: "short" });
+  let date;
+  let dateLocale;
+  const formatDate = (time) => {
+    const locale = uiLocale();
+    if (locale !== dateLocale) {
+      date = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" });
+      dateLocale = locale;
+    }
+    return date.format(time);
+  };
   const key = () => "vslight.linkedThreads:" + scope();
   const label = (member) => name(member.agent) + " · " + (member.title || member.id);
   const missionInput = $("thread-mission");
@@ -37,14 +49,9 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     updateMissionButton();
   }
 
-  function read(storage = key()) {
-    const groups = JSON.parse(localStorage.getItem(storage) ?? "[]");
-    if (!Array.isArray(groups) || groups.some((group) => !Array.isArray(group?.members) || !Array.isArray(group.notes))) {
-      throw Error("Le format des fils liés est illisible.");
-    }
-    groups.forEach(assignAliases);
-    return groups;
-  }
+  const { read, refresh, mutate } = threadStore({ api, key, enabled, normalize: assignAliases, report,
+    changed() { refreshRelayBadge(); render(); titlesChanged(); },
+  });
 
   function workers(agent) {
     const entries = new Map();
@@ -87,21 +94,6 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     ].filter(Boolean).join(" · ");
   }
 
-  async function mutate(storage, id, change) {
-    const save = async () => {
-      const groups = read(storage);
-      const before = JSON.stringify(groups);
-      const result = await change(groups.find((group) => group.id === id), groups);
-      const after = JSON.stringify(groups);
-      if (after !== before) {
-        localStorage.setItem(storage, after);
-        if (storage === key()) titlesChanged();
-      }
-      return result;
-    };
-    return navigator.locks ? navigator.locks.request(storage, save) : save();
-  }
-
   async function edit(task, onError = (error) => feedback(error.message, true)) {
     try {
       if (!enabled()) throw Error("Ouvre un dossier de confiance pour piloter les échanges.");
@@ -114,11 +106,11 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
   }
 
   const exchange = createThreadExchange({
-    key, read, mutate, enabled, deliver, busy, dispatchKey, label,
+    key, read, refresh, mutate, enabled, deliver, busy, dispatchKey, label,
     changed() { refreshRelayBadge(); render(); openAutomaticWorkers(); },
     failed(error) { feedback(error.message, true); report(error); },
   });
-  const reviewer = missionReviewer({ api, key, read, mutate, enabled, report,
+  const reviewer = missionReviewer({ api, key, read, refresh, mutate, enabled, report,
     changed() { refreshRelayBadge(); render(); wake(); },
   });
 
@@ -245,7 +237,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
       }));
       cancel.setAttribute("aria-label", "Annuler la relance de " + label(member));
       cancel.disabled = !enabled();
-      form.append(cancel, node("small", queued ? t("Relance en attente") : t("Prochaine relance") + " · " + date.format(timer.due), "linked-meta"));
+      form.append(cancel, node("small", queued ? t("Relance en attente") : t("Prochaine relance") + " · " + formatDate(timer.due), "linked-meta"));
     }
     return form;
   }
@@ -256,6 +248,24 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
         node("strong", t("Réponse de Luc")));
     }
     if (job.text) card.append(node("pre", job.text, "linked-note-body"));
+  }
+
+  function resend(group, entry, onError) {
+    if (!window.confirm(t("Le destinataire a pu accepter ce message. Un renvoi peut déclencher une deuxième exécution. Renvoyer ?",
+      "The recipient may have accepted this message. Resending may run it twice. Resend?"))) return;
+    edit(() => mutate(key(), group.id, (current) => retryDelivery(current, entry.id, entry.attemptId)), onError);
+  }
+
+  function journalState(entry) {
+    if (entry.verified) return t("Vérification terminée", "Verification closed");
+    if (entry.phase === "interrupted" && entry.evidence) {
+      return t("Remise confirmée · résultat à vérifier", "Delivery confirmed · result needs verification");
+    }
+    if (entry.phase === "uncertain" || entry.phase === "interrupted") return deliveryStatus(entry.phase);
+    if (entry.cancelled || entry.phase === "cancelled") return t("Tour annulé");
+    if (entry.reply !== undefined) return t("Répondu");
+    if (entry.error) return t("Échec");
+    return entry.delivered ? t("Remis") : t("Envoi en cours");
   }
 
   function renderJournal(group) {
@@ -273,10 +283,13 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
       const heading = node("summary", "");
       const until = job.kind === "relay" ? ex.pairs?.[pairKey(job.from, job.to)]?.until : undefined;
       const title = (job.kind === "task" ? t("Tâche") + " · " : "") + label(member);
+      const state = until > Date.now() ? t("Paire en pause jusqu’à") + " " + formatDate(until) :
+        deliveryStatus(job.block) || t("En file");
       heading.append(node("strong", title, "linked-note-title"),
-        node("span", until > Date.now() ? t("Paire en pause jusqu’à") + " " + date.format(until) : t("En file"), "linked-meta"));
+        node("span", state + (job.lastEvent ? " · " + formatDate(job.lastEvent) : ""), "linked-meta"));
       card.append(heading);
       appendJobText(card, job);
+      if (job.block && enabled()) card.append(button(t("Ouvrir le fil", "Open thread"), () => open(member).catch(report)));
       card.open = openCards.has(job.id);
       list.append(card);
     }
@@ -285,7 +298,9 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
       list.append(node("span", view === "archive" ? "Aucune ancienne passation." :
         !canExchange(group) ? "Lie deux fils pour lancer l’échange." : "Aucun échange pour le moment.", "linked-empty"));
     }
-    for (const entry of logs.slice(-limit).reverse()) {
+    const recent = new Set(logs.slice(-limit));
+    const visible = logs.filter((entry) => recent.has(entry) || (view === "journal" && needsResolution(entry)));
+    for (const entry of visible.reverse()) {
       const card = node("details", "", "linked-note");
       card.dataset.note = entry.id;
       const heading = node("summary", "");
@@ -297,20 +312,27 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
         const source = entry.kind === "mission" ? t("Objectif commun") :
           ["intro", "coordinator"].includes(entry.kind) ? "Consigne" : entry.kind === "timer" ? "Minuterie" : entry.kind === "decision" ? "Luc" :
           entry.source || (from ? label(from) : "Un autre fil");
-        const cancelled = entry.cancelled || entry.error?.endsWith("cancelled.");
-        const state = " · " + (cancelled ? t("Tour annulé") : entry.error ? t("Échec") : entry.reply !== undefined ? t("Répondu") :
-          entry.delivered ? t("Remis") : t("Envoi en cours"));
         const title = (entry.kind === "task" ? t("Tâche") + " · " : "") + entry.target;
         heading.append(node("strong", title, "linked-note-title"),
-          node("span", source + state + " · " + date.format(entry.at), "linked-meta"));
+          node("span", source + " · " + journalState(entry) + " · " + formatDate(entry.lastEvent ?? entry.at), "linked-meta"));
         card.append(heading);
         appendJobText(card, entry);
+        if (entry.attemptId) card.append(node("p", t("Message", "Message") + " " + entry.id +
+          " · " + t("Tentative", "Attempt") + " " + entry.attemptId, "linked-meta"));
+        if (deliveryStatus(entry.block)) card.append(node("p", deliveryStatus(entry.block), "linked-meta"));
         if (entry.reply !== undefined) card.append(node("pre", entry.reply || "Aucun texte reçu.", "linked-note-body"));
         if (entry.relayed) card.append(node("p", "Relais vers " + entry.relayed, "linked-meta"));
-        if (entry.error) {
-          card.append(node("p", entry.error, "linked-note-body"));
-          if (!entry.retried && !unboundDecision(entry) && enabled()) card.append(button(t("Remettre en file"), () => edit(() =>
-            mutate(key(), group.id, (current) => retryDelivery(current, entry.id)))));
+        if (entry.error) card.append(node("p", entry.error, "linked-note-body"));
+        if (needsResolution(entry) && enabled()) {
+          const member = group.members.find((item) => memberKey(item) === entry.to);
+          if (member) card.append(button(t("Ouvrir le fil", "Open thread"), () => open(member).catch(report)));
+          if (member && !unboundDecision(entry)) card.append(button(t("Renvoyer", "Resend"), () => resend(group, entry)));
+          card.append(button(t("Clore la vérification", "Close verification"), () => edit(() =>
+            mutate(key(), group.id, (current) => {
+              const live = current?.exchange?.journal.find((item) =>
+                item.id === entry.id && item.attemptId === entry.attemptId && needsResolution(item));
+              if (live) live.verified = Date.now();
+            }))));
         }
       }
       card.open = openCards.has(entry.id);
@@ -331,10 +353,9 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     if (!request.worker) return;
     const matches = (job) => job.workerRequest === request.id || (!job.workerRequest && job.kind === "task" &&
       job.to === request.worker && job.from === request.from && job.text === request.text);
-    const queued = group.exchange.queue.some(matches);
+    const queued = group.exchange.queue.find(matches);
     const delivery = group.exchange.journal.findLast(matches);
-    const state = queued ? "En file" : delivery?.error ? "Échec" : delivery?.reply !== undefined ? "Répondu" :
-      delivery?.delivered ? "Réponse en cours" : delivery ? "Envoi en cours" : "";
+    const state = queued ? deliveryStatus(queued.block) || t("En file") : delivery ? journalState(delivery) : "";
     return { queued, delivery, state };
   }
 
@@ -342,7 +363,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     if (item.dismissed || item.from !== group.coordinator) return false;
     if (!item.worker) return true;
     const { state, queued, delivery } = workerDelivery(group, item);
-    return Boolean(state && state !== "Répondu" && (queued || !delivery?.retried));
+    return Boolean(state && (queued || (delivery?.reply === undefined && !delivery?.retried)));
   }
 
   function appendDecisions(list, group, pendingOnly = false, onError) {
@@ -365,11 +386,10 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
         const member = group.members.find((item) => memberKey(item) === request.worker);
         if (member) card.append(button(t("Afficher le couloir"), () => open(member).catch(report)));
         const { queued, delivery, state } = workerDelivery(group, request);
-        if (state) card.append(node("p", t(state), "linked-meta"));
+        if (state) card.append(node("p", state, "linked-meta"));
         if (!queued && delivery?.error) {
           card.append(node("p", delivery.error, "linked-error"));
-          if (!delivery.retried && enabled()) card.append(button(t("Remettre en file"), () => edit(() =>
-            mutate(key(), group.id, (entry) => retryDelivery(entry, delivery.id)), onError)));
+          if (member && needsResolution(delivery) && enabled()) card.append(button(t("Renvoyer", "Resend"), () => resend(group, delivery, onError)));
         }
       } else {
         const mode = !request.to && automaticTasks(group) && automaticWorkerModes[request.provider || "codex"];
@@ -400,7 +420,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
           decision.closeTarget ? t(decision.answer) : decision.answer));
         if (!decision.withdrawn && !decision.closeTarget && !decision.answeredWithContext && enabled()) {
           card.append(button(t("Renvoyer avec la question"), () => edit(() =>
-            mutate(key(), group.id, (entry) => answerDecision(entry, decision.id, decision.answer)), onError)));
+            mutate(key(), group.id, (entry) => answerDecision(entry, decision.id, decision.answer, decision)), onError)));
         }
       } else if (decision.closeTarget) {
         const close = button(t("Fermer et délier le fil") + " · " + decision.closeAlias, () => edit(() => mutate(key(), group.id, async (live) => {
@@ -461,7 +481,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
           if (!text || send.disabled) return;
           send.disabled = true;
           edit(async () => {
-            await mutate(key(), group.id, (entry) => answerDecision(entry, decision.id, text));
+            await mutate(key(), group.id, (entry) => answerDecision(entry, decision.id, text, decision));
             decisionDrafts.delete(decision.id);
             answer.blur();
           }, onError).finally(() => { send.disabled = !enabled(); });
@@ -524,6 +544,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
   async function approveWorker(groupId, id, background, storage = key(), automaticOpening = false) {
     if (!navigator.locks) throw Error(t("Le partage entre fenêtres est indisponible dans cette WebView."));
     await navigator.locks.request(storage + ":worker-group:" + groupId, async () => {
+      await refresh(storage);
       const group = read(storage).find((group) => group.id === groupId);
       const request = pendingWorker(group, id);
       const active = () => enabled() && key() === storage;
@@ -558,6 +579,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     if (!enabled() || !navigator.locks || openingScopes.has(storage)) return;
     openingScopes.add(storage);
     try {
+      await refresh(storage);
       while (enabled() && key() === storage) {
         const group = read(storage).find((entry) => automaticWorkerRequests(entry).length);
         if (!group) break;
@@ -749,9 +771,14 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     link(available().find((member) => memberKey(member) === $("thread-existing").value));
   };
   window.addEventListener("storage", (event) => {
-    if (event.key === key()) { refreshRelayBadge(); render(); titlesChanged(); wake(); }
+    if (event.key === key() + ":revision") wake();
   });
+  setInterval(() => { if (enabled()) wake(); }, 10_000);
   document.addEventListener("vslight:languagechange", render);
+  const confirmHistory = (member, page, observedScope) =>
+    exchange.confirmHistory(member, page, "vslight.linkedThreads:" + observedScope);
+  const history = deferredCodexHistory({ scope, enabled, confirm: confirmHistory, report });
+  document.addEventListener(codexHistoryEvent, ({ detail }) => history.receive(detail));
   return {
     render,
     workers,
@@ -773,9 +800,14 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     async resumeMember(member) {
       const storage = key();
       const id = memberKey(member);
-      if (!read(storage).some((group) => group.members.some((item) => memberKey(item) === id && item.paused))) return;
       await mutate(storage, undefined, (_, groups) => {
-        for (const group of groups) for (const item of group.members) if (memberKey(item) === id) delete item.paused;
+        for (const group of groups) {
+          for (const item of group.members) if (memberKey(item) === id) delete item.paused;
+          for (const job of group.exchange?.queue || []) if (job.to === id) {
+            delete job.awaitAction;
+            delete job.retryAt;
+          }
+        }
       });
       wake();
     },
@@ -783,7 +815,8 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
       try { return read().some((group) => group.members.some((item) => item.paused && memberKey(item) === memberKey(member))); }
       catch { return false; }
     },
-    wake() { refreshRelayBadge(); wake(); reviewer.tick(); },
+    wake() { refreshRelayBadge(); history.flush(); wake(); reviewer.tick(); },
     receive: exchange.receive,
+    confirmHistory,
   };
 }

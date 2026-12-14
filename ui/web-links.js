@@ -1,4 +1,6 @@
-import { actionPopover } from "./action-popover.js";
+import { actionPopover, bindContextMenu } from "./action-popover.js";
+import "./context-menu.css";
+import { bindSurfaceMenus, copyMenuAction, selectionText, workspaceMenuTrusted } from "./context-menus.js";
 import { report, status } from "./dom.js";
 import { t } from "./i18n.js";
 
@@ -22,10 +24,10 @@ export function* webAddresses(text) {
   }
 }
 
-export function bindWebLinks(api) {
+export function bindWebLinks(api, trusted = workspaceMenuTrusted) {
   let menu;
   const getLink = (event) => event.target.closest?.("a.web-link");
-  const open = (address) => api("shell/open-url", { url: address }).catch(report);
+  const open = (address) => trusted() && api("shell/open-url", { url: address }).catch(report);
 
   function activate(event) {
     const link = getLink(event);
@@ -35,18 +37,21 @@ export function bindWebLinks(api) {
   }
   document.addEventListener("click", activate);
   document.addEventListener("auxclick", activate);
-  document.addEventListener("contextmenu", (event) => {
+  bindContextMenu(document, (event) => {
     const link = getLink(event);
     if (!link) return;
     event.preventDefault();
     const address = link.getAttribute("href");
     menu ??= actionPopover();
+    const selection = selectionText(link);
     menu.open(link, t("Lien Web"), [
-      [t("Ouvrir dans le navigateur"), () => open(address)],
+      ...(selection ? [copyMenuAction(t("Copier la sélection"), selection)] : []),
+      ...(trusted() ? [[t("Ouvrir dans le navigateur"), () => open(address)]] : []),
       [t("Copier l’adresse du lien"), async () => {
         await navigator.clipboard.writeText(address);
         status(t("Adresse du lien copiée."));
-      }],
+      }, Boolean(navigator.clipboard?.writeText)],
     ], event);
   });
+  bindSurfaceMenus({ trusted });
 }

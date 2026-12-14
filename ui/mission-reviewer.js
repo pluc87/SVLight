@@ -18,13 +18,13 @@ function context(group, commits) {
     travaux: (ex?.workers || []).slice(-18).map(({ alias, text, worker }) => ({ couloir: alias, tâche: brief(text), affectée: Boolean(worker) })),
     file: (ex?.queue || []).slice(0, 24).map(({ kind, text }) => ({ type: kind, contenu: brief(text) })),
     journal: (ex?.journal || []).filter(({ kind }) => kind !== "mission-review").slice(-16)
-      .map(({ target, kind, text, reply, error }) => ({ destinataire: target, type: kind,
+      .map(({ target, kind, phase, text, reply, error }) => ({ destinataire: target, type: kind, état: phase,
         message: brief(text), résultat: brief(reply), erreur: brief(error) })),
     commits: commits.slice(0, 8),
   };
 }
 
-export function missionReviewer({ api, key, read, mutate, enabled, changed, report }) {
+export function missionReviewer({ api, key, read, refresh, mutate, enabled, changed, report }) {
   const host = $("thread-reviewer");
   const form = $("thread-reviewer-form");
   const state = $("thread-reviewer-state");
@@ -119,6 +119,7 @@ export function missionReviewer({ api, key, read, mutate, enabled, changed, repo
     ticking = true;
     try {
       const storage = key();
+      await refresh(storage);
       for (const group of read(storage)) {
         if (storage !== key()) break;
         if (ready(group) && group.reviewer.mode !== "off" && group.reviewer.next <= Date.now()) await run(storage, group.id);

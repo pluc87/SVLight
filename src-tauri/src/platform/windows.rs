@@ -128,7 +128,7 @@ pub fn same_volume(path: &Path, root: &Path) -> bool {
     }
 }
 
-fn system_shell() -> Result<PathBuf> {
+pub fn system_shell() -> Result<PathBuf> {
     let mut directory = [0u16; 512];
     let size =
         unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) } as usize;

@@ -17,6 +17,7 @@ jobs:
           node-version: "24"
       - run: npm ci --ignore-scripts
       - run: npm run build
+      - run: node --test ui/conversation-recovery.test.js ui/thread-delivery.test.js ui/update-notification.test.js
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - run: npm audit --omit=dev --audit-level=high
       - run: npm audit --prefix tools/claude-acp --omit=dev --audit-level=high

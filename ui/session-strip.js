@@ -1,4 +1,4 @@
-export function createSessionStrip({ tabs, prompt, select }) {
+export function createSessionStrip({ tabs, prompt, select, durableDraft }) {
   const entries = new Map();
   let current;
   let draft = "";
@@ -56,7 +56,8 @@ export function createSessionStrip({ tabs, prompt, select }) {
       if (id !== current) {
         if (current === null) draft = prompt.value;
         else if (entries.has(current)) entries.get(current).draft = prompt.value;
-        prompt.value = id === null ? draft : entries.get(id)?.draft || "";
+        const text = id === null ? draft : entries.get(id)?.draft || "";
+        prompt.value = durableDraft?.activate(id, text) ?? text;
       }
       if (id === null) entries.set(null, { title: "Nouveau fil" });
       else entries.delete(null);
@@ -80,6 +81,7 @@ export function createSessionStrip({ tabs, prompt, select }) {
     suspend() {
       if (current === null) draft = prompt.value;
       else if (entries.has(current)) entries.get(current).draft = prompt.value;
+      durableDraft?.activate(undefined);
       current = undefined;
       prompt.value = "";
       render();

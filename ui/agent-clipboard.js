@@ -1,6 +1,7 @@
 import { button, report, status } from "./dom.js";
 import { t } from "./i18n.js";
-import { actionPopover } from "./action-popover.js";
+import { actionPopover, bindContextMenu } from "./action-popover.js";
+import { fieldSnapshot, replaceFieldSelection, selectionText, setMenuFieldScope, workspaceMenuTrusted } from "./context-menus.js";
 
 const codeBlock = "pre > code:not(.language-mermaid)";
 const agentAnswer = (message) => !message.matches(".user, .tool, .activity, .error");
@@ -8,6 +9,7 @@ const pasteShape = "M9 4H5v16h14V4h-4M9 3h6v4H9z";
 
 export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, signal, pasteCommand }) {
   const menu = actionPopover();
+  setMenuFieldScope(prompt, scope);
   const title = () => t("Actions de la conversation");
   const toolbar = button("⋯", () => show(toolbar), "icon composer-tool", title());
   toolbar.setAttribute("aria-expanded", "false");
@@ -62,7 +64,9 @@ export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, 
       copyCode.disabled = !navigator.clipboard?.writeText;
       actions.append(copyCode);
       if (pasteCommand) {
-        const paste = icon("Coller dans le terminal", pasteShape, () => pasteCommand(code.textContent));
+        const paste = icon("Coller dans le terminal", pasteShape, () => {
+          if (workspaceMenuTrusted() && visible(code)) return pasteCommand(code.textContent);
+        });
         paste.dataset.label = "Coller dans le terminal";
         actions.append(paste);
       }
@@ -94,18 +98,14 @@ export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, 
   }
 
   async function insert(readText) {
-    const value = prompt.value;
-    const thread = scope();
-    const start = prompt.selectionStart;
-    const end = prompt.selectionEnd;
+    if (!visible(prompt) || prompt.readOnly || prompt.disabled) return;
+    const snapshot = fieldSnapshot(prompt);
+    snapshot.restore();
     const text = await readText();
     if (!text) return;
-    if (!visible(prompt) || scope() !== thread || prompt.value !== value) {
+    if (!replaceFieldSelection(prompt, snapshot, text)) {
       throw Error(t("Le prompt a changé pendant la lecture du presse-papiers."));
     }
-    prompt.setRangeText(text, start, end, "end");
-    prompt.dispatchEvent(new Event("input", { bubbles: true }));
-    prompt.focus();
   }
 
   function transcript(markdown = false) {
@@ -128,46 +128,52 @@ export function agentClipboard({ api, log, prompt, name, scope, fullTranscript, 
   function show(control, message, pointer, code) {
     const clipboard = navigator.clipboard;
     const actions = [];
+    const thread = scope();
+    const currentMessage = () => scope() === thread && visible(message);
+    const paste = (text) => [t("Coller dans le terminal"), () => {
+      if (currentMessage() && workspaceMenuTrusted()) return pasteCommand(text);
+    }];
     if (message) {
-      const selection = window.getSelection();
-      if (selection && message.contains(selection.anchorNode) && message.contains(selection.focusNode) && selection.toString()) {
-        const text = selection.toString();
+      const selected = selectionText(message);
+      if (selected) {
+        const text = selected;
         actions.push([t("Copier la sélection"), () => copy(text), Boolean(clipboard?.writeText)]);
-        if (pasteCommand && agentAnswer(message)) {
-          actions.push([t("Coller dans le terminal"), () => pasteCommand(text), true]);
+        if (pasteCommand && workspaceMenuTrusted() && agentAnswer(message)) {
+          actions.push(paste(text));
         }
       } else if (code && agentAnswer(message)) {
         const text = code.textContent;
         actions.push([t("Copier le bloc"), () => copy(text), Boolean(clipboard?.writeText)]);
-        if (pasteCommand) actions.push([t("Coller dans le terminal"), () => pasteCommand(text), true]);
+        if (pasteCommand && workspaceMenuTrusted()) actions.push(paste(text));
       }
       actions.push([t("Copier le message"), () => copy(textOf(message)), Boolean(clipboard?.writeText && textOf(message))]);
-      actions.push([t("Insérer ce message dans le prompt"), () => insert(() => textOf(message)), visible(prompt)]);
+      actions.push([t("Insérer ce message dans le prompt"), () => {
+        if (currentMessage()) return insert(() => textOf(message));
+      }, visible(prompt) && !prompt.readOnly && !prompt.disabled]);
     }
-    actions.push(
+    const conversation = [
       [t("Copier le prompt"), () => copy(prompt.value), Boolean(clipboard?.writeText && visible(prompt) && prompt.value.trim())],
       [t("Coller dans le prompt"), () => insert(() => clipboard.readText()), Boolean(clipboard?.readText && visible(prompt))],
       [t("Copier la discussion affichée"), () => copy(transcript()), Boolean(clipboard?.writeText && messages().length)],
       [t("Exporter la discussion affichée en Markdown"), () => exportMarkdown(transcript(true)), Boolean(messages().length)],
-    );
-    if (fullTranscript && scope()) actions.push(
+    ];
+    if (fullTranscript && scope()) conversation.push(
       [t("Copier la conversation"), async () => copy(await fullTranscript()), Boolean(clipboard?.writeText)],
       [t("Exporter l’historique du fil en Markdown"), async () => exportMarkdown(await fullTranscript()), true],
     );
+    if (message) actions.push(null, [title(), conversation]);
+    else actions.push(...conversation);
     menu.open(control, title(), actions, pointer);
   }
 
   function messageMenu(event) {
-    if (event.target.closest("a.web-link")) return;
+    if (event.target.closest("a.web-link, .path-link, .markdown-fragment, textarea, input, select")) return;
     const message = event.target.closest(".message");
     if (!message) return;
     event.preventDefault();
-    show(message, message, event, event.target.closest("code"));
+    show(event.target, message, event, event.target.closest(codeBlock));
   }
-  log.addEventListener("contextmenu", messageMenu);
-  log.addEventListener("keydown", (event) => {
-    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) messageMenu(event);
-  });
+  bindContextMenu(log, messageMenu, { signal });
   document.addEventListener("vslight:languagechange", () => {
     toolbar.title = toolbar.ariaLabel = title();
     for (const control of log.querySelectorAll(".shell-command-action button[data-label]")) {

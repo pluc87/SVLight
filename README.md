@@ -47,6 +47,12 @@ Pour l’activer, donnez-lui un mandat et choisissez son agent, son modèle et s
 
 En mode **Conseil**, vous décidez de transmettre son avis. En **Relance automatique**, l’avis arrive directement au coordinateur. Les tâches proposées en réponse passent toujours par **Décisions**, même avec **Tâches auto**.
 
+### Si une conversation s’interrompt
+
+Le **Journal** conserve le destinataire et la consigne. Si l’envoi n’avait pas commencé, SVLight reprend le message au redémarrage. Si l’agent a pu le recevoir, **Remise à vérifier** vous invite à ouvrir le fil avant de décider d’un renvoi. L’historique de Codex peut confirmer la tentative exacte. Pour les autres outils, la vérification reste manuelle si l’accusé a été perdu.
+
+Vous pouvez masquer le panneau avec **Ctrl+Alt+B**. Le bouton de réouverture indique le nombre de conversations actives et signale les autorisations en attente. Dans un panneau étroit, le sélecteur place ces demandes en tête. Fermer un onglet secondaire laisse les autres conversations ouvertes. La fermeture isolée du fil principal reste indisponible.
+
 ## Revue Git
 
 Dans **Git → Revue Git…**, choisissez un commit ou une pull request. La **Vue d’ensemble** donne la liste des changements par thème. La **Revue guidée** ouvre un fichier à la fois, des contrats et de la configuration jusqu’aux tests et à la documentation. **Diff complet** rassemble les modifications dans une même vue.
@@ -138,6 +144,26 @@ Le cœur de SVLight utilise Rust et Tauri 2. Les onglets d’une fenêtre partag
 SVLight sauvegarde les identifiants des fils ouverts par dossier et par profil, à chaque changement, toutes les quinze secondes et à la fermeture. À la réouverture, la reprise des messages dépend de l’historique disponible auprès de chaque outil.
 
 Un relevé du 27 novembre 2026 donne **264,1 Mio** de mémoire privée résidente en médiane sur six lancements Windows, de 253,4 à 293,1 Mio. La mesure inclut SVLight et ses processus WebView2 huit secondes après l’ouverture d’un dépôt, avec un profil neuf, en mode restreint, terminal replié et agents arrêtés. Nous n’avons pas de mesure comparable de VS Code avec les mêmes fichiers et les mêmes agents actifs.
+
+### Combien coûtent plusieurs projets ouverts ?
+
+À cinq projets ouverts sur la machine de test, SVLight a engagé **1,02 Gio** de mémoire privée, contre **6,34 Gio** pour VS Code. Ce chiffre mesure la mémoire que Windows s’engage à fournir aux processus. La quantité présente en RAM à un instant donné peut être inférieure.
+
+| Un projet distinct et un profil neuf par fenêtre | SVLight | VS Code 1.150.0 |
+|---|---:|---:|
+| 1 fenêtre | 209 Mio | 1 246 Mio |
+| 3 fenêtres | 629 Mio | 3 836 Mio |
+| 5 fenêtres | 1 047 Mio | 6 488 Mio |
+
+Ces médianes proviennent de six passages par éditeur, dans un ordre alterné, sur Windows 11 avec des dépôts synthétiques et sans agent actif. Les mesures datent du 13 décembre 2026 et portent sur la référence `594439a`. À trois fenêtres, un passage de VS Code a atteint 10 574 Mio. Nous l’avons conservé. La campagne avec profil partagé ouvrait le même dépôt plusieurs fois dans SVLight et des dépôts distincts dans VS Code. Elle ne permet pas de comparer l’usage multiprojet.
+
+[Consulter les relevés et la dispersion](docs/bench/synthese-readme.md) · [Lire le protocole](docs/bench/protocole.md) · [Voir les limites](docs/bench/limites.md)
+
+## Installer et mettre à jour
+
+Le [paquet Windows x64](docs/distribution/windows.md) s’installe pour l’utilisateur courant. Le menu Démarrer ouvre SVLight et le raccourci Bureau est facultatif. La désinstallation conserve les profils. Les builds portables et les paquets d’essai non signés se mettent à jour manuellement.
+
+Dans une édition configurée pour les [mises à jour signées](docs/distribution/updates.md), **Installer à la fermeture** attend que vous fermiez vos fenêtres. **Plus tard** masque la proposition pour cette version. Les CLI des agents se mettent à jour séparément depuis **Compte et profil**. Le dépôt ne fournit actuellement aucun canal public signé.
 
 ## Licence
 

@@ -11,8 +11,9 @@ import { conversationScroll } from "./conversation-scroll.js";
 import { messageTime } from "./message-time.js";
 import { t } from "./i18n.js";
 import { button, element } from "./dom.js";
+import { acpPromptReceipt, zcodePromptReceipt } from "./thread-receipts.js";
 
-export function createAcpPanel({ key, name, lookup, signal, parallel, api, report, root, sessionScope, canUseTerminal, openTerminal, connectZCode, openReference, changed, turnFinished, linkedReply, linkedWorkers, modelsChanged, withMentions, reviews, previewImage, pasteCommand }) {
+export function createAcpPanel({ key, name, lookup, signal, parallel, api, report, root, sessionScope, canUseTerminal, openTerminal, connectZCode, openReference, changed, turnFinished, linkedReply, linkedWorkers, modelsChanged, withMentions, reviews, previewImage, pasteCommand, draft: durableDraft }) {
   const $ = (id) => lookup(key + "-" + id);
   const call = (action, params) => api(key + "/" + action, params);
   const list = $("conversation");
@@ -89,6 +90,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
   const sessions = createSessionStrip({
     tabs: $("sessions"),
     prompt: $("prompt"),
+    durableDraft,
     select(id, title) {
       if (connected && id === sessions.current) showHistory(false);
       else if (sessions.current || working) parallel(id, { title }).catch(report);
@@ -108,7 +110,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
   let signingIn = false;
   const images = agentImages({ prompt: $("prompt"), scope: () => sessions.current,
     supported: () => supportsImages, available: () => supportsImages && connected && !working && !needsZCodeModel && !needsZCodeLogin,
-    previewImage, signal });
+    previewImage, signal, draft: durableDraft });
 
   function showHistory(visible) {
     setHistoryVisible($("history"), $("history-button"), list, $("form"), visible, enabled && connected);
@@ -361,7 +363,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     flush();
     working = true;
     if (!relay) pendingPrompt = text;
-    relayReply = { delivered, suppressesUserEcho: relay || key === "vibe" || Boolean(image) };
+    relayReply = { suppressesUserEcho: relay || key === "vibe" || Boolean(image) };
     const sent = relay || key === "vibe" || image ? block(text, "user", source) : null;
     if (image) sentImage(sent, image, previewImage);
     render();
@@ -373,7 +375,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       if (generation !== epoch) throw Error("Cet agent a été arrêté.");
       const response = turn?.cancelling ? { stopReason: "cancelled" } :
         await call("prompt", { text: input, expectedSessionId: sessionId, image, turnId: turn?.id });
-      if (generation !== epoch) {
+      if (generation !== epoch || sessions.current !== sessionId) {
         if (relay) throw Error("Cet agent a été arrêté.");
         return;
       }
@@ -397,7 +399,11 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
           }
           throw Error("Tour terminé avec le statut " + (response?.stopReason || "inconnu") + ".");
         }
-        relayReply.delivered?.();
+        const member = { agent: key, id: sessionId };
+        const receipt = key === "zcode" ? zcodePromptReceipt(member, response, sessions.current) :
+          acpPromptReceipt(member, response, sessions.current);
+        if (!receipt) throw Error(t("La remise n’a pas pu être confirmée.", "Delivery could not be confirmed."));
+        delivered(receipt);
         return parts;
       }
       if (["end_turn", "stop_sequence"].includes(response?.stopReason)) {
@@ -645,9 +651,9 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     event.preventDefault();
     const prompt = $("prompt");
     const image = images.data();
-    if (!connected || needsZCodeModel || needsZCodeLogin) return;
+    if (!connected || needsZCodeModel || needsZCodeLogin || !images.canSend(image)) return;
     if (working) {
-      if (!claudeTurn || queuedPrompt || !prompt.value.trim()) return;
+      if (!claudeTurn || queuedPrompt || image || !prompt.value.trim()) return;
       queuedPrompt = prompt.value;
       prompt.value = "";
       render();
@@ -656,7 +662,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     if (!prompt.value.trim() && !image) return;
     const text = prompt.value;
     prompt.value = "";
-    submitPrompt(text, image, true);
+    submitPrompt(text, image, true).finally(() => durableDraft?.flush());
   };
 
   function submitPrompt(text, image, fromComposer = false) {
@@ -779,10 +785,6 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       if (type === key + "-text") {
         if (typeof payload?.text !== "string") return;
         if (relayReply?.suppressesUserEcho && payload.role === "user_message_chunk") return;
-        if (relayReply && payload.role === "agent_message_chunk") {
-          relayReply.delivered?.();
-          relayReply.delivered = undefined;
-        }
         if (draft?.role !== payload.role || draft?.messageId !== payload.messageId) {
           flush();
           draft = { role: payload.role, messageId: payload.messageId,
