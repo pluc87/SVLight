@@ -6,6 +6,7 @@ mod agent_slots;
 mod agent_worktree;
 #[cfg(windows)]
 mod app_updates;
+mod claude_adapter;
 mod cli_releases;
 mod cli_upgrade;
 mod codex;

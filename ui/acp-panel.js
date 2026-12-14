@@ -57,7 +57,10 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
   }
   const connection = agentConnection({
     signal,
-    start: (id) => call("start", { connection: id }),
+    start: (id) => call("start", { connection: id, language: document.documentElement.lang }).catch((error) => {
+      if (key === "claude" && error instanceof Error) error.message = t(error.message);
+      throw error;
+    }),
     toggle: $("toggle"),
     disconnected() {
       preferredSession = sessions.current || preferredSession;

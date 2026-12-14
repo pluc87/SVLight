@@ -1,4 +1,9 @@
 export default {
+  "Installation de Claude ACP annulée.": "Claude ACP installation cancelled.",
+  "Installation de Claude ACP en cours. Réessaie dans un instant.": "Claude ACP installation in progress. Try again shortly.",
+  "Dossier d’installation de Claude ACP indisponible.": "The Claude ACP installation folder is unavailable.",
+  "Claude ACP nécessite Node.js 22 ou supérieur avec npm.": "Claude ACP requires Node.js 22 or later with npm.",
+  "Installation de Claude ACP impossible. Vérifie npm et ta connexion, puis réessaie.": "Could not install Claude ACP. Check npm and your network connection, then try again.",
   "Recherche des mises à jour": "Check for updates",
   "Recherche en cours…": "Checking for updates…",
   "Automatique": "Automatic",

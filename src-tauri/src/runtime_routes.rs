@@ -87,13 +87,25 @@ impl Desktop {
                     let slot = self.agent_slot(&mut state)?;
                     let jobs = state.git_jobs.clone();
                     drop(state);
-                    let client = Acp::start(
+                    let connection = required(body, "connection")?.to_owned();
+                    let launch = crate::acp::Launch::prepare(
                         agent,
+                        &window,
+                        &workspace,
+                        &self.data,
+                        &jobs,
+                        body["language"] == "en",
+                    )?;
+                    if !self.same_runtime(&window_state.lock().unwrap(), &jobs, &workspace) {
+                        return Err("La fenêtre ou le dossier a changé.".into());
+                    }
+                    let client = Acp::start(
+                        launch,
                         window,
                         &workspace,
                         &profile,
                         self.active_acp_sessions.clone(),
-                        Some(required(body, "connection")?.to_owned()),
+                        Some(connection),
                         slot,
                     )?;
                     let mut state = window_state.lock().unwrap();

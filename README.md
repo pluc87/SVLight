@@ -118,7 +118,7 @@ SVLight utilise vos outils en ligne de commande, avec leurs comptes et abonnemen
 | Agent | Installation et connexion |
 | --- | --- |
 | Codex | SVLight cherche `codex`, puis le binaire fourni par l’extension VS Code. Le chat propose le modèle, l’intensité, la compaction et les autorisations, dont Smart Allow. |
-| Claude Code | Depuis le dépôt SVLight, `npm.cmd run claude:install` installe l’adaptateur `claude-agent-acp`. Les analyses de diff utilisent la commande `claude`. |
+| Claude Code | Installez Claude Code et Node.js 22 ou supérieur avec npm. Si l’adaptateur Claude ACP manque, SVLight propose de l’installer au premier démarrage de Claude dans un dossier de confiance. Les analyses de diff utilisent la commande `claude`. |
 | Mistral Vibe | Le chat utilise `vibe-acp` et ouvre le navigateur si l’adaptateur propose cette connexion. Les analyses de diff utilisent `vibe`. |
 | OpenCode | La commande `opencode` donne accès au chat graphique et au terminal dédié. |
 | ZCode | La connexion de `zcode` à Z.ai passe par le navigateur. Le brouillon reste disponible en cas de reconnexion. |

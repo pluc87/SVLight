@@ -76,16 +76,20 @@ impl Drop for SessionLease {
     }
 }
 
-impl Acp {
-    pub fn start(
+pub struct Launch {
+    agent: Agent,
+    executable: PathBuf,
+}
+
+impl Launch {
+    pub fn prepare(
         agent: Agent,
-        window: WebviewWindow,
+        window: &WebviewWindow,
         workspace: &Workspace,
-        profile: &Profile,
-        active_sessions: Arc<Mutex<HashSet<String>>>,
-        connection: Option<String>,
-        slot: crate::agent_slots::AgentSlot,
-    ) -> Result<Arc<Self>> {
+        data: &std::path::Path,
+        jobs: &crate::process_job::CommandJobs,
+        english: bool,
+    ) -> Result<Self> {
         let (variable, binary) = match agent {
             Agent::Vibe => ("VSLIGHT_VIBE_ACP", "vibe-acp"),
             Agent::OpenCode => ("VSLIGHT_OPENCODE", "opencode"),
@@ -93,17 +97,35 @@ impl Acp {
             Agent::ZCode => ("VSLIGHT_ZCODE", "zcode"),
         };
         let executable = if let Some(explicit) = std::env::var_os(variable) {
-            checked_executable(explicit, Some(&workspace.root))
+            checked_executable(explicit, Some(&workspace.root)).ok_or_else(|| {
+                format!("{variable} désigne un programme invalide ou dans le dossier de travail.")
+            })?
+        } else if let Some(path) = cli_for_workspace(binary, Some(&workspace.root)) {
+            path
+        } else if agent == Agent::Claude {
+            match local_claude_adapter()
+                .and_then(|path| checked_executable(path, Some(&workspace.root)))
+            {
+                Some(path) => path,
+                None => crate::claude_adapter::prepare(window, workspace, data, jobs, english)?,
+            }
         } else {
-            cli_for_workspace(binary, Some(&workspace.root))
-                .or_else(|| (agent == Agent::Claude).then(local_claude_adapter).flatten())
-        }.ok_or_else(|| {
-                if agent == Agent::Claude {
-                    "Adaptateur Claude ACP introuvable. Lance npm run claude:install ou renseigne VSLIGHT_CLAUDE_ACP.".into()
-                } else {
-                    format!("La commande {binary} est introuvable.")
-                }
-            })?;
+            return Err(format!("La commande {binary} est introuvable."));
+        };
+        Ok(Self { agent, executable })
+    }
+}
+
+impl Acp {
+    pub fn start(
+        Launch { agent, executable }: Launch,
+        window: WebviewWindow,
+        workspace: &Workspace,
+        profile: &Profile,
+        active_sessions: Arc<Mutex<HashSet<String>>>,
+        connection: Option<String>,
+        slot: crate::agent_slots::AgentSlot,
+    ) -> Result<Arc<Self>> {
         let is_claude_shim =
             agent == Agent::Claude && executable.extension().is_some_and(|ext| ext == "cmd");
         let mut process = scoped_command(executable, &workspace.root);
