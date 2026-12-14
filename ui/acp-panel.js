@@ -283,7 +283,9 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     $("settings-summary").textContent = summary.join(" · ") || "Réglages";
   }
 
+  let openFailure;
   async function open(route, params, title, initialMode) {
+    openFailure = undefined;
     if (working) return;
     if (route === "new" && connected && emptySession === sessions.current && emptySession) {
       showHistory(false);
@@ -336,6 +338,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     } catch (error) {
       if (generation === epoch) {
         connected = false;
+        if (error.threadLocked) openFailure = error;
         if (initialMode) throw error;
         if ($("history").hidden) block(error.message, "error");
         else $("history-results").prepend(document.createTextNode(error.message));
@@ -720,6 +723,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       $("toggle").disabled = true;
       try {
         await startConversation(title, prepare && !id ? initialMode : undefined);
+        if (!connected && openFailure) throw openFailure;
         if (!connected || (id && sessions.current !== id)) throw Error(t("Impossible d’ouvrir ce fil."));
       } finally { $("toggle").disabled = false; }
     },

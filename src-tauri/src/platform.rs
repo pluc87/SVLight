@@ -10,7 +10,7 @@ mod imp;
 pub use imp::{
     apply_execution_policy, apply_pty_policy, background, cli_directories, cli_names,
     directory_key, elevated_shell, executable, home_directory, interactive_login,
-    is_executable_link, launch_executable, npm_global_bin, npm_launcher, open_url, outside,
+    is_executable_link, npm_global_bin, npm_launcher, open_external_file, open_url, outside,
     private_bytes, private_directory, pty_program, rename_file, reveal, same_volume, shell,
     venv_python, vscode_target, zcode_source_install,
 };

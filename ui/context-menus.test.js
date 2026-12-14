@@ -27,6 +27,9 @@ const { outputFiles } = await build({
       import { EditorView } from "@codemirror/view";
       import { bindWebLinks } from "./web-links.js";
       import { initI18n } from "./i18n.js";
+      import { initStartupPreferences, shouldRestore, preference } from "./startup-preferences.js";
+      import { updatePreferences } from "./update-preferences.js";
+      import { formatAgentReply } from "./agent-links.js";
       (${run.toString()})().then(
         (checks) => document.querySelector("#menu-test-result").textContent = "PASS " + checks.join(", "),
         (error) => document.querySelector("#menu-test-result").textContent = "FAIL " + error.stack
@@ -58,14 +61,14 @@ const server = createServer((request, response) => {
 const profile = await mkdtemp(join(tmpdir(), "vslight-menu-test-"));
 try {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { stdout } = await promisify(execFile)(browser, [
+  const { stdout, stderr } = await promisify(execFile)(browser, [
     "--headless=new", "--disable-gpu", "--disable-software-rasterizer", "--no-first-run", "--disable-background-networking",
     "--no-proxy-server", "--no-default-browser-check", "--disable-features=msEdgeAccountConsistency",
     "--user-data-dir=" + profile, "--dump-dom", "--virtual-time-budget=8000",
     "http://127.0.0.1:" + server.address().port,
   ], { windowsHide: true, timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
   const result = /<output id="menu-test-result">([\s\S]*?)<\/output>/.exec(stdout)?.[1];
-  assert(result?.startsWith("PASS "), result || "Edge did not report a test result.");
+  assert(result?.startsWith("PASS "), result || "Edge did not report a test result. " + stdout.slice(-500) + stderr.slice(-400));
   console.log(result);
 } finally {
   server.close();
@@ -130,6 +133,7 @@ async function run() {
   }
   trust(true);
   initI18n();
+  initStartupPreferences();
   bindWebLinks(api, () => trusted);
   const stylesheet = get('link[href="/app.css"]');
   if (!stylesheet.sheet) await new Promise((resolve, reject) => {
@@ -398,6 +402,59 @@ async function run() {
   const language = get("#profiles-menu select[aria-label*='Langue']") || get("#ui-language");
   language.value = "en";
   language.dispatchEvent(new Event("change"));
+  check($("restore-agents").options[2].textContent === "Ask me", "Startup translation");
+  const updateCalls = [];
+  const settings = updatePreferences(async (route, body) => { updateCalls.push([route, body]); return null; }, noop);
+  const updateMode = $("update-mode");
+  updateMode.value = "manual";
+  updateMode.dispatchEvent(new Event("change"));
+  settings({ trusted: true, updateChannel: true });
+  check(!updateCalls.length && $("ask-update").hidden && !$("check-update").disabled, "Manual updates started a request");
+  updateMode.value = "ask";
+  updateMode.dispatchEvent(new Event("change"));
+  check(!updateCalls.length && !$("ask-update").hidden, "Ask before checking");
+  $("ask-check").click();
+  await tick();
+  check(updateCalls.length === 1 && updateCalls[0][1].manual && $("update-result").textContent === "SVLight is up to date.", "Manual check result");
+  settings({ trusted: false, updateChannel: true });
+  check($("check-update").disabled && $("release-notes").disabled, "Restricted workspace can check updates");
+  updateMode.value = "auto";
+  updateMode.dispatchEvent(new Event("change"));
+  const autoSettings = updatePreferences(async (route, body) => { updateCalls.push([route, body]); return null; }, noop);
+  autoSettings({ trusted: true, updateChannel: true });
+  autoSettings({ trusted: true, updateChannel: true });
+  await tick();
+  check(updateCalls.length === 2 && !updateCalls[1][1].manual, "Automatic check must run once");
+  checks.push("three update modes");
+  $("restore-agents").value = "no";
+  $("restore-agents").dispatchEvent(new Event("change"));
+  check(!await shouldRestore("agents", ["Codex"]) && preference("projects") === "yes", "Independent preferences");
+  $("restore-projects").value = "ask";
+  $("restore-projects").dispatchEvent(new Event("change"));
+  const ask = shouldRestore("projects", ["repo-a", "repo-b"]);
+  check($("restore-choice").open && $("restore-list").textContent.includes("repo-b"), "Project confirmation");
+  $("restore-choice").close("cancel");
+  check(!await ask, "Cancel project restore");
+  const reply = document.createElement("div");
+  let target;
+  await formatAgentReply(reply, "[Installer](<C:/My Folder/demo.exe>) and \`notes.pdf\`", "C:/My Folder", (ref) => { target = ref; });
+  check(reply.querySelectorAll(".external-file-action").length === 2, "External file actions");
+  reply.querySelector(".path-link").click();
+  check(!target.outside, "Default editor action");
+  reply.querySelector(".external-file-action").click();
+  check(target.outside && target.name.endsWith("demo.exe"), "External EXE action");
+  check(reply.querySelector(".external-file-action").title.startsWith("Open outside SVLight"), "Translated external action");
+  document.body.append(reply);
+  trust(true);
+  rightClick(reply.querySelectorAll(".path-link")[1]);
+  pick("Open outside SVLight");
+  check(target.outside && target.name === "notes.pdf", "PDF menu opened the wrong file");
+  trust(false);
+  rightClick(reply.querySelector(".path-link"));
+  check(!options().some((item) => label(item) === "Open outside SVLight"), "Restricted menu offered external launch");
+  key("Escape");
+  reply.remove();
+  checks.push("startup choices, translations and external links");
   rightClick(prompt);
   check(menu().ariaLabel === "Edit text" && label(options()[0]) === "Undo", "English labels missing");
   const light = getComputedStyle(menu()).backgroundColor;

@@ -173,6 +173,10 @@ impl Desktop {
     fn workspace_info(&self, workspace: &Workspace) -> Value {
         let mut info = workspace.info();
         info["trusted"] = Value::Bool(workspace.trusted(&self.data));
+        #[cfg(windows)]
+        {
+            info["updateChannel"] = Value::Bool(self.updates.is_some());
+        }
         info
     }
 
@@ -362,6 +366,12 @@ impl Desktop {
                         eprintln!("Restauration SVLight : {error}");
                         continue;
                     }
+                };
+            let checkpoints =
+                if checkpoints.is_empty() && requested && id == remembered.id && open.is_empty() {
+                    vec![None]
+                } else {
+                    checkpoints
                 };
             if checkpoints.is_empty() {
                 continue;
@@ -585,7 +595,9 @@ impl Desktop {
                             .as_str()
                             .is_some_and(|requested| path.as_os_str() == requested)
                     });
-                    self.restore_workspace_windows(window.app_handle(), &workspace, requested);
+                    if requested || body["onlyListed"] != true {
+                        self.restore_workspace_windows(window.app_handle(), &workspace, requested);
+                    }
                 }
                 return Ok(Value::Null);
             }
@@ -688,6 +700,10 @@ impl Desktop {
             }
             if info.is_object() {
                 info["checkpointWindow"] = Value::String(state.checkpoint_id.clone());
+                info["startupId"] = Value::String(self.agent_tab_scope.to_string());
+                info["restoreProjects"] = Value::Bool(
+                    self.restore_other_projects && self.restore_projects.load(Ordering::Acquire),
+                );
             }
             return Ok(info);
         }
@@ -934,7 +950,10 @@ impl Desktop {
                 state,
             );
         }
-        if matches!(route, "file/open-reference" | "shell/executable-reference") {
+        if matches!(
+            route,
+            "file/open-reference" | "shell/executable-reference" | "shell/open-reference"
+        ) {
             drop(state);
             let name = required(body, "name")?;
             let from = body["from"].as_str();
@@ -948,28 +967,55 @@ impl Desktop {
                     }
                 })?;
             let executable = platform::is_executable_link(&file);
-            if route == "shell/executable-reference" {
-                if !executable {
+            let external = route == "shell/open-reference";
+            if external || route == "shell/executable-reference" {
+                if !external && !executable {
                     return Err("Le lien ne désigne plus un exécutable Windows.".into());
                 }
-                if file
-                    .to_str()
-                    .is_none_or(|path| body["expectedPath"].as_str() != Some(path))
+                if !external
+                    && file
+                        .to_str()
+                        .is_none_or(|path| body["expectedPath"].as_str() != Some(path))
                 {
                     return Err("Le lien a changé depuis son ouverture.".into());
                 }
-                let action = required(body, "action")?;
+                let action = if external {
+                    "launch"
+                } else {
+                    required(body, "action")?
+                };
                 match action {
                     "reveal" => platform::reveal(&file, &workspace.root)?,
                     "launch" => {
+                        let english = body["language"] == "en";
+                        let question = match (english, executable) {
+                            (true, true) => "Run this program?",
+                            (true, false) => {
+                                "Open this file with the default application? This may run code."
+                            }
+                            (false, true) => "Lancer ce programme ?",
+                            (false, false) => {
+                                "Ouvrir ce fichier avec l’application par défaut ? Cette action peut exécuter du code."
+                            }
+                        };
                         let confirmed = window
                             .dialog()
-                            .message(format!("Lancer ce programme ?\n\n{}", file.display()))
-                            .title("Confirmer le lancement")
+                            .message(format!("{question}\n\n{}", file.display()))
+                            .title(if english {
+                                "Open outside SVLight"
+                            } else {
+                                "Ouvrir hors de SVLight"
+                            })
                             .kind(MessageDialogKind::Warning)
                             .buttons(MessageDialogButtons::OkCancelCustom(
-                                "Lancer".into(),
-                                "Annuler".into(),
+                                match (english, executable) {
+                                    (true, true) => "Run",
+                                    (true, false) => "Open",
+                                    (false, true) => "Lancer",
+                                    (false, false) => "Ouvrir",
+                                }
+                                .into(),
+                                if english { "Cancel" } else { "Annuler" }.into(),
                             ))
                             .blocking_show();
                         if !confirmed {
@@ -991,7 +1037,7 @@ impl Desktop {
                         if workspace.reference_path(name, from, true)? != file {
                             return Err("Le lien a changé depuis la confirmation.".into());
                         }
-                        platform::launch_executable(&file)?;
+                        platform::open_external_file(&file)?;
                     }
                     _ => return Err("Action inconnue pour ce programme.".into()),
                 }

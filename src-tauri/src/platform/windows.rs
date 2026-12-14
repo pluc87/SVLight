@@ -295,7 +295,7 @@ pub fn is_executable_link(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
 }
 
-pub fn launch_executable(path: &Path) -> Result<()> {
+pub fn open_external_file(path: &Path) -> Result<()> {
     let program = wide(path.as_os_str());
     let directory = wide(
         path.parent()
@@ -313,7 +313,9 @@ pub fn launch_executable(path: &Path) -> Result<()> {
         )
     } as isize;
     if result <= 32 {
-        return Err("Windows n’a pas pu lancer ce programme.".into());
+        return Err(
+            "Windows n’a pas pu ouvrir ce fichier. Vérifie son application par défaut.".into(),
+        );
     }
     Ok(())
 }

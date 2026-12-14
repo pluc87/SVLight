@@ -1,6 +1,6 @@
 import { micromark } from "micromark";
 import { gfmTable, gfmTableHtml } from "micromark-extension-gfm-table";
-import { appendReferences, editorCommandReferences, fileReference } from "./agent-links.js";
+import { appendReferences, bindReference, editorCommandReferences, fileReference } from "./agent-links.js";
 import { basename, button, element, status } from "./dom.js";
 import { t } from "./i18n.js";
 import { isWebAddress, webAddresses } from "./web-links.js";
@@ -134,7 +134,7 @@ export function markdown(text, root, open) {
     for (const reference of references) {
       const location = reference.name + (reference.line ? ":" + reference.line : "");
       const label = basename(location);
-      actions.append(button(t("Ouvrir dans SVLight") + " · " + label, () => openFile(reference), "path-link", location));
+      actions.append(bindReference(button(t("Ouvrir dans SVLight") + " · " + label, () => openFile(reference), "path-link", location), reference, openFile));
     }
     code.parentElement.after(actions);
   }
@@ -159,7 +159,7 @@ export function markdown(text, root, open) {
     link.type = "button";
     link.textContent = anchor.textContent;
     link.title = reference.name + (reference.line ? ":" + reference.line : "");
-    link.onclick = () => openFile(reference);
+    bindReference(link, reference, openFile);
     anchor.replaceWith(link);
   }
   return body;

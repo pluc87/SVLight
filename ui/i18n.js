@@ -34,7 +34,7 @@ const opaqueContent = [
 ].join(",");
 
 const userOption = "option[value]:not([value=''])";
-const staticOptions = "#profiles-agent, #editor-action-agent, #codex-reviewer, #ui-language, #appearance-theme, #appearance-accent, [data-zcode-modes]";
+const staticOptions = "#profiles-agent, #editor-action-agent, #codex-reviewer, #ui-language, #appearance-theme, #appearance-accent, #restore-projects, #restore-agents, #update-mode, [data-zcode-modes]";
 const agentName = "(Codex|Vibe|Mistral Vibe|Claude Code|OpenCode|ZCode)";
 const agentLabels = [
   ["Démarrer " + agentName, "Start $1"],

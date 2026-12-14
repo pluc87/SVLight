@@ -4,7 +4,7 @@ La version portable et les paquets non signés produits par le workflow manuel s
 
 ## Ce que voit l’utilisateur
 
-Dans une édition installée avec le canal stable configuré, la première ouverture d’un dossier de confiance déclenche une recherche en arrière-plan. Les fenêtres du même processus partagent la réponse. Les actions passent par la commande existante `desktop_request`. Un dossier en mode restreint ne peut ni lancer le téléchargement, ni programmer l’installation.
+Dans **Compte et profil**, la version de SVLight apparaît au-dessus de **Recherche des mises à jour**. En mode **Automatique** (par défaut), la première ouverture d’un dossier de confiance déclenche une recherche en arrière-plan. **Me demander** affiche une invitation avant la recherche. **Manuel** attend un clic sur **Rechercher les mises à jour**. Les fenêtres du même processus partagent la réponse. Les actions passent par la commande existante `desktop_request`. Un dossier en mode restreint ne peut ni lancer le téléchargement, ni programmer l’installation.
 
 - **Installer à la fermeture** attend que vous fermiez les fenêtres vous-même. Chaque fenêtre enregistre sa disposition et ses conversations avant la fermeture. Une fenêtre perdue, un travail encore actif ou une sauvegarde refusée empêche le transfert au lanceur.
 - **Plus tard** mémorise le report de cette version pour ce compte Windows. Le contrôle réapparaît pour une version ultérieure.

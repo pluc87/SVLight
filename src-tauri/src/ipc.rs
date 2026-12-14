@@ -101,7 +101,9 @@ pub fn authorize(route: &str, trusted: bool) -> Result<()> {
                     | "approve"
             ),
             Some(("editor", action)) => matches!(action, "act" | "cancel" | "models"),
-            Some(("shell", "reveal" | "open-url" | "executable-reference")) => true,
+            Some(("shell", "reveal" | "open-url" | "executable-reference" | "open-reference")) => {
+                true
+            }
             Some(("tasks", action)) => matches!(action, "list" | "run" | "cancel"),
             Some(("git", action)) => matches!(
                 action,
@@ -211,6 +213,7 @@ mod tests {
             "profile/login",
             "shell/open-url",
             "shell/executable-reference",
+            "shell/open-reference",
             "profile/version",
             "git",
             "diff",

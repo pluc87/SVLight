@@ -601,13 +601,19 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
     return true;
   }
 
-  async function openReference({ name, from, line, column }, ticket) {
+  async function openReference({ name, from, line, column, outside }, ticket) {
     if (workspace()?.platform === "windows" && /^\/(?!\/)/.test(name)) {
       status(t("Ce chemin Linux ne désigne pas un fichier local accessible depuis Windows."), true);
       return;
     }
     ticket ??= beginNavigation();
     try {
+      const language = document.documentElement.lang;
+      if (outside) {
+        if (!workspace()?.trusted) throw Error(t("Ouvre un dossier de confiance pour ouvrir un fichier dans une autre application."));
+        await api("shell/open-reference", { name, from, language });
+        return;
+      }
       const target = await api("file/open-reference", { name, from, line, column });
       if (!target || ticket !== navigation) return;
       if (target.external) {
@@ -632,7 +638,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
       $("executable-action-path").textContent = target.directory;
       const action = await modalChoice(dialog);
       if (ticket === navigation && (action === "reveal" || action === "launch")) {
-        await api("shell/executable-reference", { name, from, expectedPath: target.path, action });
+        await api("shell/executable-reference", { name, from, expectedPath: target.path, action, language });
       }
     } catch (error) {
       if (ticket === navigation) report(error);

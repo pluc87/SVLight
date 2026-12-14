@@ -28,6 +28,10 @@ import { windowConversations, projectsWithActiveConversations } from "./active-c
 import { agentUsage } from "./agent-usage.js";
 import { editorPanels } from "./editor-panels.js";
 import { initAppearance } from "./appearance.js";
+import { updatePreferences } from "./update-preferences.js";
+import { initStartupPreferences, rememberProjects, shouldRestore, preference } from "./startup-preferences.js";
+import { threadLocked } from "./thread-lock.js";
+import { labelExternalAction } from "./agent-links.js";
 import { memoryIndicator } from "./memory-indicator.js";
 import { bindWebLinks } from "./web-links.js";
 import { bindShortcuts, editorShortcutIds, initShortcuts, shortcut } from "./shortcuts.js";
@@ -36,6 +40,7 @@ let workspace;
 bindWebLinks(api);
 let switchingWorkspace = false;
 let restoringConversations = true;
+let resumeWorkers = true;
 let sidebar = "files";
 let activeAgent = "codex";
 const terminalModes = new Set();
@@ -52,6 +57,7 @@ const terminalActions = {
 
 let updateNotice;
 let updateState;
+const updateSettings = updatePreferences(api, showUpdate);
 async function showUpdate(status) {
   updateState = workspace?.trusted ? status : null;
   if (!updateState) return updateNotice?.show(null);
@@ -66,9 +72,8 @@ async function showUpdate(status) {
 function updateTrust(trusted) {
   if (!workspace) return;
   workspace.trusted = trusted;
-  if (trusted && workspace.platform === "windows") {
-    api("updates/check").catch(report);
-  } else showUpdate(null);
+  updateSettings(workspace);
+  if (!trusted) showUpdate(null);
   $("workspace-restricted").hidden = trusted;
   $("workspace-trust").hidden = false;
   $("workspace-trust").textContent = trusted ? "Dossier fiable" : "Mode restreint";
@@ -121,6 +126,8 @@ async function api(route, data) {
     if (name === "save") document.dispatchEvent(new Event("vslight:filesaved"));
     return result;
   } catch (error) {
+    if (threadLocked(error)) throw Object.assign(new Error(t("Ce fil est déjà ouvert dans une autre fenêtre. Ferme-le là-bas, puis réessaie ici.")), { threadLocked: true });
+    if (name === "shell/open-reference" && typeof error === "string") throw Error(t(error));
     throw error instanceof Error ? error : new Error(String(error));
   }
 }
@@ -315,6 +322,8 @@ async function start() {
     }
   });
   workspace = await api("info");
+  if (!workspace) updateSettings(null);
+  const previousProjects = workspace && await rememberProjects(workspace, windowEvents.label);
   const projectName = $("status-workspace");
   projectName.hidden = !workspace;
   if (workspace) {
@@ -340,11 +349,15 @@ async function start() {
     if (workspace.trusted && !workspace.initialAgent) {
       await savedConversations.load(Object.entries(lastThreads).map(([agent, id]) => ({ agent, id, selected: true })))
         .catch(report);
-      if (getCurrentWindow().label === "main") {
-        const projects = [...projectsWithActiveConversations()].filter((path) => path !== workspace.root);
+      if (windowEvents.label === "main" && preference("projects") !== "no") {
+        const projects = previousProjects ? new Set(previousProjects) : projectsWithActiveConversations();
         const recent = await api("workspace/recent").catch(() => []);
-        const paths = recent.filter(({ path }) => projects.includes(path)).map(({ path }) => path);
-        api("workspace/restore", { paths }).catch(report);
+        const paths = recent.filter(({ path }) => projects.has(path) && path !== workspace.root).map(({ path }) => path);
+        const targets = workspace.restoreProjects ? [...paths] : [];
+        if (previousProjects?.filter((path) => path === workspace.root).length > 1) targets.unshift(workspace.root);
+        if (await shouldRestore("projects", targets)) {
+          api("workspace/restore", { paths, onlyListed: Boolean(previousProjects) || preference("projects") === "ask" }).catch(report);
+        }
       }
     } else savedConversations.track();
     if (workspace.initialReference) await files.revealReference(workspace.initialReference).catch(report);
@@ -754,6 +767,10 @@ const savedConversations = windowConversations({
   api, scope: sessionScope,
   snapshot: agentTabs.checkpoint,
   async resume(items) {
+    const candidates = items.filter((item) => !threadPanel.isPaused(item));
+    resumeWorkers = await shouldRestore("agents", candidates.map(({ agent, title, id }) =>
+      (agentNames[agent] || agent) + " · " + (title || id)));
+    if (!resumeWorkers) return;
     const agents = ["codex", ...acpPanels.keys()];
     const skipped = [];
     await Promise.all(agents.map(async (agent) => {
@@ -762,7 +779,7 @@ const savedConversations = windowConversations({
         try {
           const entry = await agentTabs.restore(agent, id, { title, restore: true });
           if (selected && entry) agentTabs.display(agent, entry);
-        } catch { skipped.push(title || id); }
+        } catch (error) { skipped.push((title || id) + (threadLocked(error) ? " · " + t("Ouvert dans une autre fenêtre") : "")); }
       }
     }));
     if (skipped.length) status(t("Fils à reprendre depuis l’historique") + " · " + skipped.join(", "));
@@ -898,6 +915,7 @@ async function deliverLinked(member, text, canStart, stillActive, delivered, sou
 }
 
 const threadPanel = linkedThreads({
+  allowAutomaticWorkers: () => resumeWorkers || agentTabs.activity().active > 0,
   api, scope: sessionScope, current: currentConversation, open: openLinkedConversation,
   titlesChanged: () => { for (const agent of Object.keys(agentNames)) agentTabs.render(agent); },
   async closeThread(member) {
@@ -905,7 +923,7 @@ const threadPanel = linkedThreads({
     if (!entry || entry.worktree) {
       const locks = await navigator.locks?.query();
       if (participants.elsewhere(member, new Set(locks?.held.map(({ name }) => name)), "vslight.linkedThreads:" + sessionScope())) {
-        throw Error(t("Le fil est ouvert dans une autre fenêtre."));
+        throw Error(t("Ce fil est déjà ouvert dans une autre fenêtre. Ferme-le là-bas, puis réessaie ici."));
       }
       await savedConversations.forget(member);
       return;
@@ -980,6 +998,8 @@ window.addEventListener("blur", () => setWindowFocused(false));
 document.addEventListener("visibilitychange", renderAgents);
 const shortcuts = initShortcuts(api);
 initAppearance();
+initStartupPreferences();
+document.addEventListener("vslight:languagechange", () => document.querySelectorAll(".external-file-action").forEach(labelExternalAction));
 memoryIndicator(api);
 initI18n();
 start().catch(report);

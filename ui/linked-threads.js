@@ -8,7 +8,7 @@ import { codexHistoryEvent, deferredCodexHistory } from "./thread-receipts.js";
 const $ = (id) => document.getElementById(id);
 const pageSize = 40;
 
-export function linkedThreads({ api, scope, current, available, open, openWorker, closeThread, titlesChanged, name, enabled, deliver, busy, dispatchKey, coordinatorPanes, report }) {
+export function linkedThreads({ api, scope, current, available, open, openWorker, closeThread, titlesChanged, name, enabled, allowAutomaticWorkers, deliver, busy, dispatchKey, coordinatorPanes, report }) {
   let selected;
   let view = "journal";
   let creating = false;
@@ -576,7 +576,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
 
   async function openAutomaticWorkers() {
     const storage = key();
-    if (!enabled() || !navigator.locks || openingScopes.has(storage)) return;
+    if (!enabled() || !allowAutomaticWorkers() || !navigator.locks || openingScopes.has(storage)) return;
     openingScopes.add(storage);
     try {
       await refresh(storage);

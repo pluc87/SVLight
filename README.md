@@ -1,5 +1,7 @@
 # SVLight
 
+[Installer SVLight 0.4.1 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.1/SVLight-0.4.1-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
+
 **Un éditeur Windows pour coordonner plusieurs agents et relire le code qu’ils produisent.**
 
 Vous confiez le correctif à Codex, les tests à Mistral Vibe et la revue à Claude Code. Chaque conversation a son onglet, à côté du code. Une fois les fils liés, Codex peut transmettre son diagnostic directement à Vibe. Les questions à trancher arrivent dans **Décisions**. Depuis la revue de Claude, un clic suffit pour ouvrir le bloc du diff cité.
@@ -143,6 +145,10 @@ Le cœur de SVLight utilise Rust et Tauri 2. Les onglets d’une fenêtre partag
 
 SVLight sauvegarde les identifiants des fils ouverts par dossier et par profil, à chaque changement, toutes les quinze secondes et à la fermeture. À la réouverture, la reprise des messages dépend de l’historique disponible auprès de chaque outil.
 
+Dans **Compte et profil → Au démarrage**, deux réglages indépendants proposent **Oui**, **Non** et **Sur demande**. Le premier concerne les autres dépôts de confiance de la session précédente. Le dernier dossier ou celui demandé au lancement reste ouvert. Le second contrôle la reprise des agents et de leurs fils dans chaque fenêtre. Les deux valeurs par défaut sont **Oui**. Refuser la reprise conserve les fils sauvegardés. La langue de l’interface (français ou anglais) se règle en haut du même menu.
+
+Dans les réponses des agents, **↗** ou le clic droit **Ouvrir hors de SVLight** ouvre le fichier avec son application Windows après confirmation du chemin. Un exécutable peut lancer un programme. Cette commande nécessite un dossier de confiance. Lorsqu’une autre fenêtre détient l’écriture d’un fil Codex, la mention **Lecture seule** apparaît près du message à rédiger. Fermez le fil dans l’autre fenêtre avant de réessayer l’envoi.
+
 Un relevé du 27 novembre 2026 donne **264,1 Mio** de mémoire privée résidente en médiane sur six lancements Windows, de 253,4 à 293,1 Mio. La mesure inclut SVLight et ses processus WebView2 huit secondes après l’ouverture d’un dépôt, avec un profil neuf, en mode restreint, terminal replié et agents arrêtés. Nous n’avons pas de mesure comparable de VS Code avec les mêmes fichiers et les mêmes agents actifs.
 
 ### Combien coûtent plusieurs projets ouverts ?
@@ -163,7 +169,7 @@ Ces médianes proviennent de six passages par éditeur, dans un ordre alterné, 
 
 Le [paquet Windows x64](docs/distribution/windows.md) s’installe pour l’utilisateur courant. Le menu Démarrer ouvre SVLight et le raccourci Bureau est facultatif. La désinstallation conserve les profils. Les builds portables et les paquets d’essai non signés se mettent à jour manuellement.
 
-Dans une édition configurée pour les [mises à jour signées](docs/distribution/updates.md), **Installer à la fermeture** attend que vous fermiez vos fenêtres. **Plus tard** masque la proposition pour cette version. Les CLI des agents se mettent à jour séparément depuis **Compte et profil**. Le canal prévu est [GitHub Releases](https://github.com/pluc87/SVLight/releases/latest). La signature intégrée vérifie les mises à jour sans certificat Windows payant. Le premier installateur peut déclencher un avertissement SmartScreen.
+Dans **Compte et profil → Recherche des mises à jour**, choisissez **Automatique**, **Me demander** ou **Manuel**. Le bouton **Rechercher les mises à jour** permet une vérification immédiate. Lancez l’édition installée par son raccourci et ouvrez un dossier de confiance. **Installer à la fermeture** attend que vous fermiez vos fenêtres. **Plus tard** masque la proposition pour cette version. Les CLI des agents se mettent à jour séparément. Les [mises à jour signées](docs/distribution/updates.md) proviennent de [GitHub Releases](https://github.com/pluc87/SVLight/releases/latest). Le premier installateur ne porte pas de signature Authenticode et peut déclencher un avertissement SmartScreen.
 
 ## Licence
 

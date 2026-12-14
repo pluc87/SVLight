@@ -138,21 +138,29 @@ impl Updates {
     }
     pub fn request(&self, route: &str, body: &Value) -> crate::Result<Value> {
         if route == "updates/check" {
+            let manual = body["manual"] == true;
             let check = {
                 let mut s = self.session.lock().unwrap();
-                if s.checked {
+                if manual && !s.coordinator.manual_check() {
+                    return Err("Vérification déjà en cours.".into());
+                }
+                if s.checked && (!manual || s.coordinator.status().1.is_some()) {
                     return Ok(s.view());
                 }
                 s.checked = true;
                 s.coordinator.begin_check()
             };
             if let Some(check) = check {
-                let offer = self.check();
+                let offer = self.check(manual);
+                let failed = offer.is_err();
                 self.session
                     .lock()
                     .unwrap()
                     .coordinator
                     .checked(check, offer.map_err(|_| ()));
+                if failed && manual {
+                    return Err("Vérification de la mise à jour impossible.".into());
+                }
             }
         }
         let mut s = self.session.lock().unwrap();
@@ -248,6 +256,16 @@ mod tests {
         s.closed("b", true);
         assert!(s.completed.is_none());
         assert!(!s.coordinator.finish_activity(window, ticket));
+    }
+
+    #[test]
+    fn manual_check_reopens_a_deferred_offer_without_scheduling() {
+        let mut s = scheduled();
+        s.coordinator.later("p");
+        assert!(s.view().is_null());
+        assert!(s.coordinator.manual_check());
+        assert_eq!(s.view()["phase"], "available");
+        assert_eq!(s.view()["candidate"]["packageId"], "p");
     }
 
     #[test]

@@ -107,9 +107,19 @@ fn package(file: &Path, later: Option<&str>) -> io::Result<Option<Candidate>> {
 }
 
 impl Updates {
-    pub(super) fn check(&self) -> io::Result<Option<Candidate>> {
-        let later = fs::read_to_string(self.directory.join("later")).unwrap_or_default();
-        package(&self.handoff.join("candidate.exe"), Some(&later))
+    pub(super) fn check(&self, manual: bool) -> io::Result<Option<Candidate>> {
+        let later = if manual {
+            String::new()
+        } else {
+            fs::read_to_string(self.directory.join("later")).unwrap_or_default()
+        };
+        let temp = tempfile::tempdir_in(&self.handoff)?;
+        let download = temp.path().join("download.exe");
+        let offer = package(&download, Some(&later))?;
+        if offer.is_some() {
+            fs::rename(download, self.handoff.join("candidate.exe"))?;
+        }
+        Ok(offer)
     }
 }
 

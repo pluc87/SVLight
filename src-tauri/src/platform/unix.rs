@@ -145,7 +145,7 @@ pub fn is_executable_link(_: &Path) -> bool {
     false
 }
 
-pub fn launch_executable(_: &Path) -> Result<()> {
+pub fn open_external_file(_: &Path) -> Result<()> {
     Err("L’ouverture de ce programme est indisponible sur cette plateforme.".into())
 }
 

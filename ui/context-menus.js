@@ -151,6 +151,7 @@ export function bindSurfaceMenus({ trusted }) {
         ...(text ? [copyMenuAction(t("Copier la sélection"), text)] : []),
         [reference.classList.contains("path-link") ? t("Ouvrir dans SVLight") : t("Ouvrir le lien", "Open link"),
           () => reference.click()],
+        ...(trusted() && reference.openOutside ? [[t("Ouvrir hors de SVLight"), () => reference.openOutside()]] : []),
         copyMenuAction(t("Copier la référence", "Copy reference"), ref),
       ];
       menu.open(reference, t("Actions du lien", "Link actions"), actions, event);

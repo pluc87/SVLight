@@ -2,6 +2,33 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { windowConversations } from "./active-conversations.js";
 import { conversationDraft } from "./conversation-draft.js";
+import { threadLocked } from "./thread-lock.js";
+import { rememberProjects } from "./startup-preferences.js";
+
+test("projects without an agent are remembered across launches", async (context) => {
+  const saved = new Map();
+  const before = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key) => saved.get(key), setItem: (key, value) => saved.set(key, value),
+  } });
+  context.after(() => {
+    if (before) Object.defineProperty(globalThis, "localStorage", before);
+    else delete globalThis.localStorage;
+  });
+  await rememberProjects({ startupId: "first", root: "A" }, "main");
+  await Promise.all(["B", "C"].map((root) => rememberProjects({ startupId: "first", root }, root)));
+  const previous = await rememberProjects({ startupId: "second", root: "C" }, "main");
+  assert.deepEqual(previous.sort(), ["A", "B", "C"]);
+});
+
+test("session locks are distinguished from unrelated file and history errors", () => {
+  for (const reason of ["thread already has an active writer", "Session is locked",
+    "Cette session est déjà ouverte dans une autre fenêtre.", "Ce fil Codex est en cours d’utilisation ailleurs."]) {
+    assert.equal(threadLocked(new Error(reason)), true);
+  }
+  assert.equal(threadLocked(new Error("thread not found")), false);
+  assert.equal(threadLocked(new Error("database is locked")), false);
+});
 
 const scope = () => '["fixture","default"]';
 const six = (prefix) => Array.from({ length: 6 }, (_, index) =>
@@ -20,6 +47,17 @@ function fixture(disk, window, initial = [], resumeAll = (records) => records) {
   });
   return { controller, get tabs() { return tabs; }, set tabs(value) { tabs = value; } };
 }
+
+test("declining agent startup preserves the previous threads for a future launch", async () => {
+  const disk = new Map([["A", six("A")]]);
+  const declined = fixture(disk, "A", [], () => []);
+  await declined.controller.load();
+  await declined.controller.checkpoint();
+  assert.deepEqual(declined.tabs, []);
+  const next = fixture(disk, "A");
+  await next.controller.load();
+  assert.deepEqual(next.tabs, six("A"));
+});
 
 test("two six-tab windows recover separate ordered snapshots after losing their JS state", async () => {
   for (const order of [["A", "B"], ["B", "A"]]) {

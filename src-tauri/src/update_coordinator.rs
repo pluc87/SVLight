@@ -115,6 +115,17 @@ impl Coordinator {
         }
     }
 
+    pub fn manual_check(&mut self) -> bool {
+        if self.reserved() || self.check.is_some() {
+            return false;
+        }
+        self.later_version = None;
+        if self.candidate.is_some() && self.state == State::Deferred(Deferral::Later) {
+            self.state = State::Available;
+        }
+        true
+    }
+
     pub fn begin_check(&mut self) -> Option<u64> {
         if self.check.is_some() || self.reserved() || self.state == State::Scheduled {
             return None;

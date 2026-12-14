@@ -1,3 +1,15 @@
+import { t } from "./i18n.js";
+
+export function bindReference(link, reference, open) {
+  link.onclick = () => open(reference);
+  link.openOutside = () => open({ ...reference, outside: true });
+  return link;
+}
+
+export function labelExternalAction(action) {
+  action.title = action.ariaLabel = t("Ouvrir hors de SVLight") + " · " + action.dataset.externalFile;
+}
+
 const references = /\[([^\]\n]+)\]\((<[^>\n]+>|[^)\n]+)\)|`([^`\n]+)`|(?<![\w:/\\.-])((?:\/?[a-zA-Z]:[/\\]|\.\.?[/\\]|\/)?(?:[\w.-]+[/\\])*[\w.-]+\.[\w-]+:\d+(?::\d+|-\d+)?)/g;
 
 export function fileReference(value) {
@@ -62,7 +74,7 @@ export function appendReferences(node, text, open) {
       link.type = "button";
       link.textContent = match[1] || match[3] || match[4];
       link.title = reference.name + (reference.line ? ":" + reference.line : "");
-      link.onclick = () => open(reference);
+      bindReference(link, reference, open);
       node.append(link);
     } else {
       node.append(match[0]);
@@ -83,5 +95,16 @@ export async function formatAgentReply(node, text, root, open) {
     if (node.textContent !== text) return;
     node.replaceChildren();
     appendReferences(node, text, open);
+  }
+  for (const link of node.querySelectorAll(".path-link")) {
+    if (!link.openOutside) continue;
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "external-file-action";
+    action.textContent = "↗";
+    action.dataset.externalFile = link.title;
+    labelExternalAction(action);
+    action.onclick = link.openOutside;
+    link.after(action);
   }
 }

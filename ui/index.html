@@ -61,7 +61,21 @@
           <label>Accent <select id="appearance-accent"><option value="mint">Menthe</option><option value="blue">Bleu</option><option value="violet">Violet</option><option value="amber">Ambre</option></select></label>
           <label class="quiet-toggle settings-wide"><input id="appearance-secrets" type="checkbox"> Masquer les secrets détectés dans l’éditeur</label>
           <label class="quiet-toggle settings-wide"><input id="debug-memory" type="checkbox"> Afficher la mémoire privée de SVLight</label>
+          <strong class="settings-wide">Au démarrage</strong>
+          <label class="settings-wide">Rouvrir les autres dépôts
+            <select id="restore-projects"><option value="yes">Oui</option><option value="no">Non</option><option value="ask">Sur demande</option></select>
+          </label>
+          <label class="settings-wide">Reprendre les agents et leurs fils
+            <select id="restore-agents"><option value="yes">Oui</option><option value="no">Non</option><option value="ask">Sur demande</option></select>
+          </label>
           <button id="shortcuts-open" class="outline settings-wide" type="button">Raccourcis clavier…</button>
+          <strong id="app-version" class="settings-wide"></strong>
+          <label class="settings-wide">Recherche des mises à jour
+            <select id="update-mode"><option value="auto">Automatique</option><option value="ask">Me demander</option><option value="manual">Manuel</option></select>
+          </label>
+          <button id="check-update" class="outline settings-wide" type="button" disabled>Rechercher les mises à jour</button>
+          <button id="release-notes" class="outline settings-wide" type="button" disabled>Versions et nouveautés</button>
+          <span id="update-result" class="settings-wide" role="status" data-i18n-content></span>
           <button id="skills-open" class="outline settings-wide" type="button">Bibliothèque de skills</button>
         </div>
       </details>
@@ -379,6 +393,7 @@
         </div>
         <section id="codex-approvals" class="pending-approvals" aria-label="Autorisations en attente" aria-live="polite" hidden></section>
         <form id="prompt-form" class="composer" hidden>
+          <p id="codex-lock-notice" class="thread-lock-notice" role="status" hidden></p>
           <textarea id="prompt" rows="2" placeholder="Écrire à Codex…" aria-label="Message à Codex" required></textarea>
           <div class="composer-actions">
             <div id="codex-mode">
@@ -618,6 +633,21 @@
         <span><strong>Lancer le programme</strong><small>Windows demande une confirmation.</small></span><span aria-hidden="true">▶</span>
       </button>
       <button class="outline executable-cancel" type="submit" value="cancel">Annuler</button>
+    </form>
+  </dialog>
+  <aside class="svlight-update-notice" id="ask-update" hidden>
+    <p class="svlight-update-message">Rechercher une mise à jour de SVLight ?</p>
+    <div class="svlight-update-actions">
+      <button id="ask-dismiss" type="button" class="outline">Non</button>
+      <button id="ask-check" type="button" class="primary">Oui</button>
+    </div>
+  </aside>
+  <dialog class="result-dialog confirmation" id="restore-choice" aria-labelledby="restore-question">
+    <p id="restore-question"></p>
+    <p id="restore-list" data-i18n-content></p>
+    <form method="dialog">
+      <button class="outline" type="submit" value="cancel" autofocus>Non</button>
+      <button class="primary" type="submit" value="yes">Oui</button>
     </form>
   </dialog>
   <dialog class="result-dialog confirmation" id="confirm-action" aria-labelledby="confirm-text">

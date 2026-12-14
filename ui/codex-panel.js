@@ -71,7 +71,15 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
   let codexReadOnly = false;
   let codexHistoryTimer;
   let latestCodexHistory = [];
-  const codexFollowingLabel = "Suivi du fil";
+  const codexFollowingLabel = "Lecture seule";
+  const lockExplanation = "Une autre fenêtre ou un autre client écrit dans ce fil. Tu peux suivre les messages ici. Ferme le fil ailleurs, puis envoie ton message ici.";
+  function showLock() {
+    const notice = $("codex-lock-notice");
+    notice.hidden = !codexReadOnly;
+    notice.textContent = codexReadOnly ? t(lockExplanation) : "";
+    if (codexReadOnly) $("codex-state").title = notice.textContent;
+  }
+  document.addEventListener("vslight:languagechange", showLock, { signal });
   const codexSessions = createSessionStrip({
     tabs: $("codex-sessions"),
     prompt: $("prompt"),
@@ -188,7 +196,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     $("codex-state").textContent = text;
     if (!reconnecting) $("codex-state").removeAttribute("title");
     if (codexReadOnly) {
-      $("codex-state").title = "Historique actualisé. Envoyer reprend le fil dès que l’autre client libère l’écriture.";
+      $("codex-state").title = t(lockExplanation);
     }
     for (const id of ["codex-model", "codex-effort", "codex-speed", "codex-reviewer"]) {
       $(id).disabled = busy;
@@ -331,6 +339,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
   function setCodexReadOnly(readOnly) {
     if (!readOnly && codexReadOnly) $("codex-state").removeAttribute("title");
     codexReadOnly = readOnly;
+    showLock();
     clearTimeout(codexHistoryTimer);
     if (!readOnly) {
       latestCodexHistory = [];
