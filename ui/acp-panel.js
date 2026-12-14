@@ -1,3 +1,4 @@
+import { configureEffort } from "./worker-settings.js";
 import { createSessionStrip, setAgentToggle, setHistoryVisible } from "./session-strip.js";
 import { cachedSessions, rememberSessions } from "./session-cache.js";
 import { approvalCard } from "./approval-card.js";
@@ -287,7 +288,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
   }
 
   let openFailure;
-  async function open(route, params, title, initialMode) {
+  async function open(route, params, title, initialMode, initialEffort) {
     openFailure = undefined;
     if (working) return;
     if (route === "new" && connected && emptySession === sessions.current && emptySession) {
@@ -320,6 +321,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       let configuration = response.configOptions || [];
       const byMode = (entry) => (entry.category || entry.id) === "mode";
       const mode = configuration.find(byMode);
+      if (key === "claude" && initialMode === "auto" && mode && !offersMode(mode, "auto")) initialMode = "default";
       if (initialMode && (!mode || !offersMode(mode, initialMode))) throw Error(t("Le mode automatique demandé pour ce couloir est indisponible."));
       if (mode) {
         const stored = initialMode || threadPermission(sessionScope(), key, response.sessionId, mode.id);
@@ -332,6 +334,11 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
           rememberThreadPermission(sessionScope(), key, response.sessionId, mode.id, initialMode);
         }
       }
+      if (initialEffort) {
+        configuration = await configureEffort(configuration, initialEffort, params => call("config", params), t);
+        if (generation !== epoch) return;
+        if (initialMode && configuration.find(byMode)?.currentValue !== initialMode) throw Error(t("L’agent n’a pas appliqué le mode du couloir."));
+      }
       options(configuration);
       preferredSession = undefined;
       freshSession = false;
@@ -342,7 +349,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       if (generation === epoch) {
         connected = false;
         if (error.threadLocked) openFailure = error;
-        if (initialMode) throw error;
+        if (initialMode || initialEffort) throw error;
         if ($("history").hidden) block(error.message, "error");
         else $("history-results").prepend(document.createTextNode(error.message));
       }
@@ -515,7 +522,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
       entry.value === value || entry.options?.some((item) => item.value === value));
   }
 
-  async function startConversation(title, initialMode, signIn = false) {
+  async function startConversation(title, initialMode, signIn = false, initialEffort) {
     const result = await connection.start();
     if (!result) return;
     supportsImages = result.images === true;
@@ -535,7 +542,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     }
     const reopen = async () => {
       if (saved) await open("load", { id: saved }, title);
-      else await open(freshSession ? "new" : "connect", undefined, title, freshSession ? initialMode : undefined);
+      else await open(freshSession ? "new" : "connect", undefined, title, freshSession ? initialMode : undefined, freshSession ? initialEffort : undefined);
       if (generation !== epoch) return;
       if (connected) $("prompt").focus();
       else connection.unavailable(reopen);
@@ -720,12 +727,12 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
   return {
     restoreScroll: scrolling.restore,
     matches: connection.matches,
-    async startTab(id, { title, prepare, initialMode } = {}) {
+    async startTab(id, { title, prepare, initialMode, initialEffort } = {}) {
       preferredSession = id;
       freshSession = !id;
       $("toggle").disabled = true;
       try {
-        await startConversation(title, prepare && !id ? initialMode : undefined);
+        await startConversation(title, prepare && !id ? initialMode : undefined, false, prepare && !id ? initialEffort : undefined);
         if (!connected && openFailure) throw openFailure;
         if (!connected || (id && sessions.current !== id)) throw Error(t("Impossible d’ouvrir ce fil."));
       } finally { $("toggle").disabled = false; }

@@ -931,9 +931,9 @@ const threadPanel = linkedThreads({
     if (agentTabs.busy(entry)) throw Error(t("Attends la fin du tour avant de fermer ce fil."));
     await agentTabs.close(member.agent, entry);
   },
-  async openWorker(agent, task, initialMode, background) {
+  async openWorker(agent, task, initialMode, background, initialEffort) {
     const title = task.replace(/\s+/g, " ").trim().slice(0, 75);
-    const entry = await agentTabs.open(agent, undefined, { prepare: true, title, initialMode, background });
+    const entry = await agentTabs.open(agent, undefined, { prepare: true, title, initialMode, initialEffort, background });
     return {
       member: { agent, id: entry.panel.current, title },
       close: () => agentTabs.close(agent, entry),
@@ -975,6 +975,10 @@ for (const agent of ["codex", ...acpPanels.keys()]) {
 }
 usagePanel.connect(() => activeAgent, $("terminal-agent-usage"));
 const overlays = { "linked-threads": "agent-threads" };
+$("status-decisions").onclick = () => {
+  showAgentOverlay("linked-threads");
+  $("thread-views").querySelector('[data-thread-view="decisions"]').focus();
+};
 function showAgentOverlay(id) {
   for (const [panel, button] of Object.entries(overlays)) {
     $(panel).hidden = panel !== id;
@@ -982,7 +986,8 @@ function showAgentOverlay(id) {
   }
   if (!id) return;
   setAgentsVisible(true);
-  threadPanel.render();
+  if (id === "linked-threads") threadPanel.show();
+  else threadPanel.render();
   childPanel.render();
 }
 for (const [panel, button] of Object.entries(overlays)) {

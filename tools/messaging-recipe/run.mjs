@@ -10,8 +10,8 @@ import { setTimeout as pause } from "node:timers/promises";
 const [executable, output, ...providers] = process.argv.slice(2);
 const agents = { claude: "CLAUDE_ACP", vibe: "VIBE_ACP", opencode: "OPENCODE", zcode: "ZCODE" };
 if (!executable || !output || !providers.length ||
-    providers.some((provider) => !Object.hasOwn(agents, provider) && provider !== "codex-history")) {
-  throw Error("Usage: node run.mjs <instrumented.exe> <output> claude vibe opencode zcode codex-history");
+    providers.some((provider) => !Object.hasOwn(agents, provider) && !["codex-history", "decisions"].includes(provider))) {
+  throw Error("Usage: node run.mjs <instrumented.exe> <output> claude vibe opencode zcode codex-history decisions");
 }
 const simulator = fileURLToPath(new URL("./provider.mjs", import.meta.url));
 const binarySha256 = createHash("sha256").update(readFileSync(executable)).digest("hex");
@@ -74,7 +74,8 @@ async function run(provider, results) {
 
   const scope = [canonical, "recipe"];
   const revisionKey = "vslight.linkedThreads:" + JSON.stringify(scope) + ":revision";
-  const member = { agent: provider, id: "fixture-" + provider, alias: "FIL-2" };
+  const agentName = provider === "decisions" ? "claude" : provider;
+  const member = { agent: agentName, id: "fixture-" + agentName, alias: "FIL-2" };
   const sender = { agent: "codex", id: "fixture-sender", alias: "FIL-1" };
   const identity = ({ agent, id }) => JSON.stringify([agent, id]);
   const from = identity(sender);
@@ -112,7 +113,7 @@ async function run(provider, results) {
   }
 
   async function start() {
-    const agent = provider === "codex-history" ? "codex" : provider;
+    const agent = provider === "codex-history" ? "codex" : agentName;
     await first.click('#agent-tabs [data-agent="' + agent + '"]');
     const form = JSON.stringify(agent === "codex" ? "#prompt-form" : "#" + agent + "-form");
     const visible = () => first.eval("document.querySelector(" + form + ")?.hidden===false");
@@ -142,6 +143,45 @@ async function run(provider, results) {
       return;
     }
     throw Error("Conflits de révision répétés");
+  }
+
+  async function checkDecisions() {
+    const extra = { agent: "codex", id: "extra", alias: "FIL-3" };
+    emptyGroup.members.push(extra);
+    emptyGroup.exchange.ready.push(identity(extra));
+    emptyGroup.coordinator = to;
+    await second.click("#agents-hide");
+    await enqueue("TEST-DECISIONS");
+    const decisions = await wait(async () => {
+      const items = (await read(second))?.groups[0]?.exchange.decisions;
+      return items?.length === 7 && items;
+    }, "cinq questions et deux fermetures");
+    const chosen = decisions.find(item => item.topic === "test-3");
+    assert.equal(chosen.from, to);
+    const badge = n => second.eval("(()=>{const b=document.querySelector('#status-decisions');return b.getBoundingClientRect().width>0 && b.textContent.includes('(" + n + ")')})()");
+    await wait(() => badge(7), "badge visible dans la fenêtre sans coordinateur");
+    assert.equal(await second.eval("document.querySelector('#layout').classList.contains('agents-collapsed')"), true);
+    await second.click("#status-decisions");
+    await wait(() => second.eval("document.querySelectorAll('#thread-messages [data-decision] textarea').length===5"), "questions visibles");
+    const rows = await second.eval("Array.from(document.querySelectorAll('#thread-messages [data-decision]'),c=>[c.dataset.decision,!!c.querySelector('textarea'),c.textContent.includes(c.dataset.decision.slice(0,8))])");
+    assert.deepEqual(rows.map(row => row[1]), [true,true,true,true,true,false,false]);
+    assert.ok(rows.every(row => row[2]));
+    const field = "#thread-messages [data-decision='" + chosen.id + "'] textarea";
+    await second.eval("(()=>{const f=document.querySelector(" + JSON.stringify(field) + "); f.value='Réponse fictive 3'; f.dispatchEvent(new Event('input',{bubbles:true})); f.form.requestSubmit()})()");
+    await wait(() => badge(6), "décompte après réponse");
+    await wait(async () => (await read())?.groups[0].exchange.journal.some(item =>
+      item.kind === "decision" && item.to === to && item.decision?.id === chosen.id && item.phase === "completed"), "remise au coordinateur");
+    const received = events().filter(item => item.event === "decision");
+    assert.equal(received.length, 1);
+    assert.equal(received[0].decisionId, chosen.id);
+    assert.ok(received[0].questionBound && received[0].answerBound);
+    await second.click("#thread-clear-decisions");
+    await second.click("#thread-clear-decisions");
+    await wait(async () => (await read()).groups[0].exchange.decisions.length === 6, "historique traité effacé");
+    const remaining = (await read()).groups[0].exchange.decisions;
+    assert.ok(remaining.every(item => !item.answer && item.id !== chosen.id));
+    assert.equal(remaining.filter(item => item.closeTarget).length, 2);
+    results.decisions = { initial: rows.length, replies: received.length, remaining: remaining.length, closures: 2 };
   }
 
   async function checkCodexHistory() {
@@ -227,6 +267,11 @@ async function run(provider, results) {
   try {
     await boot();
     await start();
+    if (provider === "decisions") {
+      await checkDecisions();
+      results.ok = true;
+      return;
+    }
     if (provider === "codex-history") {
       await checkCodexHistory();
       results.ok = true;

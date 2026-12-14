@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 
-const PART_LIMIT: usize = 32_000;
-const REPLY_LIMIT: usize = 64_000;
+// Keep the opening directive, a 64 kB relay and the surrounding reply together.
+const PART_LIMIT: usize = 96_000;
+const REPLY_LIMIT: usize = 128_000;
 const MAX_PARTS: usize = 20;
 
 #[derive(Default)]
@@ -43,6 +44,19 @@ impl AcpReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_relay_keeps_its_header_and_end() {
+        let mut reply = AcpReply::default();
+        let report = "é".repeat(30_000);
+        reply.push(Some("answer"), "RELAIS FIL-1: ");
+        reply.push(Some("answer"), &report);
+        reply.push(Some("answer"), "\nFIN RELAIS");
+        assert_eq!(
+            reply.into_parts(),
+            [format!("RELAIS FIL-1: {report}\nFIN RELAIS")]
+        );
+    }
 
     #[test]
     fn rebuilds_the_reply_from_stream_chunks_before_returning_it() {

@@ -1,7 +1,7 @@
 import { button, element, status } from "./dom.js";
 import { t } from "./i18n.js";
 import { formatAgentReply } from "./agent-links.js";
-import { splitLinkedReply, workerNames } from "./thread-exchange.js";
+import { relayProblem, splitLinkedReply, workerNames } from "./thread-exchange.js";
 
 const header = "SVLight · échange entre agents · ";
 
@@ -48,9 +48,12 @@ export async function formatRelayReply(node, text, root, open, replay) {
     const title = item.withdrawQuestion ? t("Retrait d’une question") : item.close ? t("Fermeture demandée pour") + " " + item.close : item.assignee ? t("Tâche proposée pour") + " " + item.assignee :
       item.worker ? (!item.provider || item.provider === "codex" ? t("Couloir Codex demandé") :
         t("Couloir demandé") + " · " + workerNames[item.provider]) : item.question ? t("Question pour Luc") :
-      t("Demandé à") + " " + item.targets;
-    const card = details(title, item.worker || item.question || item.text, "relay-message outgoing-relay");
-    if (replay && item.targets) card.append(button(t("Relayer ce message"), async () => {
+      t("Relais demandé vers") + " " + item.targets;
+    const problem = item.targets && relayProblem(item.text);
+    const card = details(problem ? t(problem) + " · " + item.targets : title,
+      item.worker || item.question || item.text, "relay-message outgoing-relay");
+    if (problem) card.classList.add("linked-error");
+    else if (replay && item.targets) card.append(button(t("Relayer ce message"), async () => {
       await replay([item]);
       status(t("Relais mis en file."));
     }, "outline"));

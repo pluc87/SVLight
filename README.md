@@ -1,6 +1,6 @@
 # SVLight
 
-[Installer SVLight 0.4.1 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.1/SVLight-0.4.1-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
+[Installer SVLight 0.4.2 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.2/SVLight-0.4.2-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
 
 **Un éditeur Windows pour coordonner plusieurs agents et relire le code qu’ils produisent.**
 
@@ -39,7 +39,15 @@ Dans le planning de l’exemple, l’import coupe la date après les minutes. Le
 
 ### Qui peut lancer quoi ?
 
+Quand une décision attend ta réponse, clique sur **Décisions** dans la barre d’état, même si le panneau des agents est masqué. Le compteur reprend celui de **Fils liés** pour le dossier et le profil actifs. Il inclut les questions sans réponse, les demandes de fermeture et les tâches à valider. Le sélecteur affiche le nombre de décisions par groupe.
+
+Les questions apparaissent avant les demandes de fermeture, avec les huit premiers caractères de leur identifiant. **Vider** efface l’historique des décisions traitées après confirmation et conserve les demandes en attente.
+
+Dans **Fils liés → Fils**, réglez le plafond du groupe de 1 à 500 relais par paire et par heure (60 par défaut, les deux sens confondus). Le compteur démarre au premier envoi de la paire. Les parties numérotées d’un rapport sont des messages distincts. Un troisième texte identique dans le même sens en dix minutes, détecté dans le journal récent, attend votre décision. **Relais retenus** ouvre le journal. Dépliez le message pour l’autoriser une fois ou l’annuler. Les autres messages peuvent continuer à circuler.
+
 Un **relais** transmet une information. Pour demander à Vibe d’écrire le test, le coordinateur lui attribue une **tâche**. Par défaut, vous validez cette attribution. Si Vibe est occupé, le message attend la fin de son tour. En cas d’échec, vous pouvez le remettre en file depuis le **Journal**.
+
+« Relais demandé vers » indique que la réponse contient une demande de transmission. Vérifiez la remise dans le **Journal** à la ligne du destinataire. Une réponse à une tâche peut être terminée alors que son relais a échoué. Un relais accepte jusqu’à 64 000 octets après encodage JSON UTF-8. Pour un rapport plus long, enregistrez-le dans le dossier partagé et relayez son chemin avec un résumé.
 
 Avec **Tâches auto**, le coordinateur distribue les tâches aux fils du groupe sans attendre votre validation. Il peut aussi ouvrir automatiquement un premier fil de chaque type pris en charge. Les ouvertures suivantes demandent votre accord. Changer de coordinateur désactive cette option. À la fin du travail, le coordinateur peut proposer de **fermer et délier** un fil. Vous validez sa fermeture et gardez son historique.
 
@@ -146,6 +154,14 @@ Le cœur de SVLight utilise Rust et Tauri 2. Les onglets d’une fenêtre partag
 SVLight sauvegarde les identifiants des fils ouverts par dossier et par profil, à chaque changement, toutes les quinze secondes et à la fermeture. À la réouverture, la reprise des messages dépend de l’historique disponible auprès de chaque outil.
 
 Dans **Compte et profil → Au démarrage**, deux réglages indépendants proposent **Oui**, **Non** et **Sur demande**. Le premier concerne les autres dépôts de confiance de la session précédente. Le dernier dossier ou celui demandé au lancement reste ouvert. Le second contrôle la reprise des agents et de leurs fils dans chaque fenêtre. Les deux valeurs par défaut sont **Oui**. Refuser la reprise conserve les fils sauvegardés. La langue de l’interface (français ou anglais) se règle en haut du même menu.
+
+Dans l’explorateur, faites un clic droit sur un fichier pour le copier ou le couper, puis choisissez **Coller** sur le dossier de destination ou sur le fond de l’explorateur. Ce presse-papiers reste interne au dossier de travail. **Dupliquer le fichier** permet de choisir un autre nom. Le menu propose aussi l’aperçu Markdown, l’historique local et, en dossier de confiance, l’ouverture dans une application externe.
+
+Dans un groupe, le coordinateur peut proposer un nouveau fil avec `COULOIR CLAUDE:`, `COULOIR OPENCODE:`, `COULOIR CODEX:`, `COULOIR VIBE:` ou `COULOIR ZCODE:` suivi de la tâche sur la même ligne. Avec **Tâches auto**, le premier couloir de chaque type peut s’ouvrir automatiquement. Les suivants passent par **Décisions**. Sans cette option, chaque ouverture demande confirmation. Les autorisations d’exécution restent propres aux agents. Claude utilise Auto si disponible, sinon le mode manuel. OpenCode conserve les autorisations de son profil.
+
+Répondre à une question sur la composition du groupe ne crée aucun onglet. Le coordinateur doit proposer chaque ouverture. Il reçoit la liste des participants liés et celle des ouvertures en attente. La file accepte neuf demandes simultanées. Vérifiez dans **Fils liés → Fils** quels agents ont effectivement rejoint le groupe.
+
+Le coordinateur peut préciser l’intensité du raisonnement à l’ouverture, par exemple `COULOIR CLAUDE high: Relire le module de reprise`. Les niveaux reconnus sont `low`, `medium`, `high`, `xhigh` et `max`. Sans indication, le réglage de l’agent est conservé. Si le modèle ne propose pas le niveau demandé, SVLight suspend l’envoi et affiche l’erreur dans **Décisions**.
 
 Dans les réponses des agents, **↗** ou le clic droit **Ouvrir hors de SVLight** ouvre le fichier avec son application Windows après confirmation du chemin. Un exécutable peut lancer un programme. Cette commande nécessite un dossier de confiance. Lorsqu’une autre fenêtre détient l’écriture d’un fil Codex, la mention **Lecture seule** apparaît près du message à rédiger. Fermez le fil dans l’autre fenêtre avant de réessayer l’envoi.
 

@@ -1,5 +1,7 @@
 # Recette Windows des interruptions de remise
 
+Pour vérifier uniquement les décisions, lancer `./tools/messaging-recipe/run.ps1 -Provider decisions`. Un coordinateur Claude simulé émet cinq questions et deux demandes de fermeture. Dans la seconde fenêtre, panneau des agents masqué, le test ouvre les sept décisions depuis la barre d’état, vérifie leur ordre et leurs identifiants, puis répond à la troisième question. Il contrôle que le coordinateur reçoit une seule réponse liée à cette question et que les six demandes restantes survivent au nettoyage de l’historique.
+
 Depuis le dépôt, dans PowerShell avec les outils de build de SVLight et WebView2 disponibles, exécuter `./tools/messaging-recipe/run.ps1`. Pour limiter un passage à un fournisseur, utiliser `./tools/messaging-recipe/run.ps1 -Provider zcode`.
 
 Le pilote construit une copie temporaire de SVLight, avec un canal local de pilotage réservé à ce binaire. Les opérations du banc passent par les vraies fenêtres Tauri, le front et la route `threads/store`. La copie, les profils, les journaux et la matrice JSON se trouvent dans le dossier `RECETTE=` affiché par le script. Les simulateurs utilisent les modules standard de Node et communiquent par l’entrée et la sortie standard. WebView2 doit pouvoir démarrer ses processus dans ce dossier temporaire.

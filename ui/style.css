@@ -421,6 +421,11 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 .coordinator-decision-group .linked-note-body { margin: 4px 0; }
 #thread-run { display: flex; align-items: center; gap: 6px; padding: 4px 7px; border-bottom: 1px solid var(--edge); font-size: 11px; }
 #thread-run-state { color: var(--muted); }
+#thread-run { flex-wrap: wrap; }
+#thread-held, .linked-note .relay-held { color: #ffc09d; }
+#thread-limit-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px; margin-bottom: 12px; }
+#thread-limit-form :is(label, p) { grid-column: 1 / -1; margin: 0; }
+#thread-limit { min-width: 0; }
 .linked-participant { padding-bottom: 4px; border-bottom: 1px solid var(--edge); }
 #linked-threads .linked-timer { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-block: 4px 0; }
 .linked-timer input { width: 5ch; min-width: 48px; }
@@ -629,6 +634,11 @@ input, textarea, select { background: #141a1c; border: 1px solid var(--edge); bo
 #status-python-env { max-width: 112px; padding: 1px 3px; }
 #status-diagnostics { color: #ffbf9f; }
 #command-open { padding-inline: 8px; }
+.status-actions { display: flex; align-items: center; gap: 5px; }
+#status-decisions { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+@media (max-width: 860px) {
+  .status-actions:has(#status-decisions:not([hidden])) #command-open span { display: none; }
+}
 #entry-dialog { width: min(420px, calc(100% - 24px)); }
 #entry-form { display: grid; gap: 8px; padding: 12px; }
 #entry-form input { width: 100%; }

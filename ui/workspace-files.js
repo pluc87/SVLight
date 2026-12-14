@@ -280,8 +280,10 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
     return result;
   }
 
-  explorerDrag($("files"), async (name, destination, folder, copy) => {
+  explorerDrag($("files"), transferFile, () => explorerRoot);
+  async function transferFile(name, destination, folder, copy) {
     const tab = tabs.get(name);
+    if (copy && (hasEdits(tab) || tab?.saving)) throw Error(t("Enregistre d’abord tes fichiers ouverts."));
     const result = copy
       ? await api("files/create", { name: destination, kind: "file", copyFrom: name })
       : await moveFileOnDisk(name, destination);
@@ -303,7 +305,37 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
     await refreshFiles();
     await refreshGit();
     status(t(copy ? "Fichier copié" : "Fichier déplacé") + " · " + destination);
-  }, () => explorerRoot);
+    return true;
+  }
+
+  let clipboard;
+  function pasteActions(folder) {
+    const item = clipboard;
+    if (!item || item.owner !== workspace()) return [];
+    const destination = [folder, basename(item.name)].filter(Boolean).join("/");
+    if (destination === item.name && !item.copy) return [];
+    return [[t("Coller") + " · " + basename(item.name), async () => {
+      if (item !== clipboard || workspace() !== item.owner) return;
+      if (destination === item.name) return duplicateFile(item.name, folder);
+      if (await transferFile(item.name, destination, folder, item.copy) && !item.copy && clipboard === item) clipboard = undefined;
+    }]];
+  }
+
+  async function duplicateFile(name, parent) {
+    const tab = tabs.get(name);
+    const text = tab?.dirty ? tab.state.sliceDoc() : undefined;
+    const copyName = name.replace(/(\.[^./]+)?$/, (extension) => " - " + t("copie") + extension);
+    const content = text === undefined ? { copyFrom: name } : { text };
+    const result = await create("file", parent, null, { title: t("Dupliquer le fichier"), name: copyName,
+      run: (destination) => api("files/create", { name: destination, kind: "file", ...content }) });
+    if (result) { await refreshFiles(); await openFile(result.name); await refreshGit(); }
+  }
+
+  function collapseAll() {
+    directories.clear();
+    createIn = explorerRoot;
+    return refreshFiles();
+  }
 
   function showFileMenu(event, control, name, directory) {
     event.preventDefault();
@@ -315,7 +347,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
       : current.root.replace(/\/+$/, "") + "/" + name;
     const trusted = () => workspace() === current && current.trusted;
     const more = [
-      copyMenuAction(t("Copier le chemin absolu"), absolute),
+      copyMenuAction(t("Copier le nom"), basename(name)),
       ...(trusted() ? [
         ...(current.platform === "windows" ? [[t("Révéler dans l’Explorateur"), () => {
           if (trusted()) return api("shell/reveal", { name });
@@ -324,20 +356,24 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
       ] : []),
     ];
     const actions = [
-      ...(!directory ? [[t("Ouvrir à droite"), () => splitView.open(name)]] : []),
+      ...(directory ? [[directories.has(name) ? t("Replier") : t("Développer"), () => control.click()]] : [
+        [t("Ouvrir le fichier", "Open file"), () => openFile(name)],
+        [t("Ouvrir à droite"), () => splitView.open(name)],
+        ...(isMarkdown(name) ? [[t("Aperçu Markdown"), async () => { if (await openFile(name)) openMarkdownPreview(); }]] : []),
+        ...(trusted() ? [[t("Ouvrir hors de SVLight"), () => trusted() && openReference({ name, outside: true })]] : []),
+      ]),
+      null,
       copyMenuAction(t("Copier le chemin relatif"), name),
+      copyMenuAction(t("Copier le chemin absolu"), absolute),
     ];
-    if (directory) actions.push(null, ...entryActions(name));
+    if (directory) actions.push(null, ...entryActions(name), [t("Tout replier"), collapseAll]);
     else {
-      more.push([t("Dupliquer le fichier"), async () => {
-        const tab = tabs.get(name);
-        const text = tab?.dirty ? tab.state.sliceDoc() : undefined;
-        const copyName = name.replace(/(\.[^./]+)?$/, (extension) => " - " + t("copie") + extension);
-        const content = text === undefined ? { copyFrom: name } : { text };
-        const result = await create("file", parent, null, { title: t("Dupliquer le fichier"), name: copyName,
-          run: (destination) => api("files/create", { name: destination, kind: "file", ...content }) });
-        if (result) { await refreshFiles(); await openFile(result.name); await refreshGit(); }
-      }]);
+      more.push([t("Historique local"), () => showHistory(name)]);
+      actions.push(null,
+        [t("Couper"), () => { clipboard = { name, owner: current, copy: false }; }],
+        [t("Copier"), () => { clipboard = { name, owner: current, copy: true }; }],
+        ...pasteActions(parent),
+        [t("Dupliquer le fichier"), () => duplicateFile(name, parent)]);
       actions.push([t("Renommer ou déplacer"), async () => {
         const tab = tabs.get(name);
         if (tab && hasEdits(tab)) throw Error(t("Enregistre d’abord tes fichiers ouverts."));
@@ -361,6 +397,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
     return [
       [t("Nouveau fichier"), createHere("file")],
       [t("Nouveau dossier"), createHere("directory")],
+      ...pasteActions(directory),
     ];
   }
 
@@ -375,6 +412,7 @@ export function workspaceFiles({ api, workspace, quickAction, reviewSettings, re
     fileMenu.open($("files"), title, [
       ...entryActions(destination),
       null,
+      [t("Tout replier"), collapseAll],
       [t("Actualiser"), refreshFiles],
     ], event, { heading: true });
   });

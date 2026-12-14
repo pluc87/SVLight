@@ -329,10 +329,17 @@
         <div id="thread-run" hidden>
           <button id="thread-toggle-run" class="outline" type="button">Pause</button>
           <span id="thread-run-state" role="status"></span>
+          <button type="button" class="outline" id="thread-held" hidden></button>
         </div>
         <div id="thread-feedback" role="status" hidden></div>
         <div id="thread-messages"></div>
         <div id="thread-members-view" hidden>
+          <form id="thread-limit-form">
+            <label for="thread-limit" id="thread-limit-label"></label>
+            <input id="thread-limit" type="number" min="1" max="500" step="1" required aria-describedby="thread-limit-hint">
+            <button type="submit" class="outline" id="thread-limit-save"></button>
+            <p class="linked-meta" id="thread-limit-hint"></p>
+          </form>
           <form id="thread-mission-form">
             <label for="thread-mission">Objectif commun</label>
             <textarea id="thread-mission" aria-describedby="thread-mission-hint" rows="3"></textarea>
@@ -501,7 +508,10 @@
       <button id="branch" title="Afficher Git" type="button">Git</button>
       <output id="status" aria-live="polite"></output>
     </div>
-    <button id="command-open" type="button" title="Palette de commandes (Ctrl+Maj+P)" aria-label="Palette de commandes">› <span>Commandes</span></button>
+    <div class="status-actions">
+      <button id="status-decisions" type="button" aria-controls="linked-threads" aria-live="polite" hidden></button>
+      <button id="command-open" type="button" title="Palette de commandes (Ctrl+Maj+P)" aria-label="Palette de commandes">› <span>Commandes</span></button>
+    </div>
     <div class="status-context">
       <button id="status-diagnostics" type="button" aria-label="Afficher les problèmes" hidden></button>
       <button id="status-position" type="button" aria-label="Aller à la ligne" title="Aller à la ligne" hidden></button>

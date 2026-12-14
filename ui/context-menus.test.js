@@ -23,6 +23,7 @@ const { outputFiles } = await build({
       import { workspaceFiles } from "./workspace-files.js";
       import { agentClipboard } from "./agent-clipboard.js";
       import { conversationTabs } from "./conversation-tabs.js";
+      import { linkedThreads } from "./linked-threads.js";
       import { terminalPanel } from "./terminal-panel.js";
       import { EditorView } from "@codemirror/view";
       import { bindWebLinks } from "./web-links.js";
@@ -163,7 +164,7 @@ async function run() {
   const row = get(".tree-row[data-path='repo/main.js']");
   row.focus();
   key("F10", row, true);
-  check(label(options()[0]) === "Ouvrir à droite", "Wrong file-row menu with Shift+F10");
+  check(label(options()[0]) === "Ouvrir le fichier" && options().some(o => label(o) === "Ouvrir à droite"), "Wrong file-row menu with Shift+F10");
   key("End");
   key("ArrowRight");
   const submenu = get(".vslight-action-menu[popover=manual]:popover-open");
@@ -172,6 +173,29 @@ async function run() {
   check(!submenu.isConnected && label(document.activeElement) === "Autres actions", "ArrowLeft did not restore parent focus");
   key("Escape");
   check(document.activeElement === row, "Escape did not restore row focus");
+  trust(false);
+  rightClick(row);
+  check(!options().some(o => label(o) === "Ouvrir hors de SVLight"), "External open in restricted mode");
+  key("Escape");
+  trust(true);
+  rightClick(row);
+  pick("Ouvrir hors de SVLight");
+  await tick();
+  check(calls.some(([route, body]) => route === "shell/open-reference" && body.name === "repo/main.js"), "Wrong external target");
+  for (const [action, route] of [["Copier", "files/create"], ["Couper", "files/rename"]]) {
+    rightClick(get(".tree-row[data-path='repo/main.js']"));
+    pick(action);
+    rightClick(get(".tree-row[data-path='repo/nested']"));
+    pick("Coller · main.js");
+    await tick();
+    check(calls.some(([r, body]) => r === route && body.name === "repo/nested/main.js" &&
+      (body.copyFrom || body.from) === "repo/main.js"), "Wrong explorer transfer " + action);
+  }
+  rightClick($("files"));
+  check(!options().some(o => label(o).startsWith("Coller")), "Cut still pending");
+  pick("Tout replier");
+  await tick();
+  check(get(".tree-row[data-path='repo/nested']").getAttribute("aria-expanded") === "false", "Folder still open");
   checks.push("explorer and submenus");
 
   $("file-tabs").focus();
@@ -487,5 +511,43 @@ async function run() {
     terminal.removeTerminal(record);
   }
   checks.push("English, themes, xterm, and Nano");
+  const members = [{ agent: "codex", id: "one" }, { agent: "claude", id: "two" }];
+  const [from, to] = members.map(({ agent, id }) => JSON.stringify([agent, id]));
+  localStorage.setItem("vslight.linkedThreads:relay-test", JSON.stringify([{ id: "test", name: "Test", members, notes: [],
+    exchange: { paused: "user", timers: {}, journal: [], ready: [from, to],
+      queue: [{ id: "held", kind: "relay", text: "Repeat", repeatHeld: true, from, to, at: Date.now() }] } }]));
+  let decisionTest = false;
+  const decisions = Array.from({ length: 5 }, (_, i) => ({ id: "question-" + i, from: to, question: "Review " + i }));
+  decisions.push({ id: "closed", from: to, question: "Done", answer: "Yes" },
+    ...[1, 2].map(i => ({ id: "close-" + i, from: to, question: "Close " + i, closeTarget: from, closeAlias: "FIL-1" })));
+  const decisionGroup = { id: "pending", name: "Pending", members, notes: [], coordinator: to,
+    exchange: { decisions, paused: "user", timers: {}, journal: [], queue: [], ready: [from, to] } };
+  const panel = linkedThreads({
+    api: async (route, body) => {
+      check(route === "threads/store" && body.operation === "read", "Unexpected decision write");
+      await tick();
+      return { revision: 1, groups: [decisionGroup, { id: "other", name: "Other", members: [], notes: [] }] };
+    },
+    scope: () => decisionTest ? JSON.stringify(["test", ""]) : "relay-test", current: noop, available: () => [],
+    name: id => id, enabled: () => decisionTest, titlesChanged: noop, coordinatorPanes: () => [], report: error => { throw error; } });
+  $("linked-threads").hidden = false;
+  panel.render();
+  check(!$("thread-held").hidden && $("thread-held").textContent.includes("(1)"), "Held relay count");
+  get('[data-thread-view="members"]').click();
+  check($("thread-limit").value === "60", "Relay limit default");
+  $("thread-held").click();
+  check(get("#thread-messages .relay-held").textContent.includes("FIL-2"), "Missing held relay recipient");
+  checks.push("held relay indicator and group limit");
+  decisionTest = true;
+  document.activeElement?.blur();
+  await panel.show();
+  check($("agent-threads").dataset.pendingWorkers === "7", "Missing pending decision badge");
+  check($("thread-group").value === "pending", "Expected group with pending questions");
+  check(get('[data-thread-view="decisions"]').getAttribute("aria-pressed") === "true", "Decision view not selected");
+  const cards = [...$("thread-messages").querySelectorAll("[data-decision]")];
+  check(cards.length === 8 && cards.slice(0, 5).every(card => card.querySelector("textarea")), "Five questions must appear first");
+  check(cards[5].dataset.decision.startsWith("close-") && cards[7].dataset.decision === "closed", "Closure and history order");
+  decisionTest = false;
+  checks.push("pending decisions without coordinator tab after asynchronous load");
   return checks;
 }

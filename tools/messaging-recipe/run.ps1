@@ -13,6 +13,8 @@ try {
     Get-ChildItem -LiteralPath 'src-tauri' | Where-Object Name -ne 'target' | Copy-Item -Destination $tauri -Recurse
     Copy-Item -LiteralPath 'dist' -Destination $copy -Recurse
     Copy-Item -LiteralPath 'tools/zcode-refresh.cjs','tools/zcode-standalone.patch' -Destination (Join-Path $copy 'tools')
+    $claude = New-Item -ItemType Directory -Path (Join-Path $copy 'tools/claude-acp')
+    Copy-Item -LiteralPath 'tools/claude-acp/package.json','tools/claude-acp/package-lock.json' -Destination $claude.FullName
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mailbox.rs') -Destination (Join-Path $tauri 'src/recipe_mailbox.rs')
     @'
 
@@ -22,20 +24,12 @@ path = "src/main.rs"
 '@ | Add-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $tauri 'Cargo.toml')
     $entry = Join-Path $tauri 'src/main.rs'
     $source = (Get-Content -Raw -LiteralPath $entry).Replace('mod acp;', "mod recipe_mailbox;`nmod acp;")
-    $builder = 'if let Err\(error\) = builder\.build\(\) \{\s*self\.windows\.lock\(\)\.unwrap\(\)\.remove\(&label\);\s*return Err\(detail\(error\)\);\s*\}'
+    $builder = 'if let Err\(error\) = builder\.build\(\) \{'
     $dispatch = '(?m)^        let window_state = self\s*\r?\n            \.windows'
     if ([regex]::Matches($source, $builder).Count -ne 1 -or [regex]::Matches($source, $dispatch).Count -ne 1) {
         throw "Points d'instrumentation Tauri introuvables dans la copie."
     }
-    $source = [regex]::Replace($source, $builder, @'
-match builder.build() {
-            Ok(window) => recipe_mailbox::launch(window),
-            Err(error) => {
-                self.windows.lock().unwrap().remove(&label);
-                return Err(detail(error));
-            }
-        }
-'@)
+    $source = [regex]::Replace($source, $builder, 'if let Err(error) = builder.build().map(recipe_mailbox::launch) {')
     $source = [regex]::Replace($source, $dispatch, @'
         if route == "recipe/result" { return recipe_mailbox::result(&window, body); }
         let window_state = self

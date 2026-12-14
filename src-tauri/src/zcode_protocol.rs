@@ -431,7 +431,7 @@ impl Acp {
                 if parts.is_empty()
                     && let Some(text) = payload["response"].as_str().filter(|text| !text.is_empty())
                 {
-                    let text = &text[..text.floor_char_boundary(64_000)];
+                    let text = &text[..text.floor_char_boundary(96_000)];
                     self.event("text", json!({"role":"agent_message_chunk","text":text}));
                     parts.push(text.to_owned());
                 }

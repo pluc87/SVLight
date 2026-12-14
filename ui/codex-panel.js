@@ -4,6 +4,7 @@ import { cachedSessions, rememberSessions } from "./session-cache.js";
 import { createSessionStrip, setAgentToggle, setHistoryVisible } from "./session-strip.js";
 import { approvalCard } from "./approval-card.js";
 import { codexRecovery } from "./codex-recovery.js";
+import { requireEffort } from "./worker-settings.js";
 import { rememberThreadPermission, threadPermission } from "./thread-permissions.js";
 import { agentConnection } from "./agent-connection.js";
 import { agentClipboard } from "./agent-clipboard.js";
@@ -132,6 +133,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
   }
   let threadModel;
   let catalog = [];
+  let catalogReady;
   let turnsCursor;
   let historyNotice;
   let historyState;
@@ -895,7 +897,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
 
   async function prepareConversation(result, focus) {
     const generation = codexGeneration;
-    loadCatalog(generation).catch(report);
+    catalogReady = loadCatalog(generation).catch(report);
     const saved = preferredThread || result.saved;
     const manual = resumeRequested;
     resumeRequested = false;
@@ -1124,7 +1126,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     input.focus();
   }
   return { get enabled() { return codexEnabled; }, get current() { return currentThread; }, get title() { return codexSessions.title; }, get sessions() { return codexSessions; }, busy, setCodex, openSession, receive: receiveCodex, message, addContext, deliver, restoreScroll: scrolling.restore,
-    async startTab(id, { archived = false, title, prepare = false, initialMode, restore = false } = {}) {
+    async startTab(id, { archived = false, title, prepare = false, initialMode, initialEffort, restore = false } = {}) {
       if (restore && id) {
         if (recovery.blocked(id)) throw Error(t("Reprends ce fil manuellement depuis l’historique."));
         preferredThread = id;
@@ -1136,6 +1138,14 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
           await preparing;
           if (!codexEnabled || currentThread) throw Error(t("Impossible d’ouvrir ce fil."));
           const generation = codexGeneration;
+          if (initialEffort) {
+            await catalogReady;
+            if (generation !== codexGeneration) throw Error(t("Codex a été arrêté."));
+            const selector = $("codex-effort");
+            requireEffort(Array.from(selector.options, option => option.value), initialEffort, t);
+            selector.value = initialEffort;
+            renderCodexSettingsLabel();
+          }
           const thread = await api("codex/prepare-thread", { title });
           if (generation !== codexGeneration) throw Error(t("Codex a été arrêté."));
           currentThread = thread.id;

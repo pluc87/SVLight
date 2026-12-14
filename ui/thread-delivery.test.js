@@ -1,7 +1,11 @@
 import { test } from "node:test";
+import { configureEffort, requireEffort } from "./worker-settings.js";
+import { assistantReplies } from "./agent-replies.js";
 import assert from "node:assert/strict";
 import { migrateGroups, pendingCount, pruneJournal, recoverAttempts, rollbackGroups } from "./thread-delivery.js";
-import { answerDecision, createThreadExchange, memberKey, pairKey, relayMissionReview, retryDelivery } from "./thread-exchange.js";
+import { answerDecision, automaticWorkerRequests, createThreadExchange, launchWorker, memberKey, pairKey,
+  parseLinkedReply, relayBlockedUntil, relayHourlyLimit, relayMissionReview, repeatedRelay, resolveHeldRelay,
+  retryDelivery, threadPrompt, workerNames } from "./thread-exchange.js";
 import { threadStore } from "./thread-store.js";
 import { beforeLinkedSubmission, linkedAvailability } from "./thread-availability.js";
 import { acpPromptReceipt, codexPromptReceipt, deferredCodexHistory, linkedMessageMarker, matchesLiveReceipt, zcodePromptReceipt } from "./thread-receipts.js";
@@ -11,6 +15,47 @@ const target = { agent: "vibe", id: "target", alias: "FIL-2" };
 const to = memberKey(target);
 const from = memberKey(sender);
 const job = { id: "message", from, to, kind: "relay", text: "Progression", at: 1 };
+
+for (const provider of ["codex", "claude", "vibe", "opencode", "zcode"]) {
+  test(provider + " allows one automatic worker and optional effort", () => {
+    const { workers } = parseLinkedReply("COULOIR " + provider.toUpperCase() + ": Relire le dossier", [], to);
+    assert.deepEqual(workers, [{ provider, worker: "Relire le dossier" }]);
+    assert.ok(Object.hasOwn(workerNames, provider));
+    const request = { id: "new", provider, from: to, text: workers[0].worker };
+    const state = group({ workers: [request, { ...request, id: "another" }] });
+    assert.deepEqual(automaticWorkerRequests(state), [request]);
+    assert.deepEqual(automaticWorkerRequests({ ...state, taskCoordinator: null }), []);
+    assert.match(threadPrompt(state, job, member => member.agent), new RegExp("COULOIR " + provider.toUpperCase() + ":"));
+    const parsed = parseLinkedReply("COULOIR " + provider + " HIGH: Relire le dossier", [], to);
+    assert.deepEqual(parsed.workers, [{ provider, worker: "Relire le dossier", effort: "high" }]);
+    request.autoError = "unavailable";
+    assert.deepEqual(automaticWorkerRequests(state), []);
+    const member = { agent: provider, id: "fresh" };
+    launchWorker(state, request.id, member);
+    assert.deepEqual(automaticWorkerRequests(state), []);
+    assert.equal(state.exchange.queue.length, 1);
+    assert.equal(state.exchange.queue[0].to, memberKey(member));
+    assert.throws(() => launchWorker(state, request.id, member));
+  });
+}
+
+test("worker effort must be advertised and confirmed before dispatch", async () => {
+  const t = text => text;
+  const option = { id: "custom", category: "thought_level", currentValue: "low",
+    options: [{ options: [{ value: "low" }, { value: "high" }] }] };
+  const configured = [{ ...option, currentValue: "high" }];
+  const result = await configureEffort([option], "high", async params => {
+    assert.deepEqual(params, { id: "custom", value: "high" });
+    return { configOptions: configured };
+  }, t);
+  assert.equal(result, configured);
+  assert.equal(await configureEffort(configured, "high", assert.fail, t), configured);
+  await assert.rejects(configureEffort([], "high", assert.fail, t), /indisponible/);
+  await assert.rejects(configureEffort([option], "max", assert.fail, t), /indisponible/);
+  await assert.rejects(configureEffort([option], "high", async () => ({ configOptions: [option] }), t), /confirmé/);
+  assert.throws(() => requireEffort(["low", "medium"], "high", t), /indisponible/);
+  assert.deepEqual(parseLinkedReply("COULOIR CLAUDE unknown: Test", [], to).workers, []);
+});
 
 function group(exchange = {}) {
   return { id: "fixture", name: "Fixture", notes: [], coordinator: to, taskCoordinator: to,
@@ -125,6 +170,49 @@ test("la migration redémarre depuis la sauvegarde exacte si la première écrit
   assert.equal(storage.get(scope + ":before-rust"), original);
 });
 
+test("long reports keep both ends and oversized relays fail without partial delivery", async t => {
+  fakeWindow(t);
+  const fixture = group();
+  const exchange = createThreadExchange({ key: () => "fixture", read: () => [fixture],
+    refresh: async () => {}, mutate: async (_scope, _id, change) => change(fixture),
+    enabled: () => true, label: member => member.alias, changed() {} });
+  const parts = assistantReplies();
+  const report = "Début\n" + "é".repeat(28_000) + "x".repeat(6_000) + "\nFin";
+  parts.update("a", "RELAIS FIL-2: ");
+  parts.update("a", report + "\nFIN RELAIS", true);
+  await exchange.receive(sender, parts.values());
+  assert.equal(fixture.exchange.queue.length, 1);
+  assert.equal(fixture.exchange.queue[0].text, report);
+  assert.ok(threadPrompt(fixture, fixture.exchange.queue[0], member => member.alias).includes(JSON.stringify(report)));
+  await assert.rejects(exchange.receive(sender, "RELAIS FIL-2: " + "é".repeat(32_000)), /64 000/);
+  await assert.rejects(exchange.receive(sender, "RELAIS FIL-2: \nFIN RELAIS"), /vide/);
+  assert.equal(fixture.exchange.queue.length, 1);
+});
+
+test("neuf demandes distinctes restent visibles au coordinateur jusqu’à leur liaison", async t => {
+  fakeWindow(t);
+  const fixture = group();
+  fixture.members = [target];
+  fixture.exchange.ready = [to];
+  const exchange = createThreadExchange({ key: () => "fixture", read: () => [fixture],
+    refresh: async () => {}, mutate: async (_scope, _id, change) => change(fixture),
+    enabled: () => true, label: member => member.alias, changed() {},
+  });
+  const reply = Array.from({ length: 9 }, (_, i) => "COULOIR CODEX: Mission " + (i + 1)).join("\n");
+  await exchange.receive(target, reply);
+  await exchange.receive(target, reply);
+  assert.equal(fixture.exchange.workers.length, 9);
+  const prompt = () => threadPrompt(fixture, job, member => member.agent);
+  assert.match(prompt(), /Mission 9/);
+  assert.match(prompt(), /Une réponse à une question LUC ne crée aucun couloir/);
+  for (const [i, request] of fixture.exchange.workers.entries()) {
+    launchWorker(fixture, request.id, { agent: "codex", id: "worker-" + i });
+  }
+  assert.equal(fixture.members.length, 10);
+  assert.equal(fixture.exchange.queue.filter(task => task.kind === "task").length, 9);
+  assert.doesNotMatch(prompt(), /Mission 9/);
+});
+
 test("une réponse de tour rejouée ne crée qu’un seul relais, même si le premier a quitté la file", async () => {
   const fixture = group();
   const exchange = createThreadExchange({ key: () => "fixture", read: () => [fixture],
@@ -202,6 +290,81 @@ test("une authentification refusée avant envoi conserve la file et exige une re
   assert.equal(fixture.exchange.journal.length, 0);
 });
 
+test("l’ancien plafond de huit ne retient plus les cinq parties différentes", () => {
+  const now = Date.now();
+  const key = pairKey(from, to);
+  const parts = Array.from({ length: 5 }, (_, i) => ({ ...job, id: String(i), text: "Partie " + (i + 1) + "/5" }));
+  const fixture = group({ queue: parts, pairs: { [key]: { since: now, count: 8, until: now + 3_600_000 } } });
+  assert.equal(relayHourlyLimit(fixture), 60);
+  for (const part of parts) {
+    assert.equal(relayBlockedUntil(fixture, part, now), 0);
+    assert.equal(repeatedRelay(fixture.exchange, part, now), false);
+  }
+  fixture.relayHourlyLimit = 8;
+  assert.equal(relayBlockedUntil(fixture, { ...job, from: to, to: from }, now), now + 3_600_000);
+  assert.equal(relayBlockedUntil(fixture, job, now + 3_600_000), 0);
+  assert.equal(relayBlockedUntil(fixture, { ...job, kind: "task" }, now), 0);
+  resolveHeldRelay(fixture, "0", true);
+  assert.equal(relayBlockedUntil(fixture, parts[0], now), 0);
+  assert.ok(relayBlockedUntil(fixture, parts[1], now));
+  assert.equal(fixture.exchange.pairs[key].count, 8);
+  fixture.relayHourlyLimit = 501;
+  assert.equal(relayHourlyLimit(fixture), 60);
+});
+
+test("seule la troisième répétition dans le même sens requiert une décision", () => {
+  const now = Date.now();
+  const first = { ...job, id: "1", text: "Point   final", at: now - 20_000, phase: "completed" };
+  const next = { ...job, id: "3", text: "Point final" };
+  const fixture = group({ queue: [next], journal: [first] });
+  const ex = fixture.exchange;
+  assert.equal(repeatedRelay(ex, next, now), false);
+  ex.journal.push({ ...first, id: "2" });
+  assert.equal(repeatedRelay(ex, next, now), true);
+  assert.equal(repeatedRelay(ex, next, now + 600_000), false);
+  assert.equal(repeatedRelay(ex, { ...next, text: "Point final 2" }, now), false);
+  assert.equal(repeatedRelay(ex, { ...next, from: to, to: from }, now), false);
+  next.repeatHeld = true;
+  resolveHeldRelay(fixture, next.id, true);
+  assert.equal(repeatedRelay(ex, next, now), false);
+  ex.queue.push({ ...job, id: "cancel", repeatHeld: true });
+  resolveHeldRelay(fixture, "cancel", false);
+  assert.deepEqual(ex.queue, [next]);
+  assert.equal(ex.journal.at(-1).phase, "cancelled");
+});
+
+test("une autorisation ponctuelle distribue uniquement la partie choisie au plafond", async t => {
+  const timers = [];
+  fakeWindow(t, new Map(), run => timers.push(run));
+  const key = pairKey(from, to);
+  const parts = [1, 2, 3].map(i => ({ ...job, id: String(i), text: "Partie " + i + "/3" }));
+  const fixture = group({ queue: parts, pairs: { [key]: { since: Date.now(), count: 60 } } });
+  resolveHeldRelay(fixture, "2", true);
+  const finished = Promise.withResolvers();
+  const sent = [];
+  const exchange = createThreadExchange({ key: () => "fixture", read: () => [fixture],
+    refresh: async () => {}, mutate: async (_scope, _id, change) => change(fixture),
+    enabled: () => true, busy: () => false, dispatchKey: () => ({ panel: { running: true } }),
+    label: member => member.alias, failed: finished.reject,
+    changed() {
+      if (fixture.exchange.journal[0]?.phase === "completed") finished.resolve();
+    },
+    async deliver(member, text, _canStart, _active, accepted) {
+      sent.push(text);
+      accepted(acpPromptReceipt(member, { stopReason: "end_turn" }, member.id, "turn"));
+      return "Bien reçu";
+    },
+  });
+  exchange.wake();
+  await timers.shift()();
+  await finished.promise;
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /Partie 2\/3/);
+  assert.deepEqual(fixture.exchange.queue.map(item => item.id), ["1", "3"]);
+  assert.ok(fixture.exchange.queue.every(item => relayBlockedUntil(fixture, item)));
+  assert.equal(fixture.exchange.pairs[key].count, 61);
+});
+
 test("une paire en pause ne bloque pas une autre paire et le résultat reste inscrit pendant la pause", async (t) => {
   const timers = [];
   fakeWindow(t, new Map(), (run) => timers.push(run));
@@ -209,6 +372,7 @@ test("une paire en pause ne bloque pas une autre paire et le résultat reste ins
   const other = { ...job, id: "other", to: memberKey(third) };
   const fixture = group({ queue: [job, other],
     pairs: { [pairKey(from, to)]: { since: Date.now(), count: 8, until: Date.now() + 3_600_000 } } });
+  fixture.relayHourlyLimit = 8;
   fixture.members.push(third);
   const owner = { panel: { running: true } };
   const finished = Promise.withResolvers();

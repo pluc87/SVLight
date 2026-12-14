@@ -50,7 +50,15 @@ function prompt(id, params, reply) {
     // The test kills the app after acceptance and before this turn has a result.
     return;
   }
-  const textReply = "Résultat simulé";
+  if (text.includes("Identifiant de la décision : ")) {
+    log("decision", { ...details, decisionId: /Identifiant de la décision : (\S+)/.exec(text)?.[1],
+      questionBound: text.includes('Question d’origine de l’agent :\n"Question fictive 3 ?"'),
+      answerBound: text.includes('Décision émise par Luc :\n"Réponse fictive 3"') });
+  }
+  const textReply = details.messageId === "TEST-DECISIONS" ? [
+    ...Array.from({ length: 5 }, (_, i) => "LUC test-" + (i + 1) + ": Question fictive " + (i + 1) + " ?"),
+    "FERMER FIL-1: Premier fil fictif terminé.", "FERMER FIL-3: Second fil fictif terminé.",
+  ].join("\n") : "Résultat simulé";
   if (provider === "zcode") {
     zcodeEvent(turn, "turn.completed", { resultType: "success", response: textReply });
   } else {

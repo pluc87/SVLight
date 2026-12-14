@@ -49,6 +49,8 @@ export function queuedAgain(entry, block, now, retryAt, outcome) {
   const history = attemptId ? [...previousAttempts.slice(-7),
     { attemptId, phase: outcome ?? phase, at: lastEvent ?? at, turnId, block }] : previousAttempts;
   return { id, to, kind, from, text, decision, workerRequest, at: queuedAt ?? at,
+    ...(entry.repeatApproved && outcome === "not_submitted" && { repeatApproved: true }),
+    ...(entry.limitApproved && outcome === "not_submitted" && { limitApproved: true }),
     attempt, previousAttempts: history, block, lastEvent: now, retryAt };
 }
 
