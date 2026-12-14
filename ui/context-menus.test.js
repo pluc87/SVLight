@@ -522,11 +522,18 @@ async function run() {
     ...[1, 2].map(i => ({ id: "close-" + i, from: to, question: "Close " + i, closeTarget: from, closeAlias: "FIL-1" })));
   const decisionGroup = { id: "pending", name: "Pending", members, notes: [], coordinator: to,
     exchange: { decisions, paused: "user", timers: {}, journal: [], queue: [], ready: [from, to] } };
+  let mode = "main", writes = 0, closed = 0;
   const panel = linkedThreads({
+    closureMode: () => mode,
+    closeThread: () => { closed++; },
     api: async (route, body) => {
+      if (route === "threads/store" && body.operation === "commit") {
+        Object.assign(decisionGroup, structuredClone(body.groups.find(group => group.id === "pending")));
+        return { revision: 1 + ++writes };
+      }
       check(route === "threads/store" && body.operation === "read", "Unexpected decision write");
       await tick();
-      return { revision: 1, groups: [decisionGroup, { id: "other", name: "Other", members: [], notes: [] }] };
+      return { revision: 1 + writes, groups: [decisionGroup, { id: "other", name: "Other", members: [], notes: [] }] };
     },
     scope: () => decisionTest ? JSON.stringify(["test", ""]) : "relay-test", current: noop, available: () => [],
     name: id => id, enabled: () => decisionTest, titlesChanged: noop, coordinatorPanes: () => [], report: error => { throw error; } });
@@ -547,6 +554,24 @@ async function run() {
   const cards = [...$("thread-messages").querySelectorAll("[data-decision]")];
   check(cards.length === 8 && cards.slice(0, 5).every(card => card.querySelector("textarea")), "Five questions must appear first");
   check(cards[5].dataset.decision.startsWith("close-") && cards[7].dataset.decision === "closed", "Closure and history order");
+  const action = () => get('[data-decision="close-1"] button');
+  check(/Délier uniquement|Unlink only/.test(action().textContent), "Main thread must offer unlink only");
+  mode = "busy";
+  panel.render();
+  check(action().disabled, "Busy conversation must stay linked");
+  mode = "close";
+  panel.render();
+  check(/Fermer et délier|Close and unlink/.test(action().textContent), "Secondary conversation can close");
+  mode = "absent";
+  await action().onclick();
+  check(!writes && !closed, "Changed target must not close or unlink");
+  panel.render();
+  check(/Délier uniquement|Unlink only/.test(action().textContent), "Remote thread must offer unlink only");
+  mode = "main";
+  panel.render();
+  await action().onclick();
+  check(writes === 1 && !closed && decisionGroup.members.length === 1 && decisionGroup.members[0].id === "two", "Unlink without closing the service");
+  checks.push("main and remote unlink, busy and stale closure guards");
   decisionTest = false;
   checks.push("pending decisions without coordinator tab after asynchronous load");
   return checks;

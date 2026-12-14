@@ -1,6 +1,6 @@
 # SVLight
 
-[Installer SVLight 0.4.2 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.2/SVLight-0.4.2-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
+[Installer SVLight 0.4.3 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.3/SVLight-0.4.3-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
 
 **Un éditeur Windows pour coordonner plusieurs agents et relire le code qu’ils produisent.**
 
@@ -42,6 +42,10 @@ Dans le planning de l’exemple, l’import coupe la date après les minutes. Le
 Quand une décision attend ta réponse, clique sur **Décisions** dans la barre d’état, même si le panneau des agents est masqué. Le compteur reprend celui de **Fils liés** pour le dossier et le profil actifs. Il inclut les questions sans réponse, les demandes de fermeture et les tâches à valider. Le sélecteur affiche le nombre de décisions par groupe.
 
 Les questions apparaissent avant les demandes de fermeture, avec les huit premiers caractères de leur identifiant. **Vider** efface l’historique des décisions traitées après confirmation et conserve les demandes en attente.
+
+Dans un groupe coordonné, les questions ordinaires des agents vont au coordinateur. Il regroupe les arbitrages et transmet tes réponses aux fils concernés. Un agent peut exceptionnellement demander une **Confirmation personnelle** avec `LUC! sujet:` pour une action lourde qui exige ton accord explicite. Ta réponse revient directement à cet agent. Sans coordinateur, chaque agent peut te poser ses questions dans **Décisions**.
+
+Une demande de fermeture indique le fil visé et l’auteur de la proposition. **Délier uniquement** retire du groupe un fil principal ou absent de la fenêtre sans arrêter le service ni fermer un autre onglet. **Fermer et délier le fil** reste disponible pour un onglet secondaire local libre.
 
 Dans **Fils liés → Fils**, réglez le plafond du groupe de 1 à 500 relais par paire et par heure (60 par défaut, les deux sens confondus). Le compteur démarre au premier envoi de la paire. Les parties numérotées d’un rapport sont des messages distincts. Un troisième texte identique dans le même sens en dix minutes, détecté dans le journal récent, attend votre décision. **Relais retenus** ouvre le journal. Dépliez le message pour l’autoriser une fois ou l’annuler. Les autres messages peuvent continuer à circuler.
 

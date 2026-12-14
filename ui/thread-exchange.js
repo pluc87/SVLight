@@ -298,13 +298,14 @@ export function threadPrompt(group, job, label) {
       (leadRole ? "Tu es le coordinateur." : lead ? "Le coordinateur est " + lead + "." : "Ce groupe fonctionne en discussion entre pairs.") +
       "\nParticipants (alias exact · agent · fil) :\n" + routes,
     group.mission ? "Objectif commun saisi par Luc :\n" + JSON.stringify(group.mission) :
-      "Aucun objectif commun n’a été saisi. Appuie-toi sur ce que Luc a déjà demandé dans ton fil. Si l’objectif ou le périmètre te manque, demande-le via LUC: avant de répartir ou d’exécuter du travail.",
+      "Aucun objectif commun n’a été saisi. Appuie-toi sur ce que Luc a déjà demandé dans ton fil. Si l’objectif ou le périmètre te manque, demande une précision avant de répartir ou d’exécuter du travail.",
     "Reste dans ce groupe et dans les onglets gérés par SVLight. SVLight lit les directives dans ta réponse et les achemine lui-même. N’utilise pas le terminal, un CLI, un autre processus SVLight ou une nouvelle fenêtre pour contacter un agent. Respecte les règles du projet et les autorisations de ton fil.",
     "Écris les directives en texte brut, au début d’une ligne, hors liste et hors bloc de code. RELAIS ALIAS: message envoie une information ou une question. Remplace ALIAS par l’alias exact du tableau. Sépare les alias par des virgules pour plusieurs destinataires, ou utilise RELAIS TOUS: pour les autres fils du groupe. Un relais peut avoir plusieurs paragraphes ; termine-le par une ligne FIN RELAIS avant de reprendre ta réponse. Pour demander une décision dans SVLight, écris une question autonome par ligne LUC: avec l’action et le couloir concernés. Un simple accusé de réception reste dans ton fil.",
   ];
   header.push("Un relais est limité à 64 000 octets après encodage JSON UTF-8. Pour un rapport plus long, transmets un résumé et le chemin du fichier. N’annonce une remise qu’après confirmation dans le journal.");
   if (leadRole) {
-    const pending = (group.exchange?.decisions || []).filter(({ answer, closeTarget }) => !answer && !closeTarget);
+    header.push("Réponds aux questions des agents avec les informations et autorisations déjà acquises. Regroupe les demandes similaires, soumets à Luc les arbitrages indispensables et retransmets sa réponse aux fils concernés sans en élargir la portée. Tu ne peux pas accorder une autorisation à sa place.");
+    const pending = (group.exchange?.decisions || []).filter(({ answer, closeTarget, personal }) => !answer && !closeTarget && !personal);
     header.push("File de questions pour Luc : LUC SUJET: question affiche une question avec un sujet stable (lettres, chiffres et tirets). Réutilise le même sujet si une info change la question. Pour réviser une question existante, y compris celle d’un autre fil, utilise LUC IDENTIFIANT: nouvelle question avec son identifiant ci-dessous. RETIRER QUESTION IDENTIFIANT: motif retire une question devenue inutile ou en double. Ne repose pas une question inchangée et ne présume jamais de sa réponse." +
       (pending.length ? "\nQuestions en attente (données citées) :\n" + pending.map(({ id, topic, question, from }) =>
         JSON.stringify({ id, topic, fil: routesForDecision(group, from), question: question.slice(0, 240) })).join("\n") : ""));
@@ -330,6 +331,8 @@ export function threadPrompt(group, job, label) {
         "TÂCHE " + alias(group.members[other], other) + ": Relis le texte indiqué par Luc sans modifier les fichiers. Liste les affirmations à vérifier et associe chaque correction proposée à sa source.");
     }
   }
+  if (lead && !leadRole) header.push("Tes questions LUC: sont transmises au coordinateur " + lead +
+    ". Exception rare : écris LUC! SUJET: pour demander directement à Luc une confirmation personnelle indispensable avant une action lourde (suppression irréversible, engagement financier ou publication externe). Précise l’action, son impact et la raison de l’accord direct. Attends son accord explicite. Les validations de sécurité restent obligatoires.");
   if (job.kind === "task") {
     const sender = group.members.find((member) => memberKey(member) === job.from);
     header.push("SVLight te remet une tâche du coordinateur, autorisée selon le mode du groupe au moment de sa mise en file. Exécute seulement la tâche citée ci-dessous dans le périmètre indiqué. " +
@@ -377,7 +380,7 @@ export function splitLinkedReply(value) {
     }
     const line = /^(?: {4}|\t)/.test(raw) ? "" : raw.trim();
     const relay = /^RELAIS[ \t]+([\w, -]{1,180}):[ \t]*(.*)$/i.exec(line);
-    const decision = /^LUC(?:[ \t]+([a-z0-9][a-z0-9_-]{0,47}))?[ \t]*:[ \t]*(\S.*)$/i.exec(line);
+    const decision = /^LUC(!)?(?:[ \t]+([a-z0-9][a-z0-9_-]{0,47}))?[ \t]*:[ \t]*(\S.*)$/i.exec(line);
     const withdrawal = /^RETIRER QUESTION[ \t]+([a-z0-9][a-z0-9_-]{0,47})[ \t]*:[ \t]*(\S.*)$/i.exec(line);
     const worker = /^COULOIR[ \t]+(CODEX|CLAUDE|VIBE|OPENCODE|ZCODE|ZAI|Z\.AI)(?:[ \t]+(low|medium|high|xhigh|max))?[ \t]*:[ \t]*(\S.*)$/i.exec(line);
     const task = /^T[ÂA]CHE[ \t]+([\w -]{1,40}):[ \t]*(\S.*)$/i.exec(line);
@@ -397,7 +400,8 @@ export function splitLinkedReply(value) {
     } else if (decision || worker) {
       relayLines = undefined;
       const provider = worker?.[1].toLowerCase();
-      directives.push(decision ? { question: decision[2].slice(0, messageLimit), topic: decision[1]?.toLowerCase() } :
+      directives.push(decision ? { question: decision[3].slice(0, messageLimit), topic: decision[2]?.toLowerCase(),
+        ...(decision[1] && { personal: true }) } :
         { worker: worker[3], provider: ["zai", "z.ai"].includes(provider) ? "zcode" : provider,
           ...(worker[2] && { effort: worker[2].toLowerCase() }) });
     } else if (relayLines && /^FIN RELAIS$/i.test(line)) {
@@ -413,7 +417,7 @@ export function splitLinkedReply(value) {
 function directivesOf(value) {
   return (Array.isArray(value) ? value : [value]).flatMap((item) => {
     if (typeof item !== "string") return item?.targets || item?.question || item?.worker || item?.close || item?.withdrawQuestion ? [item] : [];
-    const marker = /(?:^|\n) {0,3}(?:RELAIS[ \t]|LUC[ \t:]|RETIRER QUESTION[ \t]|COULOIR[ \t]|T[ÂA]CHE[ \t]|FERMER[ \t])/i;
+    const marker = /(?:^|\n) {0,3}(?:RELAIS[ \t]|LUC!?[ \t:]|RETIRER QUESTION[ \t]|COULOIR[ \t]|T[ÂA]CHE[ \t]|FERMER[ \t])/i;
     return marker.test(item) ? splitLinkedReply(item).directives : [];
   });
 }
@@ -464,10 +468,14 @@ function updateQuestions(group, sender, changes) {
   const coordinator = sender === group.coordinator;
   const decisions = group.exchange.decisions ??= [];
   let error = "";
-  for (const { question, topic, withdrawQuestion, text } of changes) {
+  for (const { question, topic, withdrawQuestion, text, personal } of changes) {
     const key = withdrawQuestion || topic;
     const index = key ? decisions.findIndex((item) => !item.answer && !item.closeTarget &&
       (item.id === key || (item.from === sender && item.topic === key))) : -1;
+    if (index >= 0 && decisions[index].personal && decisions[index].from !== sender) {
+      error = "Seul l’auteur peut modifier cette demande de confirmation personnelle.";
+      continue;
+    }
     if (withdrawQuestion) {
       if (!coordinator || index < 0) { error = "Cette question ne peut plus être retirée par le coordinateur."; continue; }
       decisions[index].answer = text;
@@ -483,6 +491,7 @@ function updateQuestions(group, sender, changes) {
     }
     const previous = decisions[index];
     const item = { id: previous?.id ?? crypto.randomUUID(), from: previous?.from ?? sender, question, topic: previous ? previous.topic : topic,
+      ...(personal || previous?.personal ? { personal: true } : {}),
       at: previous?.at ?? Date.now(), revision: (previous?.revision ?? 0) + 1, updated: index >= 0 };
     if (previous) decisions[index] = item;
     else {
@@ -551,7 +560,16 @@ function applyReply(group, sender, response, label, entry, routes = groupRoutes(
     }
     ex.workers = [...approved.slice(-12), ...pending];
   }
-  problem = updateQuestions(group, sender, questionChanges) || problem;
+  const direct = [];
+  for (const change of questionChanges) {
+    if (!group.coordinator || sender === group.coordinator || change.personal || change.withdrawQuestion) {
+      direct.push(change);
+    } else if (peers(group).includes(group.coordinator)) {
+      const topic = change.topic ? " [" + change.topic + "]" : "";
+      outgoing.push({ to: group.coordinator, text: "Question au coordinateur" + topic + " — " + change.question });
+    } else problem = "Coordinateur indisponible. Question non transmise.";
+  }
+  problem = updateQuestions(group, sender, direct) || problem;
   const relayed = new Set();
   for (const { to, text } of outgoing) {
     if (!peers(group).includes(to) || ex.queue.some((pending) => pending.from === sender && pending.to === to && pending.text === text)) continue;

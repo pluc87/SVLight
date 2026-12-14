@@ -918,16 +918,15 @@ const threadPanel = linkedThreads({
   allowAutomaticWorkers: () => resumeWorkers || agentTabs.activity().active > 0,
   api, scope: sessionScope, current: currentConversation, open: openLinkedConversation,
   titlesChanged: () => { for (const agent of Object.keys(agentNames)) agentTabs.render(agent); },
+  closureMode(member) {
+    const entry = agentTabs.find(member.agent, member.id);
+    if (!entry || entry.worktree) return "absent";
+    if (agentTabs.closeBlocked(entry)) return "busy";
+    return entry.id === null ? "main" : "close";
+  },
   async closeThread(member) {
     const entry = agentTabs.find(member.agent, member.id);
-    if (!entry || entry.worktree) {
-      const locks = await navigator.locks?.query();
-      if (participants.elsewhere(member, new Set(locks?.held.map(({ name }) => name)), "vslight.linkedThreads:" + sessionScope())) {
-        throw Error(t("Ce fil est déjà ouvert dans une autre fenêtre. Ferme-le là-bas, puis réessaie ici."));
-      }
-      await savedConversations.forget(member);
-      return;
-    }
+    if (!entry || entry.worktree || entry.id === null) throw Error(t("Cette décision n’est plus disponible."));
     if (agentTabs.busy(entry)) throw Error(t("Attends la fin du tour avant de fermer ce fil."));
     await agentTabs.close(member.agent, entry);
   },

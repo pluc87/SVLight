@@ -47,7 +47,7 @@ export async function formatRelayReply(node, text, root, open, replay) {
   for (const item of directives) {
     const title = item.withdrawQuestion ? t("Retrait d’une question") : item.close ? t("Fermeture demandée pour") + " " + item.close : item.assignee ? t("Tâche proposée pour") + " " + item.assignee :
       item.worker ? (!item.provider || item.provider === "codex" ? t("Couloir Codex demandé") :
-        t("Couloir demandé") + " · " + workerNames[item.provider]) : item.question ? t("Question pour Luc") :
+        t("Couloir demandé") + " · " + workerNames[item.provider]) : item.question ? t(item.personal ? "Confirmation personnelle" : "Question soumise") :
       t("Relais demandé vers") + " " + item.targets;
     const problem = item.targets && relayProblem(item.text);
     const card = details(problem ? t(problem) + " · " + item.targets : title,

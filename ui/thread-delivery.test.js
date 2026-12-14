@@ -189,6 +189,34 @@ test("long reports keep both ends and oversized relays fail without partial deli
   assert.equal(fixture.exchange.queue.length, 1);
 });
 
+test("questions ordinaires au coordinateur, confirmation personnelle à l’auteur et questions entre pairs", async t => {
+  fakeWindow(t);
+  const fixture = group();
+  const exchange = createThreadExchange({ key: () => "fixture", read: () => [fixture],
+    refresh: async () => {}, mutate: async (_scope, _id, change) => change(fixture),
+    enabled: () => true, label: member => member.alias, changed() {},
+  });
+  await exchange.receive(sender, "LUC format: Quel format ?");
+  await exchange.receive(sender, "LUC format: Quel format ?");
+  assert.equal(fixture.exchange.decisions?.length || 0, 0);
+  const [relay] = fixture.exchange.queue;
+  assert.deepEqual([fixture.exchange.queue.length, relay.kind, relay.from, relay.to], [1, "relay", from, to]);
+  assert.match(relay.text, /Quel format/);
+  await exchange.receive(sender, "LUC! publication: Publication externe irréversible, confirmes-tu ?");
+  const [personal] = fixture.exchange.decisions;
+  assert.equal(personal.personal, true);
+  assert.doesNotMatch(threadPrompt(fixture, job, m => m.agent), /Publication externe irréversible/);
+  await assert.rejects(exchange.receive(target, "RETIRER QUESTION " + personal.id + ": Sans objet"), /auteur/);
+  assert.equal(personal.answer, undefined);
+  answerDecision(fixture, personal.id, "Non", personal);
+  assert.equal(fixture.exchange.queue.at(-1).to, from);
+  await exchange.receive(target, "LUC: Question regroupée ?");
+  assert.equal(fixture.exchange.decisions.at(-1).from, to);
+  delete fixture.coordinator;
+  await exchange.receive(sender, "LUC: Entre pairs ?");
+  assert.equal(fixture.exchange.decisions.at(-1).question, "Entre pairs ?");
+});
+
 test("neuf demandes distinctes restent visibles au coordinateur jusqu’à leur liaison", async t => {
   fakeWindow(t);
   const fixture = group();

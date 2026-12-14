@@ -185,9 +185,13 @@ export function conversationTabs({ api, reveal, changed, activityChanged, mounte
     return Boolean(approval && !approval.hidden && approval.querySelector(".pending-approval"));
   }
 
+  function closeBlocked(entry) {
+    return entry.closing || busy(entry) || pendingApproval(entry);
+  }
+
   function closeBlock(entry) {
     if (entry.id === null) return mainCloseLabel();
-    if (entry.closing || busy(entry) || pendingApproval(entry)) return busyCloseLabel();
+    if (closeBlocked(entry)) return busyCloseLabel();
     return "";
   }
 
@@ -295,7 +299,7 @@ export function conversationTabs({ api, reveal, changed, activityChanged, mounte
   }
 
   return {
-    register, open, busy,
+    register, open, busy, closeBlocked,
     activity() {
       let active = 0;
       let waiting = 0;

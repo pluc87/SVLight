@@ -8,7 +8,7 @@ import { codexHistoryEvent, deferredCodexHistory } from "./thread-receipts.js";
 const $ = (id) => document.getElementById(id);
 const pageSize = 40;
 
-export function linkedThreads({ api, scope, current, available, open, openWorker, closeThread, titlesChanged, name, enabled, allowAutomaticWorkers, deliver, busy, dispatchKey, coordinatorPanes, report }) {
+export function linkedThreads({ api, scope, current, available, open, openWorker, closureMode, closeThread, titlesChanged, name, enabled, allowAutomaticWorkers, deliver, busy, dispatchKey, coordinatorPanes, report }) {
   let selected;
   let view = "journal";
   let creating = false;
@@ -380,6 +380,28 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     list.scrollTop = scroll;
   }
 
+  function closureState(group, item) {
+    const id = item?.closeTarget;
+    const target = group?.members.find(member => memberKey(member) === id);
+    if (!target || item.answer || item.from !== group.coordinator || id === group.coordinator) {
+      return { blocked: true, reason: "Cette décision n’est plus disponible." };
+    }
+    const ex = group.exchange;
+    const mode = closureMode(target);
+    const involves = job => job.to === id || job.from === id;
+    const active = new Set(Array.isArray(ex.inFlight) ? ex.inFlight : [ex.inFlight]);
+    if (ex.queue.some(job => job.kind !== "intro" && involves(job)) ||
+        ex.journal.some(job => active.has(job.id) && involves(job)) ||
+        ex.decisions.some(entry => !entry.answer && entry.from === id) || ex.timers[id] ||
+        ex.workers?.some(request => !request.worker && request.to === id)) {
+      return { target, mode, blocked: true, reason: "Ce fil a encore un relais, une question ou une relance en attente." };
+    }
+    if (mode === "busy") return { target, mode, blocked: true, reason: "Un tour ou une autorisation est en cours sur ce fil." };
+    if (mode === "main") return { target, mode, reason: "Fil principal. Le délier le retire du groupe et laisse son service ouvert." };
+    if (mode === "absent") return { target, mode, reason: "Ce fil n’est pas ouvert ici. Le délier ne ferme aucune autre fenêtre." };
+    return { target, mode };
+  }
+
   function renderDecisions(group) {
     const list = $("thread-messages");
     if (list.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA") return;
@@ -465,7 +487,10 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
       if (!member) continue;
       const card = node("div", "", "linked-note");
       card.dataset.decision = decision.id;
-      card.append(node("strong", [member.alias, decision.id.slice(0, 8), label(member)].filter(Boolean).join(" · ")),
+      const target = group.members.find(entry => memberKey(entry) === decision.closeTarget);
+      const heading = decision.closeTarget ? [target?.alias || decision.closeAlias, target && label(target), t("Demande de") + " " + member.alias] :
+        [decision.personal && t("Confirmation personnelle"), member.alias, label(member)];
+      card.append(node("strong", [...heading, decision.id.slice(0, 8)].filter(Boolean).join(" · ")),
         node("p", decision.question));
       if (decision.updated) card.append(node("small", t("Question mise à jour"), "linked-meta"));
       if (decision.answer) {
@@ -476,24 +501,22 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
             mutate(key(), group.id, (entry) => answerDecision(entry, decision.id, decision.answer, decision)), onError)));
         }
       } else if (decision.closeTarget) {
-        const close = button(t("Fermer et délier le fil") + " · " + decision.closeAlias, () => edit(() => mutate(key(), group.id, async (live) => {
+        const state = closureState(group, decision);
+        const unlinkOnly = state.mode === "main" || state.mode === "absent";
+        const title = unlinkOnly ? "Délier uniquement" : "Fermer et délier le fil";
+        const alias = state.target?.alias || decision.closeAlias;
+        if (state.reason) card.append(node("p", t(state.reason), "linked-meta"));
+        const close = button(t(title) + " · " + alias, () => edit(() => mutate(key(), group.id, async (live) => {
           const item = live?.exchange?.decisions?.find(({ id }) => id === decision.id);
-          const target = live?.members.find((entry) => memberKey(entry) === item?.closeTarget);
-          if (!enabled() || !item || item.answer || item.from !== live.coordinator || !target) throw Error(t("Cette décision n’est plus disponible."));
-          const exchange = live.exchange;
-          const id = item.closeTarget;
-          const inFlight = new Set(Array.isArray(exchange.inFlight) ? exchange.inFlight : [exchange.inFlight]);
-          const involves = (job) => job.to === id || job.from === id;
-          if (exchange.queue.some((job) => job.kind !== "intro" && involves(job)) ||
-              exchange.journal.some((job) => inFlight.has(job.id) && involves(job)) ||
-              exchange.decisions.some((entry) => !entry.answer && entry.from === id) || exchange.timers[id]) {
-            throw Error(t("Ce fil a encore un relais, une question ou une relance en attente."));
+          const next = closureState(live, item);
+          if (!enabled() || next.blocked || next.mode !== state.mode || item.closeTarget !== decision.closeTarget) {
+            throw Error(t(next.blocked ? next.reason : "Cette décision n’est plus disponible."));
           }
-          await closeThread(target);
-          unlink(live, id);
-          item.answer = "Fil fermé et délié.";
+          if (!unlinkOnly) await closeThread(next.target);
+          unlink(live, item.closeTarget);
+          item.answer = unlinkOnly ? "Fil délié sans fermeture." : "Fil fermé et délié.";
         }), onError));
-        close.disabled = !enabled();
+        close.disabled = !enabled() || state.blocked;
         card.append(close, button(t("Ignorer"), () => edit(() => mutate(key(), group.id, (live) => {
           const item = live?.exchange?.decisions.find(({ id }) => id === decision.id);
           if (item && !item.answer) item.answer = "Fermeture ignorée.";
@@ -578,6 +601,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
       const signature = JSON.stringify([document.documentElement.lang, pending.map(({ group, questions, proposals }) =>
         [group.id, group.name, group.exchange.paused, automaticTasks(group),
           automaticWorkerRequests(group).map(({ id }) => id), questions,
+          questions.filter(item => item.closeTarget).map(item => closureState(group, item).reason),
           proposals.map((request) => [request, workerDelivery(group, request)])])]);
       if (pane.signature === signature || pane.list.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA") continue;
       pane.signature = signature;
