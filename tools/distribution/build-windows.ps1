@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)] [string] $Binary,
     [Parameter(Mandatory)] [string] $OutputDirectory,
     [string] $Tag,
+    [switch] $SignUpdate,
     [string] $MakeNsis = 'makensis.exe'
 )
 
@@ -72,15 +73,12 @@ try {
 
 $options = @()
 $signing = 'unsigned'
-if ($env:SVLIGHT_UPDATE_CERT_SHA256 -or $env:SVLIGHT_UPDATE_BASE_URL) {
-    if ($env:SVLIGHT_UPDATE_BASE_URL -cnotmatch '^https://[^?#@\\]+$' -or
-        $env:SVLIGHT_UPDATE_CERT_SHA256 -notmatch '^[a-f0-9]{64}$') {
-        throw 'Adresse HTTPS et empreinte éditeur requises pour les mises à jour.'
-    }
-    $null = & (Join-Path $PSScriptRoot 'verify-windows-package.ps1') -Path (Join-Path $outputPath 'svlight.exe') `
-        -ExpectedSha256 (Get-FileHash -LiteralPath $binaryPath).Hash -PublisherCertificateSha256 $env:SVLIGHT_UPDATE_CERT_SHA256
+if ($SignUpdate) {
+    $payload = Join-Path $outputPath 'svlight.exe'
+    & (Join-Path $PSScriptRoot 'sign-update.ps1') -Path $payload
+    Set-Content -LiteralPath (Join-Path $outputPath 'version.txt') -Value $version -Encoding ascii
     $options += '/DUPDATER'
-    $signing = 'signed-application-unsigned-setup'
+    $signing = 'rsa3072-update-unsigned-setup'
 }
 & $compiler /V2 /WX /NOCD @options "/DPACKAGE_DIR=$outputPath" "/DVERSION=$version" "/DAPP_ICON=$(Join-Path $root 'src-tauri/icons/icon.ico')" (Join-Path $PSScriptRoot 'installer.nsi')
 if ($LASTEXITCODE -ne 0) { throw "La compilation de l'installateur NSIS a échoué." }

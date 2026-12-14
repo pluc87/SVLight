@@ -13,10 +13,30 @@ if ($env:SVU_MODE -eq 'check') {
     $client.DefaultRequestHeaders.UserAgent.ParseAdd('SVLight-Updater/1')
     $client.MaxResponseContentBufferSize = 128
     $origin = $env:SVU_BASE.TrimEnd('/')
-    $version = $client.GetStringAsync("$origin/version.txt").GetAwaiter().GetResult().Trim()
+    # GitHub resolves latest to a tag and then to a short-lived asset URL.
+    function Get-Asset([string]$name) {
+        $url = [uri]"$origin/$name"
+        for ($i=0; $i -lt 4; $i++) {
+            $r = $client.GetAsync($url,[Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            if ([int]$r.StatusCode -eq 200) { return $r }
+            try {
+                if ([int]$r.StatusCode -notin 301,302,303,307,308 -or !$r.Headers.Location) { throw 'download' }
+                $url = [uri]::new($url,$r.Headers.Location)
+                if ($url.Scheme -ne 'https' -or $url.UserInfo -or !$url.IsDefaultPort -or
+                    $origin -cne 'https://github.com/pluc87/SVLight/releases/latest/download' -or
+                    $url.Host -notin 'github.com','release-assets.githubusercontent.com','objects.githubusercontent.com') { throw 'redirect' }
+            } finally { $r.Dispose() }
+        }
+        throw 'redirect limit'
+    }
+    $meta = Get-Asset 'version.txt'
+    try {
+        $meta.Content.LoadIntoBufferAsync(128).GetAwaiter().GetResult() | Out-Null
+        $version = $meta.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim()
+    } finally { $meta.Dispose() }
     if ($version -notmatch '\A(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}\z') { throw 'version' }
     if ([version]$version -le [version]$env:SVU_CURRENT -or $version -eq $env:SVU_LATER) { exit 0 }
-    $response = $client.GetAsync("$origin/$version/svlight.exe",[Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+    $response = Get-Asset 'svlight.exe'
     if (-not $response.IsSuccessStatusCode -or $response.Content.Headers.ContentLength -gt $limit) { throw 'download' }
     $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
     $output = [IO.File]::Open($path,'CreateNew','Write','None')
@@ -32,11 +52,27 @@ if ($env:SVU_MODE -eq 'check') {
 $file = [IO.File]::Open($path,'Open','Read','Read')
 try {
     if ($file.Length -gt $limit) { throw 'size' }
-    $signature = Get-AuthenticodeSignature -LiteralPath $path
-    if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or -not $signature.TimeStamperCertificate) { throw 'signature' }
+    # The last 384 bytes are an RSA-3072 signature over the entire PE payload.
+    $remaining = $file.Length - 384
+    if ($remaining -le 0) { throw 'size' }
     $sha = [Security.Cryptography.SHA256]::Create()
-    $signer = [BitConverter]::ToString($sha.ComputeHash($signature.SignerCertificate.RawData)).Replace('-','')
-    if ($signer -ine $env:SVU_PIN) { throw 'publisher' }
+    $buf = [byte[]]::new(65536)
+    while ($remaining -gt 0) {
+        $n = $file.Read($buf,0,[Math]::Min([long]$buf.Length,$remaining))
+        if (!$n) { throw 'truncated' }
+        $null = $sha.TransformBlock($buf,0,$n,$buf,0)
+        $remaining -= $n
+    }
+    $null = $sha.TransformFinalBlock($buf,0,0)
+    $signature = [byte[]]::new(384)
+    if ($file.Read($signature,0,384) -ne 384) { throw 'signature' }
+    $params = [Security.Cryptography.RSAParameters]::new()
+    $params.Modulus = [Convert]::FromBase64String($env:SVU_KEY)
+    $params.Exponent = [byte[]](1,0,1)
+    $rsa = [Security.Cryptography.RSA]::Create()
+    $rsa.ImportParameters($params)
+    if (!$rsa.VerifyHash($sha.Hash,$signature,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw 'signature' }
+    $sha.Initialize()
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
     if ($info.ProductName -cne 'SVLight' -or ($version -and $version -cne $info.ProductVersion)) { throw 'product' }
     $reader = [IO.BinaryReader]::new($file)

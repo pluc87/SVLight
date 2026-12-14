@@ -17,21 +17,17 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const PIN: &str = match option_env!("SVLIGHT_UPDATE_CERT_SHA256") {
-    Some(v) => v,
-    None => "",
-};
+const KEY: &str = include_str!("update-public-key.txt");
 const BASE: &str = match option_env!("SVLIGHT_UPDATE_BASE_URL") {
     Some(v) => v,
-    None => "",
+    None => "https://github.com/pluc87/SVLight/releases/latest/download",
 };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHANNEL: &str = "SVLIGHT_UPDATE_SESSION";
 const PROBE: &str = "SVLIGHT_UPDATE_PROBE";
 
 fn configured() -> bool {
-    PIN.len() == 64
-        && PIN.bytes().all(|v| v.is_ascii_hexdigit())
+    KEY.trim().len() == 512
         && BASE.starts_with("https://")
         && BASE.len() > 8
         && !BASE.contains(['?', '#', '@', '\\'])
@@ -66,7 +62,7 @@ fn package(file: &Path, later: Option<&str>) -> io::Result<Option<Candidate>> {
         .current_dir(file.parent().unwrap())
         .env("SVU_MODE", if later.is_some() { "check" } else { "verify" })
         .env("SVU_FILE", file)
-        .env("SVU_PIN", PIN)
+        .env("SVU_KEY", KEY.trim())
         .env("SVU_BASE", BASE)
         .env("SVU_CURRENT", VERSION)
         .env("SVU_LATER", later.unwrap_or_default())

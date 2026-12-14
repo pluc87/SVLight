@@ -1,6 +1,6 @@
 # Mises à jour de SVLight sous Windows
 
-La version portable et les paquets non signés produits par le workflow manuel se mettent à jour manuellement. Aucun serveur de publication ni certificat de production n’est configuré dans ce dépôt. Les mises à jour des CLI restent indépendantes dans **Compte et profil**.
+La version portable et les paquets non signés produits par le workflow manuel se mettent à jour manuellement. L’édition installée avec le lanceur utilise GitHub Releases. La signature de mise à jour est indépendante d’Authenticode et ne supprime pas les avertissements SmartScreen. Les mises à jour des CLI restent indépendantes dans **Compte et profil**.
 
 ## Ce que voit l’utilisateur
 
@@ -12,19 +12,28 @@ Dans une édition installée avec le canal stable configuré, la première ouver
 
 ## Préparer une édition signée
 
-La fabrication de l’installateur est décrite dans [Distribution Windows](windows.md). Pour un canal de test privé, définir les deux variables **avant la compilation Rust** et les conserver pendant le conditionnement.
+Le canal par défaut est [la dernière version stable de SVLight](https://github.com/pluc87/SVLight/releases/latest). GitHub fournit le HTTPS. Aucune clé privée ni aucun jeton GitHub ne sont nécessaires côté utilisateur.
 
-| Variable | Contenu |
-| --- | --- |
-| `SVLIGHT_UPDATE_BASE_URL` | URL HTTPS fixe du dossier du canal stable, sans paramètres ni redirection |
-| `SVLIGHT_UPDATE_CERT_SHA256` | SHA-256 du certificat public Authenticode de l’éditeur au format DER, 64 chiffres hexadécimaux sans séparateurs |
+### Signature locale
 
-1. Compiler l’application x64, puis signer et horodater son exécutable avec le certificat choisi. Les clés privées restent dans le service de signature.
-2. Exécuter `tools/distribution/build-windows.ps1`. Avec ces variables, il vérifie le binaire avant d’inclure le lanceur. Signer et horodater aussi l’installateur final, puis recalculer les empreintes des fichiers signés.
-3. Publier le binaire signé sous `<version>/svlight.exe` puis publier `version.txt` contenant uniquement le numéro stable, par exemple `0.4.1`. Le serveur doit répondre directement. Le fichier texte sert seulement à la découverte. La version effective provient des ressources du binaire signé.
-4. Utiliser les raccourcis créés par l’installateur. Un démarrage direct de `svlight.exe` ou un profil isolé avec `VSLIGHT_DATA_DIR` ne déclenche pas la mise à jour automatique.
+La clé privée RSA 3072 est conservée dans le magasin personnel Windows du responsable des publications, sous `CN=SVLight OTA 2026`. Seul le module public en base64 figure dans `src-tauri/src/update-public-key.txt` (exposant 65537). Avant la première diffusion, sauvegarder la clé privée depuis **certmgr.msc → Personnel → Certificats → Toutes les tâches → Exporter** dans un PFX protégé par un mot de passe fort, hors du dépôt et hors ligne. Vérifier la restauration sur un poste de signature isolé. Si la clé est perdue, un nouvel installateur sera nécessaire. Ne jamais importer ce certificat dans les autorités racines.
 
-Le téléchargement est limité à 128 Mio et utilise le PowerShell système sans profil. Le contrôle exige un PE x64, le produit SVLight, une version stable strictement supérieure, une signature Authenticode valide et horodatée et le certificat prévu à la compilation. L’empreinte du fichier vérifié identifie l’offre affichée. Un changement de certificat ou de lanceur nécessite actuellement un nouvel installateur. Le canal ne gère ni métadonnées signées séparément ni rotation automatique de clé.
+Sur le poste de signature, avec PowerShell 7 et NSIS 3.11, partir du commit de publication vérifié. Compiler puis signer uniquement le binaire issu de cette compilation.
+
+```powershell
+npm.cmd run desktop:build
+if ($LASTEXITCODE) { throw 'Compilation échouée' }
+./tools/distribution/build-windows.ps1 -Binary src-tauri/target/release/svlight.exe -OutputDirectory .vslight-state/release -SignUpdate -MakeNsis "$env:LOCALAPPDATA/tauri/NSIS/makensis.exe"
+```
+
+Le dossier de sortie doit être neuf. Sans `-SignUpdate`, le workflow produit toujours un paquet d’essai manuel. Avec cette option le script signe la copie, contrôle la signature puis construit l’installateur avec lanceur. La signature RSA PKCS#1 v1.5 sur SHA-256 occupe les 384 derniers octets du fichier et couvre tous les octets précédents. Ne pas modifier le fichier après signature.
+
+### Mise en ligne et migration
+
+1. Préparer une release GitHub en brouillon sur le tag `vX.Y.Z` du commit vérifié. Joindre `version.txt`, `svlight.exe` signé, l’installateur et `SHA256SUMS.txt` du même dossier. Le premier installateur doit être obtenu auprès d’une source fiable. Sa signature Windows reste indépendante.
+2. Après validation, publier comme dernière version stable. Le client lit `version.txt` puis `svlight.exe` sous `https://github.com/pluc87/SVLight/releases/latest/download`. Les redirections sont limitées à GitHub et ses hôtes de fichiers HTTPS. Une incohérence entre deux publications bloque l’offre.
+3. Le numéro annoncé sert à la découverte. Le produit, la version strictement supérieure et l’architecture x64 sont contrôlés sur le fichier signé (128 Mio maximum). Le lanceur vérifie à nouveau les fichiers avant remplacement. Utiliser les raccourcis de l’installateur. Les anciennes installations sans lanceur nécessitent une installation manuelle initiale.
+4. Pour changer de domaine, compiler une version de transition avec `SVLIGHT_UPDATE_BASE_URL` pointant sur un répertoire HTTPS servant directement les deux mêmes fichiers. La signer avec la même clé et la publier sur GitHub. Conserver cette version sur GitHub pour les anciens clients. La nouvelle adresse prend effet au lancement suivant. Le changement de clé du lanceur nécessite une réinstallation.
 
 ## Fermeture et restauration
 

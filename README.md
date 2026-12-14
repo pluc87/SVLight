@@ -163,7 +163,7 @@ Ces médianes proviennent de six passages par éditeur, dans un ordre alterné, 
 
 Le [paquet Windows x64](docs/distribution/windows.md) s’installe pour l’utilisateur courant. Le menu Démarrer ouvre SVLight et le raccourci Bureau est facultatif. La désinstallation conserve les profils. Les builds portables et les paquets d’essai non signés se mettent à jour manuellement.
 
-Dans une édition configurée pour les [mises à jour signées](docs/distribution/updates.md), **Installer à la fermeture** attend que vous fermiez vos fenêtres. **Plus tard** masque la proposition pour cette version. Les CLI des agents se mettent à jour séparément depuis **Compte et profil**. Le dépôt ne fournit actuellement aucun canal public signé.
+Dans une édition configurée pour les [mises à jour signées](docs/distribution/updates.md), **Installer à la fermeture** attend que vous fermiez vos fenêtres. **Plus tard** masque la proposition pour cette version. Les CLI des agents se mettent à jour séparément depuis **Compte et profil**. Le canal prévu est [GitHub Releases](https://github.com/pluc87/SVLight/releases/latest). La signature intégrée vérifie les mises à jour sans certificat Windows payant. Le premier installateur peut déclencher un avertissement SmartScreen.
 
 ## Licence
 
