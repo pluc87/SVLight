@@ -101,7 +101,7 @@ export function gitIntegration({ api, files, dirty, currentAgent, askAgent, perf
     let result;
     try { result = await api("git/conflict", { name }); }
     catch (error) {
-      if (revision === conflictRevision) detail.append(element("p", error.message),
+      if (revision === conflictRevision) detail.append(element("p", t(error.message)),
         button(t("Ouvrir dans l’éditeur"), () => files.openFile(name), "outline"));
       return;
     }

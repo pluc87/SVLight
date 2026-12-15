@@ -5,7 +5,8 @@ import { workspaceFiles } from "./workspace-files.js";
 import { gitPanel } from "./git-panel.js";
 import { terminalPanel } from "./terminal-panel.js";
 import { codexPanel } from "./codex-panel.js";
-import { initI18n, t } from "./i18n.js";
+import { backendError, initI18n, t } from "./i18n.js";
+import { initAgentLanguagePreference } from "./agent-prompt-language.js";
 import { quickFiles } from "./quick-files.js";
 import { commandPalette } from "./command-palette.js";
 import { skillLibrary } from "./skill-library.js";
@@ -127,8 +128,8 @@ async function api(route, data) {
     return result;
   } catch (error) {
     if (threadLocked(error)) throw Object.assign(new Error(t("Ce fil est déjà ouvert dans une autre fenêtre. Ferme-le là-bas, puis réessaie ici.")), { threadLocked: true });
-    if (name === "shell/open-reference" && typeof error === "string") throw Error(t(error));
-    throw error instanceof Error ? error : new Error(String(error));
+    if (error instanceof Error) throw error;
+    throw new Error(backendError(String(error)));
   }
 }
 
@@ -1006,4 +1007,5 @@ initStartupPreferences();
 document.addEventListener("vslight:languagechange", () => document.querySelectorAll(".external-file-action").forEach(labelExternalAction));
 memoryIndicator(api);
 initI18n();
+initAgentLanguagePreference();
 start().catch(report);

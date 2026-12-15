@@ -81,7 +81,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
   function pendingCounts(group) {
     const opening = new Set(automaticWorkerRequests(group).map(({ id }) => id));
     const workers = group.exchange?.workers?.filter(item => !item.worker && !item.dismissed &&
-      item.from === group.coordinator && !opening.has(item.id)).length || 0;
+      !opening.has(item.id)).length || 0;
     const decisions = group.exchange?.decisions?.filter(item => !item.answer) || [];
     const questions = decisions.filter(item => !item.closeTarget).length;
     return { questions, total: decisions.length + workers };
@@ -433,7 +433,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     const opening = new Set(automaticWorkerRequests(group).map(({ id }) => id));
     const decisions = (group.exchange?.decisions || []).filter((item) => !pendingOnly || !item.answer);
     const workers = (group.exchange?.workers || []).filter((item) =>
-      pendingOnly ? visibleWorker(group, item) : !item.dismissed && (item.worker || item.from === group.coordinator));
+      pendingOnly ? visibleWorker(group, item) : !item.dismissed);
     if (!decisions.length && !workers.length) list.append(node("p", t("Aucune décision en attente."), "linked-empty"));
     for (const request of workers.slice().reverse()) {
       const card = node("details", "", "linked-note");
@@ -456,6 +456,18 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
           if (member && needsResolution(delivery) && enabled()) card.append(button(t("Renvoyer", "Resend"), () => resend(group, delivery, onError)));
         }
       } else {
+        const ignore = button(t("Ignorer"), () => edit(async () => {
+          const storage = key();
+          if (!navigator.locks) throw Error(t("Le partage entre fenêtres est indisponible dans cette WebView."));
+          await navigator.locks.request(storage + ":worker-group:" + group.id, () => mutate(storage, group.id, (live) => {
+            const requests = live?.exchange?.workers;
+            const index = requests?.findIndex(item => item.id === request.id && !item.worker) ?? -1;
+            if (index < 0) throw Error(t("Cette demande de couloir n’est plus disponible."));
+            requests.splice(index, 1);
+          }));
+        }, onError));
+        ignore.disabled = !enabled();
+        card.append(ignore);
         const mode = !request.to && automaticTasks(group) && automaticWorkerModes[request.provider || "codex"];
         if (mode) card.append(node("p", t("Mode du nouveau couloir") + " · " + t(mode.label), "linked-meta"));
         if (opening.has(request.id)) {
@@ -484,19 +496,20 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     }
     for (const decision of decisions.slice().reverse()) {
       const member = group.members.find((item) => memberKey(item) === decision.from);
-      if (!member) continue;
       const card = node("div", "", "linked-note");
       card.dataset.decision = decision.id;
       const target = group.members.find(entry => memberKey(entry) === decision.closeTarget);
-      const heading = decision.closeTarget ? [target?.alias || decision.closeAlias, target && label(target), t("Demande de") + " " + member.alias] :
-        [decision.personal && t("Confirmation personnelle"), member.alias, label(member)];
+      const author = member?.alias || t("Auteur délié");
+      const heading = decision.closeTarget ? [target?.alias || decision.closeAlias, target && label(target), t("Demande de") + " " + author] :
+        [decision.personal && t("Confirmation personnelle"), author, member && label(member)];
       card.append(node("strong", [...heading, decision.id.slice(0, 8)].filter(Boolean).join(" · ")),
         node("p", decision.question));
       if (decision.updated) card.append(node("small", t("Question mise à jour"), "linked-meta"));
       if (decision.answer) {
-        card.append(node("p", decision.withdrawn ? t("Retirée par le coordinateur") + " · " + decision.answer :
+        card.append(node("p", decision.ignored ? t(decision.answer) :
+          decision.withdrawn ? t("Retirée par le coordinateur") + " · " + decision.answer :
           decision.closeTarget ? t(decision.answer) : decision.answer));
-        if (!decision.withdrawn && !decision.closeTarget && !decision.answeredWithContext && enabled()) {
+        if (member && !decision.withdrawn && !decision.closeTarget && !decision.answeredWithContext && enabled()) {
           card.append(button(t("Renvoyer avec la question"), () => edit(() =>
             mutate(key(), group.id, (entry) => answerDecision(entry, decision.id, decision.answer, decision)), onError)));
         }
@@ -517,11 +530,8 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
           item.answer = unlinkOnly ? "Fil délié sans fermeture." : "Fil fermé et délié.";
         }), onError));
         close.disabled = !enabled() || state.blocked;
-        card.append(close, button(t("Ignorer"), () => edit(() => mutate(key(), group.id, (live) => {
-          const item = live?.exchange?.decisions.find(({ id }) => id === decision.id);
-          if (item && !item.answer) item.answer = "Fermeture ignorée.";
-        }), onError)));
-      } else {
+        card.append(close);
+      } else if (member) {
         const form = node("form", "", "linked-decision");
         const answer = node("textarea", "");
         answer.placeholder = t("Ta décision…");
@@ -563,6 +573,22 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
           }, onError).finally(() => { send.disabled = !enabled(); });
         };
         card.append(form);
+      }
+      if (!decision.answer) {
+        const ignore = button(t("Ignorer"), () => edit(async () => {
+          await mutate(key(), group.id, (live) => {
+            const item = live?.exchange?.decisions?.find(({ id }) => id === decision.id);
+            if (!item || item.answer || item.revision !== decision.revision || item.question !== decision.question) {
+              throw Error(t("Cette décision n’est plus disponible."));
+            }
+            item.answer = item.closeTarget ? "Fermeture ignorée." : "Question ignorée.";
+            item.ignored = true;
+            item.withdrawn = true;
+          });
+          decisionDrafts.delete(decision.id);
+        }, onError));
+        ignore.disabled = !enabled();
+        card.append(ignore);
       }
       (decision.answer ? history : decision.closeTarget ? closures : questions).append(card);
     }
@@ -744,7 +770,7 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     const clear = $("thread-clear-decisions");
     clear.hidden = view !== "decisions" || !(ex?.decisions?.some(item => item.answer) || ex?.workers?.some(item => item.worker && !item.dismissed));
     clear.disabled = !enabled();
-    clear.textContent = t(confirmingClear === selected ? "Confirmer" : "Vider");
+    clear.textContent = t(confirmingClear === selected ? "Confirmer" : "Vider l’historique des décisions");
     clear.setAttribute("aria-label", t(confirmingClear === selected ? "Confirmer le vidage des décisions" : "Vider l’historique des décisions"));
     clear.title = t("Les questions et les propositions en attente sont conservées.");
     $("thread-run").hidden = !group || !canExchange(group);

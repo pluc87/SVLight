@@ -1,6 +1,6 @@
 # SVLight
 
-[Installer SVLight 0.4.4 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.4/SVLight-0.4.4-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
+[Installer SVLight 0.4.5 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.5/SVLight-0.4.5-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
 
 **Un éditeur Windows pour coordonner plusieurs agents et relire le code qu’ils produisent.**
 
@@ -159,7 +159,9 @@ Le cœur de SVLight utilise Rust et Tauri 2. Les onglets d’une fenêtre partag
 
 SVLight sauvegarde les identifiants des fils ouverts par dossier et par profil, à chaque changement, toutes les quinze secondes et à la fermeture. À la réouverture, la reprise des messages dépend de l’historique disponible auprès de chaque outil.
 
-Dans **Compte et profil → Au démarrage**, deux réglages indépendants proposent **Oui**, **Non** et **Sur demande**. Le premier concerne les autres dépôts de confiance de la session précédente. Le dernier dossier ou celui demandé au lancement reste ouvert. Le second contrôle la reprise des agents et de leurs fils dans chaque fenêtre. Les deux valeurs par défaut sont **Oui**. Refuser la reprise conserve les fils sauvegardés. La langue de l’interface (français ou anglais) se règle en haut du même menu.
+Dans **Compte et profil → Au démarrage**, deux réglages indépendants proposent **Oui**, **Non** et **Sur demande**. Le premier concerne les autres dépôts de confiance de la session précédente. Le dernier dossier ou celui demandé au lancement reste ouvert. Le second contrôle la reprise des agents et de leurs fils dans chaque fenêtre. Les deux valeurs par défaut sont **Oui**. Refuser la reprise conserve les fils sauvegardés.
+
+Dans **Compte et profil**, **Langue de l’interface** règle les menus et **Langue des agents** règle les consignes générées et la langue de réponse demandée aux agents. Les deux proposent Français, English, Deutsch et Español. Par défaut, les agents suivent la langue de l’interface. Les messages saisis, le code et les extraits cités sont transmis tels quels.
 
 Dans l’explorateur, faites un clic droit sur un fichier pour le copier ou le couper, puis choisissez **Coller** sur le dossier de destination ou sur le fond de l’explorateur. Ce presse-papiers reste interne au dossier de travail. **Dupliquer le fichier** permet de choisir un autre nom. Le menu propose aussi l’aperçu Markdown, l’historique local et, en dossier de confiance, l’ouverture dans une application externe.
 

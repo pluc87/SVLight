@@ -351,8 +351,8 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
         connected = false;
         if (error.threadLocked) openFailure = error;
         if (initialMode || initialEffort) throw error;
-        if ($("history").hidden) block(error.message, "error");
-        else $("history-results").prepend(document.createTextNode(error.message));
+        if ($("history").hidden) block(t(error.message), "error");
+        else $("history-results").prepend(document.createTextNode(t(error.message)));
       }
     } finally {
       if (generation === epoch) {
@@ -429,7 +429,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
           sent?.remove();
           $("prompt").value = [text, $("prompt").value].filter(Boolean).join("\n\n");
         }
-        block(error.message, "error");
+        block(t(error.message), "error");
       }
       if (relay) throw error;
     } finally {
@@ -514,7 +514,7 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
         results.replaceChildren();
         showWorkers();
       }
-      results.append(element("p", error.message, "group-label"));
+      results.append(element("p", t(error.message), "group-label"));
     }
   }
 

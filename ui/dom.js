@@ -1,3 +1,5 @@
+import { backendError, t } from "./i18n.js";
+
 export const $ = (id) => document.getElementById(id);
 export function element(tag, text = "", className = "") {
   const node = document.createElement(tag);
@@ -21,18 +23,18 @@ export function button(text, action, className = "", title = "") {
 }
 
 export function status(text = "", error = false) {
-  $("status").textContent = $("status").title = text;
+  $("status").textContent = $("status").title = t(text);
   $("status").classList.toggle("error", error);
 }
 
 export function report(error) {
-  status(error.message, true);
+  status(backendError(error.message), true);
 }
 
 export function confirmAction(text) {
   const dialog = $("confirm-action");
   if (dialog.open) return Promise.resolve(false);
-  $("confirm-text").textContent = text;
+  $("confirm-text").textContent = t(text);
   return modalChoice(dialog).then((choice) => choice === "continue");
 }
 

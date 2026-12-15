@@ -1,5 +1,12 @@
 import english from "./locale-en.js";
 
+const languages = {
+  fr: { name: "Français", locale: "fr-FR" },
+  en: { name: "English", locale: "en-US", catalog: english },
+  de: { name: "Deutsch", locale: "de-DE", load: () => import("./locale-de.js") },
+  es: { name: "Español", locale: "es-ES", load: () => import("./locale-es.js") },
+};
+
 const storageKey = "vslight.uiLanguage";
 const attributes = ["aria-label", "aria-valuetext", "placeholder", "title"];
 const translatedNodes = new WeakMap();
@@ -53,22 +60,64 @@ const agentLabels = [
 ].map(([pattern, value]) => [new RegExp("^" + pattern + "$"), value]);
 
 function readLanguage() {
-  try { return localStorage.getItem(storageKey) === "en" ? "en" : "fr"; }
+  try { return supportedLanguage(localStorage.getItem(storageKey)); }
   catch { return "fr"; }
 }
 
+function supportedLanguage(value) {
+  return Object.hasOwn(languages, value) ? value : "fr";
+}
+
 let language = readLanguage();
+if (languages[language].load) await loadCatalog(language);
 let observer;
 let selector;
 let preferenceLabel;
 let initialized = false;
+let languageRequest = 0;
+
+async function loadCatalog(code) {
+  const entry = languages[code];
+  if (entry.load && !entry.catalog) {
+    try { entry.catalog = (await entry.load()).default; }
+    catch { entry.catalog = english; }
+  }
+}
 
 export function uiLocale() {
-  return language === "en" ? "en-US" : "fr-FR";
+  return languages[language].locale;
+}
+
+export function interfaceLanguage() {
+  return language;
 }
 
 export function t(french, translation) {
-  return language === "en" ? translation ?? (Object.hasOwn(english, french) ? english[french] : french) : french;
+  if (language === "fr") return french;
+  const { catalog } = languages[language];
+  if (language !== "en" && Object.hasOwn(catalog, french)) return catalog[french];
+  return translation ?? (Object.hasOwn(english, french) ? english[french] : french);
+}
+
+const backendErrorPatterns = [
+  [/^CLI (.+) introuvable\.$/u, "$1 CLI not found."],
+  [/^Paramètre invalide : (.+)$/u, "Invalid parameter: $1"],
+  [/^La commande (.+) est introuvable\.$/u, "Command not found: $1."],
+  [/^Démarrage de Codex : ([\s\S]+)$/u, "Starting Codex: $1"],
+  [/^Isolation du processus (ACP|Codex) : ([\s\S]+)$/u, "Isolating the $1 process: $2"],
+  [/^Isolation du terminal : ([\s\S]+)$/u, "Isolating the terminal: $1"],
+  [/^Délai dépassé pour Codex \((.+)\)\.$/u, "Codex request timed out ($1)."],
+  [/^(.+) a quitté avec le statut (.+)\.$/u, "$1 exited with status $2."],
+];
+
+export function backendError(text) {
+  if (language === "fr") return text;
+  const translated = t(text);
+  if (translated !== text) return translated;
+  for (const [pattern, replacement] of backendErrorPatterns) {
+    if (pattern.test(text)) return text.replace(pattern, t(replacement, replacement));
+  }
+  return text;
 }
 
 function protectedNode(element) {
@@ -80,32 +129,33 @@ function translatedValue(source, element, attribute = "") {
   const label = source.trim();
   if (!label) return source;
   let result = t(label);
-  if (language === "en" && result === label) {
+  if (language !== "fr" && result === label) {
     if (agentLabels.some(([pattern, replacement]) => {
       if (!pattern.test(label)) return false;
-      result = label.replace(pattern, replacement);
+      result = label.replace(pattern, t(replacement, replacement));
       return true;
     })) return source.replace(label, () => result);
     if (element.matches("#agent-tabs [data-agent]") && attribute === "title") {
       result = label.replace(/ · (Actif|Arrêté)$/, (_, state) => " · " + t(state));
     } else if (element.matches("[data-thread-view='members']")) {
-      result = label.replace(/^Fils (\(\d+\))$/, "Threads $1");
+      result = label.replace(/^Fils (\(\d+\))$/, t("Fils $1", "Threads $1"));
     } else if (element.matches("#thread-run-state")) {
-      result = label.replace(/^(\d+) en attente$/, "$1 pending");
+      result = label.replace(/^(\d+) en attente$/, t("$1 en attente", "$1 pending"));
     } else if (element.matches("#thread-member-hint")) {
-      result = label.replace(/^Déjà lié · /, "Already linked · ").replace(/^Fil affiché · /, "Current thread · ");
+      result = label.replace(/^Déjà lié · /, t("Déjà lié", "Already linked") + " · ")
+        .replace(/^Fil affiché · /, t("Fil affiché", "Current thread") + " · ");
     } else if (element.matches(".linked-timer small")) {
-      result = label.replace(/^Prévue à /, "Scheduled for ");
+      result = label.replace(/^Prévue à /, t("Prévue à", "Scheduled for") + " ");
     } else if (element.matches(".linked-timer input") && attribute === "aria-label") {
-      result = label.replace(/^Minutes avant relance de /, "Minutes before restarting ");
+      result = label.replace(/^Minutes avant relance de /, t("Minutes avant relance de", "Minutes before restarting") + " ");
     } else if (element.matches(".linked-timer button") && attribute === "aria-label") {
-      result = label.replace(/^Annuler la relance de /, "Cancel restart for ");
+      result = label.replace(/^Annuler la relance de /, t("Annuler la relance de", "Cancel restart for") + " ");
     } else if (element.matches(".linked-member button") && attribute === "aria-label") {
-      result = label.replace(/^Délier /, "Unlink ");
+      result = label.replace(/^Délier /, t("Délier", "Unlink") + " ");
     } else if (element.closest("#review-list") && attribute === "aria-label") {
-      result = label.replace(/^Modifier la note /, "Edit note ");
+      result = label.replace(/^Modifier la note /, t("Modifier la note", "Edit note") + " ");
     } else if (element.matches("#profiles-menu summary") && attribute === "title") {
-      result = label.replace(/^Profil : /, "Profile: ");
+      result = label.replace(/^Profil : /, t("Profil :", "Profile:") + " ");
     }
   }
   return result === label ? source : source.replace(label, () => result);
@@ -162,7 +212,7 @@ function observeChrome() {
 }
 
 function translateMenu() {
-  if (language !== "en") return;
+  if (language === "fr") return;
   queueMicrotask(() => document.querySelectorAll(".cm-vslight-menu").forEach((menu) => localize(menu)));
 }
 
@@ -173,8 +223,14 @@ function applyLanguage(next) {
   if (selector) selector.value = language;
   if (preferenceLabel) preferenceLabel.data = t("Langue de l’interface", "Interface language");
   localize(document.body);
-  if (language === "en") observeChrome();
+  if (language !== "fr") observeChrome();
   document.dispatchEvent(new CustomEvent("vslight:languagechange", { detail: language }));
+}
+
+async function changeLanguage(next) {
+  const request = ++languageRequest;
+  if (languages[next].load && !languages[next].catalog) await loadCatalog(next);
+  if (request === languageRequest && next !== language) applyLanguage(next);
 }
 
 export function initI18n() {
@@ -187,21 +243,23 @@ export function initI18n() {
     preferenceLabel = document.createTextNode("");
     selector = document.createElement("select");
     selector.id = "ui-language";
-    selector.append(new Option("Français", "fr"), new Option("English", "en"));
-    selector.options[0].lang = "fr";
-    selector.options[1].lang = "en";
+    for (const [code, { name }] of Object.entries(languages)) {
+      const option = new Option(name, code);
+      option.lang = code;
+      selector.append(option);
+    }
     label.append(preferenceLabel, selector);
     controls.prepend(label);
     selector.addEventListener("change", () => {
-      const next = selector.value === "en" ? "en" : "fr";
+      const next = supportedLanguage(selector.value);
       try { localStorage.setItem(storageKey, next); } catch { /* Current window can still change language. */ }
-      applyLanguage(next);
+      void changeLanguage(next);
     });
   }
   window.addEventListener("storage", (event) => {
     if (event.key === storageKey || event.key === null) {
       const next = readLanguage();
-      if (next !== language) applyLanguage(next);
+      void changeLanguage(next);
     }
   });
   document.addEventListener("contextmenu", translateMenu, true);

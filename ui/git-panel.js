@@ -1,5 +1,6 @@
 import { $, element, button, status, report, confirmAction } from "./dom.js";
 import { t } from "./i18n.js";
+import { agentPromptLanguage } from "./agent-prompt-language.js";
 import { gitIntegration } from "./git-integration.js";
 
 export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent, showExplorer }) {
@@ -71,7 +72,7 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent,
       prStatus.textContent = recent.length ? "" : t("Aucune PR trouvée.");
       pullRequests.disabled = !recent.length || loadingReview;
     } catch (error) {
-      if (isCurrent()) prStatus.textContent = error.message;
+      if (isCurrent()) prStatus.textContent = t(error.message);
     }
   }
   prState.onchange = loadPullRequests;
@@ -96,7 +97,7 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent,
         }));
       }
     } catch (error) {
-      if (review.open && revision === pickerRevision && !loadingReview) reviewError.textContent = error.message;
+      if (review.open && revision === pickerRevision && !loadingReview) reviewError.textContent = t(error.message);
     }
   };
   commits.onchange = () => { if (commits.value) pullRequests.value = pullRequest.value = commitSha.value = ""; commitControls(); };
@@ -125,7 +126,7 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent,
       const data = await api("git/review", { kind: pr ? "pr" : "commit", id, repository: reviewRepository });
       review.close();
       files.openGitReview(data, ticket);
-    } catch (error) { reviewError.textContent = error.message; }
+    } catch (error) { reviewError.textContent = t(error.message); }
     finally {
       loadingReview = false;
       for (const control of reviewForm.elements) control.disabled = false;
@@ -344,11 +345,12 @@ export function gitPanel({ api, workspace, files, dirty, currentAgent, askAgent,
     try {
       const staged = await api("git/staged");
       if (!staged.diff) throw Error(t("Indexe d’abord les changements.", "Stage changes first."));
-      const instructions = t('Rédige un titre de commit précis à partir du diff indexé. Réponds uniquement au format JSON {"text":"..."}, sans exécuter de commande.',
+      const { text: p, reply } = agentPromptLanguage();
+      const instructions = p('Rédige un titre de commit précis à partir du diff indexé. Réponds uniquement au format JSON {"text":"..."}, sans exécuter de commande.',
         'Write a precise commit subject from the staged diff. Reply only as JSON {"text":"..."} and do not run commands.');
       const { text } = await api("editor/act", { requestId: crypto.randomUUID(),
         agent: $("editor-action-agent").value, model: $("editor-action-model").value.trim(),
-        prompt: instructions + "\n\n" + JSON.stringify({ diff: staged.diff, truncated: staged.truncated }) });
+        prompt: instructions + "\n" + reply + "\n\n" + JSON.stringify({ diff: staged.diff, truncated: staged.truncated }) });
       if (input.value !== draft || (await api("git/staged")).digest !== staged.digest || input.value !== draft) {
         throw Error(t("Le message ou l’index a changé pendant la génération.", "The message or index changed during generation."));
       }

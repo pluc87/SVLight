@@ -7,7 +7,6 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { build } from "esbuild";
 
 const ui = dirname(fileURLToPath(import.meta.url));
@@ -28,14 +27,17 @@ const { outputFiles } = await build({
       import { EditorView } from "@codemirror/view";
       import { bindWebLinks } from "./web-links.js";
       import { initI18n } from "./i18n.js";
+      import { agentPromptLanguage, initAgentLanguagePreference } from "./agent-prompt-language.js";
+      import { editorActions } from "./editor-actions.js";
       import { initStartupPreferences, shouldRestore, preference } from "./startup-preferences.js";
       import { updatePreferences } from "./update-preferences.js";
       import { formatAgentReply } from "./agent-links.js";
       import { formatRelayReply } from "./agent-relay.js";
+      import { report, status } from "./dom.js";
       (${run.toString()})().then(
-        (checks) => document.querySelector("#menu-test-result").textContent = "PASS " + checks.join(", "),
-        (error) => document.querySelector("#menu-test-result").textContent = "FAIL " + error.stack
-      );
+        (checks) => "PASS " + checks.join(", "),
+        (error) => "FAIL " + error.stack
+      ).then((result) => fetch("/result", { method: "POST", body: result }));
     `,
   },
   bundle: true,
@@ -45,7 +47,6 @@ const { outputFiles } = await build({
 });
 const source = await readFile(join(ui, "index.html"), "utf8");
 const html = source.replace(/<script\b[^>]*><\/script>/g, "").replace("</body>", `
-  <output id="menu-test-result"></output>
   <script type="module" src="/fixture.js"></script>
   </body>`);
 const assets = new Map([
@@ -55,24 +56,50 @@ const assets = new Map([
   ["/terminal.css", ["text/css", await readFile(join(ui, "../node_modules/@xterm/xterm/css/xterm.css"))]],
   ["/style.css", ["text/css", await readFile(join(ui, "style.css"))]],
 ]);
-const server = createServer((request, response) => {
+const result = Promise.withResolvers();
+const server = createServer(async (request, response) => {
+  if (request.method === "POST" && request.url === "/result") {
+    try {
+      let body = "";
+      for await (const chunk of request) {
+        body += chunk;
+        if (body.length > 16_384) throw Error("Browser test report is too large.");
+      }
+      response.writeHead(204).end();
+      result.resolve(body);
+    } catch (error) {
+      response.writeHead(400).end();
+      result.reject(error);
+    }
+    return;
+  }
   const asset = assets.get(request.url);
   if (!asset) return response.writeHead(404).end();
   response.writeHead(200, { "Content-Type": asset[0] }).end(asset[1]);
 });
 const profile = await mkdtemp(join(tmpdir(), "vslight-menu-test-"));
+let processExit;
+let session;
+let timer;
 try {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { stdout, stderr } = await promisify(execFile)(browser, [
+  session = execFile(browser, [
     "--headless=new", "--disable-gpu", "--disable-software-rasterizer", "--no-first-run", "--disable-background-networking",
     "--no-proxy-server", "--no-default-browser-check", "--disable-features=msEdgeAccountConsistency",
-    "--user-data-dir=" + profile, "--dump-dom", "--virtual-time-budget=8000",
+    "--user-data-dir=" + profile,
     "http://127.0.0.1:" + server.address().port,
-  ], { windowsHide: true, timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
-  const result = /<output id="menu-test-result">([\s\S]*?)<\/output>/.exec(stdout)?.[1];
-  assert(result?.startsWith("PASS "), result || "Edge did not report a test result. " + stdout.slice(-500) + stderr.slice(-400));
-  console.log(result);
+  ], { windowsHide: true }, (error, _stdout, stderr) => {
+    result.reject(Error("Browser exited before reporting a test result. " + (error?.message || stderr.slice(-400))));
+  });
+  processExit = new Promise((resolve) => session.once("close", resolve));
+  timer = setTimeout(() => result.reject(Error("Timed out waiting for the browser test report.")), 45_000);
+  const report = await result.promise;
+  assert(report.startsWith("PASS "), report);
+  console.log(report);
 } finally {
+  clearTimeout(timer);
+  session?.kill();
+  await processExit;
   server.close();
   await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
@@ -135,6 +162,7 @@ async function run() {
   }
   trust(true);
   initI18n();
+  initAgentLanguagePreference();
   initStartupPreferences();
   bindWebLinks(api, () => trusted);
   const stylesheet = get('link[href="/app.css"]');
@@ -424,9 +452,68 @@ async function run() {
   checks.push("prompt selection, native undo, scope, and agent responses");
 
   document.documentElement.dataset.theme = "light";
+  const luminance = (color) => {
+    const [red, green, blue] = color.match(/\d+(?:\.\d+)?/g).slice(0, 3).map((part) => {
+      const channel = Number(part) / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  };
+  const checkContrast = (foreground, background, label) => {
+    const levels = [luminance(foreground), luminance(background)].sort((a, b) => b - a);
+    check((levels[0] + 0.05) / (levels[1] + 0.05) >= 4.5, "Light theme contrast for " + label);
+  };
+  for (const control of document.querySelectorAll("select, select option, select optgroup, #git-stash-message, .settings-card")) {
+    const style = getComputedStyle(control);
+    checkContrast(style.color, style.backgroundColor, control.id || control.parentElement.id || control.tagName);
+  }
+  checks.push("light theme dropdown, options and field contrast");
   const language = get("#profiles-menu select[aria-label*='Langue']") || get("#ui-language");
+  const agentLanguage = $("agent-prompt-language");
+  check(agentLanguage.value === "follow" && agentPromptLanguage().reply.startsWith("Réponds en français"),
+    "Agent language follows the interface by default");
+  agentLanguage.value = "en";
+  agentLanguage.dispatchEvent(new Event("change"));
+  check(document.documentElement.lang === "fr" && agentPromptLanguage().reply.startsWith("Reply in English"),
+    "English agent language with a French interface");
+  const editorRequest = Promise.withResolvers();
+  const editor = editorActions({
+    api: async (route, body) => {
+      if (route === "editor/act") {
+        editorRequest.resolve(body);
+        return { text: "Mock editor answer" };
+      }
+      return [];
+    },
+    addToChat: noop,
+    apply: noop,
+    status: noop,
+  });
+  editor.explainDiff("demo.txt", { text: "+message en français", truncated: false });
+  const editorPrompt = (await editorRequest.promise).prompt;
+  check(editorPrompt.includes("Reply in English") && editorPrompt.includes("Explain the purpose") &&
+    editorPrompt.includes("+message en français"), "Generated editor prompt uses the agent language and preserves the diff");
+  await tick();
+  editor.close();
+  for (const [locale, stash, start] of [
+    ["de", "Stash-Nachricht", "Codex starten"],
+    ["es", "Mensaje del stash", "Iniciar Codex"],
+  ]) {
+    const changed = new Promise((resolve) => document.addEventListener("vslight:languagechange", resolve, { once: true }));
+    language.value = locale;
+    language.dispatchEvent(new Event("change"));
+    await changed;
+    check(document.documentElement.lang === locale && $("git-stash-message").placeholder === stash,
+      "Git localization in " + locale);
+    check($("toggle-codex").ariaLabel === start, "Agent localization in " + locale);
+    check(agentLanguage.value === "en" && agentPromptLanguage().reply.startsWith("Reply in English"),
+      "Agent language stays English when the interface changes");
+  }
+  checks.push("German and Spanish language switching");
   language.value = "en";
   language.dispatchEvent(new Event("change"));
+  agentLanguage.value = "follow";
+  agentLanguage.dispatchEvent(new Event("change"));
   check($("restore-agents").options[2].textContent === "Ask me", "Startup translation");
   const updateCalls = [];
   const settings = updatePreferences(async (route, body) => { updateCalls.push([route, body]); return null; }, noop);
@@ -493,9 +580,18 @@ async function run() {
   key("Escape");
   reply.remove();
   checks.push("startup choices, translations and external links");
+  check($("git-stash-message").placeholder === "Stash message", "Git placeholder in English");
+  check($("toggle-codex").ariaLabel === "Start Codex", "Agent start label in English");
+  status("Commit créé");
+  check($("status").textContent === "Commit created", "Git status in English");
+  report(new Error("Cet agent est occupé."));
+  check($("status").textContent === "This agent is busy.", "Agent error in English");
+  report(new Error("fatal: branch FR-test"));
+  check($("status").textContent === "fatal: branch FR-test", "Preserve raw command output");
   rightClick(prompt);
   check(menu().ariaLabel === "Edit text" && label(options()[0]) === "Undo", "English labels missing");
   const light = getComputedStyle(menu()).backgroundColor;
+  checkContrast(getComputedStyle(options()[0]).color, light, "context menu text");
   document.documentElement.dataset.theme = "dark";
   check(light !== getComputedStyle(menu()).backgroundColor, "Menu did not follow the theme");
   trust(true);
@@ -585,6 +681,11 @@ async function run() {
   panel.render();
   await action().onclick();
   check(writes === 1 && !closed && decisionGroup.members.length === 1 && decisionGroup.members[0].id === "two", "Unlink without closing the service");
+  const questionCard = get('[data-decision="question-0"]');
+  await [...questionCard.querySelectorAll("button")].find(button => /^(Ignorer|Dismiss|Ignore)$/.test(button.textContent)).onclick();
+  check(writes === 2 && decisionGroup.exchange.decisions.find(item => item.id === "question-0").ignored &&
+    decisionGroup.exchange.queue.length === 0, "Dismiss a question without sending a reply");
+  check(!get('[data-decision="question-0"]').querySelector("textarea"), "Dismissed question moved to history");
   checks.push("main and remote unlink, busy and stale closure guards");
   decisionTest = false;
   checks.push("pending decisions without coordinator tab after asynchronous load");

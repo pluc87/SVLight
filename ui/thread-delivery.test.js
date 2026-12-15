@@ -62,6 +62,29 @@ function group(exchange = {}) {
     members: [sender, target], exchange: { queue: [], journal: [], ready: [from, to], timers: {}, ...exchange } };
 }
 
+test("agent language preserves historical relay markers and the original question", t => {
+  const storage = new Map([["vslight.uiLanguage", "fr"], ["vslight.agentLanguage", "en"]]);
+  fakeWindow(t, storage);
+  const fixture = group();
+  const decision = { id: "original-question", question: "Faut-il relancer ?" };
+  const input = { ...job, kind: "decision", decision, text: "Nein", attemptId: "attempt-1" };
+  const prompt = threadPrompt(fixture, input, member => member.agent);
+  assert.match(prompt, /Reply in English/);
+  assert.match(prompt, /You are the coordinator/);
+  assert.match(prompt, /COULOIR CODEX:/);
+  assert.match(prompt, /Identifiant de la décision : original-question/);
+  assert.ok(prompt.includes(linkedMessageMarker(input.id, input.attemptId)));
+  assert.ok(prompt.includes(JSON.stringify(decision.question)));
+  assert.ok(prompt.includes(JSON.stringify(input.text)));
+  for (const [locale, reply] of [["de", /Antworte auf Deutsch/], ["es", /Responde en español/]]) {
+    storage.set("vslight.agentLanguage", locale);
+    const localized = threadPrompt(fixture, input, member => member.agent);
+    assert.match(localized, reply);
+    assert.match(localized, /COULOIR CODEX:/);
+    assert.ok(localized.includes(JSON.stringify(input.text)));
+  }
+});
+
 function fakeWindow(t, storage = new Map(), schedule = () => {}) {
   const claimed = new Set();
   const waiting = new Map();

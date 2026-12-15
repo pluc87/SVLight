@@ -535,7 +535,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
             } else await openSession(session.id, archived, title);
           } catch (error) {
             report(error);
-            if (!$("codex-history").hidden) list.prepend(element("p", error.message, "group-label"));
+            if (!$("codex-history").hidden) list.prepend(element("p", t(error.message), "group-label"));
           } finally { row.disabled = false; }
         }, "history-row");
         row.append(element("strong", session.name || session.preview || "Session sans titre"));

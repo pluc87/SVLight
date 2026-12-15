@@ -34,9 +34,9 @@ export function reviewFiles(diff) {
 }
 
 const modes = [
-  ["overview", "Vue d’ensemble", "Overview", "Objectif, impact principal et couverture des tests. Maximum six puces."],
-  ["guided", "Revue guidée", "Guided review", "Résumé, décisions techniques, zones à relire dans l’ordre, risques et tests."],
-  ["full", "Diff complet", "Full diff", "Analyse détaillée par thème avec chemins, risques, cas limites et vérifications concrètes."],
+  ["overview", "Vue d’ensemble", "Overview", p => p("Objectif, impact principal et couverture des tests. Maximum six puces.", "Cover the purpose, main impact, and test coverage in at most six bullets.")],
+  ["guided", "Revue guidée", "Guided review", p => p("Résumé, décisions techniques, zones à relire dans l’ordre, risques et tests.", "Summarize technical decisions, areas to review in order, risks, and tests.")],
+  ["full", "Diff complet", "Full diff", p => p("Analyse détaillée par thème avec chemins, risques, cas limites et vérifications concrètes.", "Analyze by theme with paths, risks, edge cases, and concrete checks.")],
 ];
 
 export function gitReviewView({ api, settings, scope, trusted }) {
