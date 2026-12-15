@@ -3,7 +3,7 @@ import { configureEffort, requireEffort } from "./worker-settings.js";
 import { assistantReplies } from "./agent-replies.js";
 import assert from "node:assert/strict";
 import { migrateGroups, pendingCount, pruneJournal, recoverAttempts, rollbackGroups } from "./thread-delivery.js";
-import { answerDecision, automaticWorkerRequests, createThreadExchange, launchWorker, memberKey, pairKey,
+import { answerDecision, automaticWorkerRequests, coordinatorUserPrompt, createThreadExchange, launchWorker, memberKey, pairKey,
   parseLinkedReply, splitLinkedReply, relayBlockedUntil, relayHourlyLimit, relayMissionReview, repeatedRelay, resolveHeldRelay,
   retryDelivery, threadPrompt, workerNames } from "./thread-exchange.js";
 import { threadStore } from "./thread-store.js";
@@ -61,6 +61,26 @@ function group(exchange = {}) {
   return { id: "fixture", name: "Fixture", notes: [], coordinator: to, taskCoordinator: to,
     members: [sender, target], exchange: { queue: [], journal: [], ready: [from, to], timers: {}, ...exchange } };
 }
+
+test("direct approval in the coordinator conversation supplies routing context without a separate relay turn", async t => {
+  fakeWindow(t);
+  const fixture = group();
+  const label = member => member.alias;
+  const text = "ok go";
+  const prompt = coordinatorUserPrompt([fixture], target, text, label);
+  assert.ok(prompt.includes("Ce message direct compte comme un tour SVLight."));
+  assert.ok(prompt.includes("Message direct de l’utilisateur :\n" + JSON.stringify(text)));
+  assert.equal(coordinatorUserPrompt([fixture], sender, text, label), text);
+  assert.equal(coordinatorUserPrompt([fixture, { ...fixture, id: "other" }], target, text, label), text);
+  assert.equal(coordinatorUserPrompt([{ ...fixture, exchange: { ...fixture.exchange, paused: "user" } }], target, text, label), text);
+  const exchange = createThreadExchange({ key: () => "fixture", read: () => [fixture],
+    refresh: async () => {}, mutate: async (_scope, _id, change) => change(fixture),
+    enabled: () => true, label, changed() {},
+  });
+  await exchange.receive(target, "TÂCHE FIL-1: Exécuter le lot préparé.");
+  assert.deepEqual(fixture.exchange.queue.map(job => [job.kind, job.to, job.text]),
+    [["task", from, "Exécuter le lot préparé."]]);
+});
 
 test("agent language preserves historical relay markers and the original question", t => {
   const storage = new Map([["vslight.uiLanguage", "fr"], ["vslight.agentLanguage", "en"]]);

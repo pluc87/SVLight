@@ -625,6 +625,7 @@ const acpPanels = new Map(["vibe", "opencode", "claude", "zcode"].map((key) => {
     modelsChanged: (agent, models) => quickActions.models(agent, models),
     turnFinished: () => { markTurnFinished(key); refreshGit().catch(report); },
     linkedReply: (id, text) => threadPanel.receive({ agent: key, id }, text),
+    linkedUserPrompt: (id, text) => threadPanel.userPrompt({ agent: key, id }, text),
     linkedWorkers: () => threadPanel.workers(key),
     });
   });
@@ -750,6 +751,7 @@ const codex = agentTabs.register("codex", $("codex"), ({ lookup, isSelected, wor
     showDiff: worktree ? undefined : files.openCodexDiff,
     turnFinished: () => markTurnFinished("codex"), previewImage: files.previewClipboardImage,
     linkedReply: worktree ? undefined : (id, text) => threadPanel.receive({ agent: "codex", id }, text),
+    linkedUserPrompt: worktree ? undefined : (id, text) => threadPanel.userPrompt({ agent: "codex", id }, text),
     linkedWorkers: worktree ? undefined : () => threadPanel.workers("codex"),
   });
 });
@@ -773,17 +775,22 @@ const savedConversations = windowConversations({
       (agentNames[agent] || agent) + " · " + (title || id)));
     if (!resumeWorkers) return;
     const agents = ["codex", ...acpPanels.keys()];
-    const skipped = [];
+    let skipped = 0;
+    let openElsewhere = 0;
     await Promise.all(agents.map(async (agent) => {
       for (const { id, title, selected } of items.filter((item) => item.agent === agent)) {
         if (threadPanel.isPaused({ agent, id })) continue;
         try {
           const entry = await agentTabs.restore(agent, id, { title, restore: true });
           if (selected && entry) agentTabs.display(agent, entry);
-        } catch (error) { skipped.push((title || id) + (threadLocked(error) ? " · " + t("Ouvert dans une autre fenêtre") : "")); }
+        } catch (error) {
+          skipped++;
+          if (threadLocked(error)) openElsewhere++;
+        }
       }
     }));
-    if (skipped.length) status(t("Fils à reprendre depuis l’historique") + " · " + skipped.join(", "));
+    if (skipped) status(t("Fils à reprendre depuis l’historique") + " (" + skipped + ")" +
+      (openElsewhere ? " · " + t("Déjà ouverts dans une autre fenêtre") + " (" + openElsewhere + ")" : ""));
   },
 });
 async function checkpointConversations() {

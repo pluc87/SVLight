@@ -32,7 +32,7 @@ const { outputFiles } = await build({
       import { initStartupPreferences, shouldRestore, preference } from "./startup-preferences.js";
       import { updatePreferences } from "./update-preferences.js";
       import { formatAgentReply } from "./agent-links.js";
-      import { formatRelayReply } from "./agent-relay.js";
+      import { formatRelayReply, relayMessage } from "./agent-relay.js";
       import { report, status } from "./dom.js";
       (${run.toString()})().then(
         (checks) => "PASS " + checks.join(", "),
@@ -561,6 +561,9 @@ async function run() {
   await tick();
   check(sentRelays.length === 1 && sentRelays[0].manual && !draftCard.querySelector("button"), "Explicit single relay recovery");
   checks.push("malformed relay recovery");
+  const direct = relayMessage('SVLight · échange entre agents · Test\n\nConsigne interne\nMessage direct de l’utilisateur :\n"ok go"');
+  check(direct?.querySelector("pre").textContent === "ok go" && direct.querySelector(".relay-protocol"),
+    "Show the user's text before the coordinator instructions");
   let target;
   await formatAgentReply(reply, "[Installer](<C:/My Folder/demo.exe>) and \`notes.pdf\`", "C:/My Folder", (ref) => { target = ref; });
   check(reply.querySelectorAll(".external-file-action").length === 2, "External file actions");

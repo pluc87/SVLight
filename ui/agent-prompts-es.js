@@ -1,4 +1,5 @@
 export default {
+  "Ce message direct compte comme un tour SVLight. Si l’utilisateur te donne le feu vert pour des tâches préparées, émets maintenant les directives TÂCHE dans ta réponse. N’attends ni un relais ni un tour spécial. Respecte le périmètre et les validations du groupe. Si un prérequis manque, indique lequel.": "Este mensaje directo cuenta como un turno de SVLight. Si el usuario autoriza tareas ya preparadas, emite ahora las directivas TÂCHE en tu respuesta. No esperes un reenvío ni un turno especial. Respeta el alcance y las aprobaciones del grupo. Si falta algún requisito previo, indica cuál.",
   "coordinateur": "coordinador",
   "Ton alias SVLight est": "Tu alias en SVLight es",
   "Tu es le coordinateur.": "Eres el coordinador.",

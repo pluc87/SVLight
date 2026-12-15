@@ -1,4 +1,5 @@
 import { assignAliases, answerDecision, automaticTasks, automaticWorkerModes, automaticWorkerRequests, canExchange, clearDecisions, createThreadExchange, enroll, initializeExchange, launchWorker, memberKey, missionLimit, pendingWorker, relayBlockedUntil, relayHourlyLimit, resolveHeldRelay, retryDelivery, setAutomaticTasks, setCoordinator, setMission, unboundDecision, unlink, workerNames } from "./thread-exchange.js";
+import { coordinatorUserPrompt } from "./thread-exchange.js";
 import { t, uiLocale } from "./i18n.js";
 import { missionReviewer } from "./mission-reviewer.js";
 import { deliveryStatus, needsResolution } from "./thread-delivery.js";
@@ -970,6 +971,17 @@ export function linkedThreads({ api, scope, current, available, open, openWorker
     isPaused(member) {
       try { return read().some((group) => group.members.some((item) => item.paused && memberKey(item) === memberKey(member))); }
       catch { return false; }
+    },
+    async userPrompt(member, text) {
+      if (!member.id || !enabled() || !text.trim()) return text;
+      const storage = key();
+      try {
+        await refresh(storage);
+        if (key() === storage && enabled()) return coordinatorUserPrompt(read(storage), member, text, label);
+      } catch (error) {
+        report(error);
+      }
+      return text;
     },
     wake() { refreshRelayBadge(); history.flush(); wake(); reviewer.tick(); },
     receive: exchange.receive,

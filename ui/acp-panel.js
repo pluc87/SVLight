@@ -14,7 +14,7 @@ import { t } from "./i18n.js";
 import { button, element } from "./dom.js";
 import { acpPromptReceipt, zcodePromptReceipt } from "./thread-receipts.js";
 
-export function createAcpPanel({ key, name, lookup, signal, parallel, api, report, root, sessionScope, canUseTerminal, openTerminal, connectZCode, openReference, changed, turnFinished, linkedReply, linkedWorkers, modelsChanged, withMentions, reviews, previewImage, pasteCommand, draft: durableDraft }) {
+export function createAcpPanel({ key, name, lookup, signal, parallel, api, report, root, sessionScope, canUseTerminal, openTerminal, connectZCode, openReference, changed, turnFinished, linkedReply, linkedUserPrompt, linkedWorkers, modelsChanged, withMentions, reviews, previewImage, pasteCommand, draft: durableDraft }) {
   const $ = (id) => lookup(key + "-" + id);
   const call = (action, params) => api(key + "/" + action, params);
   const list = $("conversation");
@@ -385,10 +385,11 @@ export function createAcpPanel({ key, name, lookup, signal, parallel, api, repor
     let ticket;
     try {
       const input = fromComposer ? await withMentions(text) : text;
+      const prompt = fromComposer && !relay && linkedUserPrompt ? await linkedUserPrompt(sessionId, input) : input;
       ticket = await reviews().start(key);
       if (generation !== epoch) throw Error("Cet agent a été arrêté.");
       const response = turn?.cancelling ? { stopReason: "cancelled" } :
-        await call("prompt", { text: input, expectedSessionId: sessionId, image, turnId: turn?.id });
+        await call("prompt", { text: prompt, expectedSessionId: sessionId, image, turnId: turn?.id });
       if (generation !== epoch || sessions.current !== sessionId) {
         if (relay) throw Error("Cet agent a été arrêté.");
         return;

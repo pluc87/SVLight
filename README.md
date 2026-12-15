@@ -1,6 +1,6 @@
 # SVLight
 
-[Installer SVLight 0.4.5 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.5/SVLight-0.4.5-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
+[Installer SVLight 0.4.6 pour Windows x64](https://github.com/pluc87/SVLight/releases/download/v0.4.6/SVLight-0.4.6-windows-x64-setup.exe) · [Versions et nouveautés](https://github.com/pluc87/SVLight/releases)
 
 **Un éditeur Windows pour coordonner plusieurs agents et relire le code qu’ils produisent.**
 

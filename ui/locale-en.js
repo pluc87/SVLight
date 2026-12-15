@@ -1,6 +1,8 @@
 import errors from "./locale-en-errors.js";
 
 export default {
+  "Déjà ouverts dans une autre fenêtre": "Already open in another window",
+  "Message de l’utilisateur": "User message",
   "Langue des agents": "Agent language",
   "Suivre la langue de l’interface": "Follow the interface language",
   ...errors,

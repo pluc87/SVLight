@@ -20,7 +20,7 @@ import { codexPromptReceipt, publishCodexHistory } from "./thread-receipts.js";
 const missingHistoryThread = (error) => /^thread not found(?:\s*:[^\r\n]+|\.)?$/i.test(error?.message?.trim());
 const missingHistory = { label: "Fil introuvable.", detail: "Le message reste consultable dans le journal des échanges." };
 
-export function codexPanel({ $, signal, worktree, parallel, api, workspace, isActive, models, openReference, refreshGit, renderAgents, sessionScope, showDiff, withMentions, reviews, turnFinished, linkedReply, linkedWorkers, previewImage, pasteCommand, draft }) {
+export function codexPanel({ $, signal, worktree, parallel, api, workspace, isActive, models, openReference, refreshGit, renderAgents, sessionScope, showDiff, withMentions, reviews, turnFinished, linkedReply, linkedUserPrompt, linkedWorkers, previewImage, pasteCommand, draft }) {
   let pendingEditorContext = "";
   let preferredThread;
   let openingThread;
@@ -804,12 +804,17 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
       if (image) return;
       const generation = codexGeneration;
       const turnId = activeTurnId;
+      const threadId = currentThread;
       steering = true;
       pendingSteer = text;
       $("prompt").value = "";
       codexState(true, $("codex-state").textContent);
       try {
-        await api("codex/steer", { turnId, text: await withMentions(text) });
+        const input = await withMentions(text);
+        const prompt = linkedUserPrompt ? await linkedUserPrompt(threadId, input) : input;
+        if (generation !== codexGeneration) return;
+        if (threadId !== currentThread || turnId !== activeTurnId) throw Error(t("Le fil destinataire a changé."));
+        await api("codex/steer", { turnId, text: prompt });
         if (generation === codexGeneration) message(text, "user");
       } catch (error) {
         if (generation === codexGeneration) {
@@ -840,6 +845,7 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     }
     if (runningTurn || openingSession || sendingPrompt || steering) return;
     const generation = codexGeneration;
+    const threadId = currentThread;
     sendingPrompt = true;
     pendingPrompt = text;
     if (fromComposer) $("prompt").value = "";
@@ -851,8 +857,10 @@ export function codexPanel({ $, signal, worktree, parallel, api, workspace, isAc
     try {
       const model = $("codex-model").value || null;
       const input = fromComposer ? await withMentions(text) : text;
+      const prompt = fromComposer && linkedUserPrompt ? await linkedUserPrompt(threadId, input) : input;
       if (generation !== codexGeneration) return;
-      const session = await codexPrompt(input, currentThread ?? undefined, image);
+      if (threadId !== currentThread) throw Error(t("Le fil destinataire a changé."));
+      const session = await codexPrompt(prompt, threadId ?? undefined, image);
       if (generation === codexGeneration) {
         if (image) images.clear(image);
         if (!currentThread && mode !== "user") saveReviewer(session.id, mode);

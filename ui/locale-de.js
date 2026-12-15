@@ -1,4 +1,6 @@
 export default {
+  "Déjà ouverts dans une autre fenêtre": "Bereits in einem anderen Fenster geöffnet",
+  "Message de l’utilisateur": "Nachricht des Nutzers",
   "Langue des agents": "Sprache der Agenten",
   "Suivre la langue de l’interface": "Sprache der Oberfläche verwenden",
   "La liste des worktrees est trop volumineuse.": "Die Worktree-Liste ist zu groß.",
